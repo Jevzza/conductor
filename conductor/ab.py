@@ -244,13 +244,25 @@ def stale(qid: str) -> bool:
 def fine_set(a) -> set:
     """Options you'd still be happy with in game (2026-11-24 "✓ Fine" mark; the best always is).
     Older answers have no marks: only the best."""
+    if a.get("verdict") is not None:            # 2026-11-28: Good/Bad per option (no forced best)
+        return {int(k) for k, v in a["verdict"].items() if v == "good"}
     return set(a.get("fine") or []) | ({a["best"]} if a.get("best") is not None else set())
+
+
+def bad_set(a) -> set:
+    """Options you rejected: marked Bad (verdict answers) or not kept (older answers)."""
+    if a.get("verdict") is not None:
+        return {int(k) for k, v in a["verdict"].items() if v == "bad"}
+    n = len(a["quad"]["options"])
+    return set(range(n)) - fine_set(a)
 
 
 def quad_pairs(a) -> list[tuple[int, int]]:
     """(winner, loser) head-to-heads a best/worst/fine answer settles. Your favourite beats every other
     option (a style choice, even over fine ones). The middle ones beat the worst - unless the worst was
     marked fine and they weren't. No worst (all others fine) = only the favourite's wins."""
+    if a.get("verdict") is not None:            # 2026-11-28: each option judged on its own; Unsure = left out
+        return [(x, y) for x in sorted(fine_set(a)) for y in sorted(bad_set(a))]
     b, w = a.get("best"), a.get("worst")
     n = len(a["quad"]["options"])
     if b is None or b == w:
@@ -265,7 +277,12 @@ def quad_pairs(a) -> list[tuple[int, int]]:
 
 
 def _rank(a):
-    """clip -> 2 best, 1 middle, 0 worst (None if the answer settles nothing)."""
+    """clip -> 2 best, 1 middle, 0 worst (None if the answer settles nothing). Verdicts: good 2, unsure 1, bad 0."""
+    if a.get("verdict") is not None:
+        v = a["verdict"]
+        if not any(x in ("good", "bad") for x in v.values()):
+            return None
+        return {c: {"good": 2, "bad": 0}.get(v.get(str(k)), 1) for k, c in enumerate(a["quad"]["clips"])}
     b, w = a.get("best"), a.get("worst")
     if b is None or b == w:
         return None
@@ -296,7 +313,15 @@ def _answers() -> list[dict]:
                                                    "quad": q["id"]},
                                           "choice": ch, "hops": hops or {}, "at": a.get("at")}
         best, worst = a.get("best"), a.get("worst")
-        if a.get("all") in ("bad", "good"):
+        if a.get("verdict") is not None:       # absolute verdicts: Good beats Bad; all-Bad / all-Good stand alone
+            good, bad = sorted(fine_set(a)), sorted(bad_set(a))
+            if good and bad:
+                out += [mk(x, y, "a") for x, y in training_pairs(a, nz)]
+            else:
+                same = good or bad
+                ch = "both_good" if good else "both_bad"
+                out += [mk(same[i], same[min(i + 1, len(same) - 1)], ch) for i in range(0, len(same), 2)]
+        elif a.get("all") in ("bad", "good"):
             ch = "both_bad" if a["all"] == "bad" else "both_good"
             out += [mk(0, 1, ch), mk(2, 3, ch)]
         elif best is not None and best != worst:
@@ -1003,7 +1028,8 @@ def add_repeats(quads: list, k: int, rng=None) -> list:
     done_rep = {a["quad"].get("repeat_of") for a in raw if a.get("kind") == "quad"}
     queued = {q.get("repeat_of") for q in quads}
     pool = [a["quad"] for a in raw if a.get("kind") == "quad" and not a["quad"].get("repeat_of")
-            and a.get("best") is not None and a.get("worst") is not None and a["best"] != a["worst"]
+            and (_rank(a) is not None if a.get("verdict") is not None
+                 else a.get("best") is not None and a.get("worst") is not None and a["best"] != a["worst"])
             and a["quad"]["id"] not in done_rep and a["quad"]["id"] not in queued
             and all(os.path.exists(os.path.join(rev, c)) for c in a["quad"].get("clips", []))]
     out = list(quads)

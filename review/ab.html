@@ -96,7 +96,7 @@ label.chain { display: flex; gap: 6px; align-items: center; font-size: 13px; col
       <div class="bottom">
         <button id="next" disabled>Next ⏎</button>
         <button id="allbad">All bad<kbd>0</kbd></button>
-        <button id="allgood">All fine<kbd>9</kbd></button>
+        <button id="allgood">All good<kbd>9</kbd></button>
       </div>
       <div class="row" style="justify-content:space-between">
         <label class="sub" style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px">Volume <input type="range" id="vol" min="0" max="1" step="0.01" style="flex:1;accent-color:var(--accent)"> <span id="volv" class="stat"></span></label>
@@ -186,7 +186,7 @@ function show() {
     confetti(innerWidth / 2, innerHeight / 3, ["#f0a54a", "#6aa9d6", "#c58be0", "#5fbf6a"], 160); return; }
   $("card").hidden = false; $("done").hidden = true;
   const q = quads[i];
-  st = { best: null, worst: null, fine: new Set(), hops: {}, wrong: {}, heard: new Set(), edits: {}, orig: {} };
+  st = { v: {}, hops: {}, wrong: {}, heard: new Set(), edits: {}, orig: {} };
   for (const kk in ED) delete ED[kk];
   $("count").textContent = `Set ${i + 1} of ${quads.length}${q.synthetic ? "  ·  made-up jump" : ""}`;
   $("ctx").innerHTML = ctxHtml(q.context);
@@ -201,14 +201,14 @@ function show() {
     if (hot.has(q.clips[k])) d.classList.add("conflicted");
     d.innerHTML = `<h2>${L[k]}${hot.has(q.clips[k]) ? ' <span class="cf">conflict</span>' : ""} <span class="eq">${"<i></i>".repeat(5)}</span><kbd>${PLAY[k].toUpperCase()}</kbd></h2>
       <canvas class="wave" id="cv${k}"></canvas><canvas class="lanes" id="ln${k}"></canvas><div class="row hops"></div><div class="row wrongs">Wrong music:</div>
-      <div class="verdict"><button class="bbest">★ Best<kbd>${BEST[k]}</kbd></button><button class="bfine">✓ Fine<kbd>${FINE[k]}</kbd></button><button class="bworst">✕ Worst<kbd>${WORST[k].toUpperCase()}</kbd></button></div>
+      <div class="verdict"><button class="bbest" title="I'd play this in the finished mod">✓ Good<kbd>${BEST[k]}</kbd></button><button class="bfine" title="Can't tell - leave it out of training">? Unsure<kbd>${FINE[k]}</kbd></button><button class="bworst" title="Not good enough for the finished mod">✕ Bad<kbd>${WORST[k].toUpperCase()}</kbd></button></div>
       <div class="row"><button class="btw" title="Edit the lanes: drag points to change when and how loud each layer plays">✎ Tweak</button></div><div class="tw" hidden></div>`;
     d.addEventListener("click", e => { if (!e.target.closest("button") && e.target.tagName !== "CANVAS") play(k, null, true); });
     d.querySelector("canvas").addEventListener("click", e => { e.stopPropagation(); const rc = e.currentTarget.getBoundingClientRect(), wv = waves[q.clips[k]];
       play(k, (e.clientX - rc.left) / rc.width * ((wv && wv.dur) || au.duration || 12), true); });
-    d.querySelector(".bbest").onclick = e => { e.stopPropagation(); mark("best", k); };
-    d.querySelector(".bworst").onclick = e => { e.stopPropagation(); mark("worst", k); };
-    d.querySelector(".bfine").onclick = e => { e.stopPropagation(); toggleFine(k); };
+    d.querySelector(".bbest").onclick = e => { e.stopPropagation(); mark("good", k); };
+    d.querySelector(".bworst").onclick = e => { e.stopPropagation(); mark("bad", k); };
+    d.querySelector(".bfine").onclick = e => { e.stopPropagation(); mark("unsure", k); };
     d.querySelector(".btw").onclick = e => { e.stopPropagation(); tweakPanel(k); };
     d.querySelector(".tw").addEventListener("click", e => e.stopPropagation());
     const steps = r.steps || [], seams = q.seams[k] || [], hb = d.querySelector(".hops");
@@ -387,22 +387,18 @@ function tweakReset(k) {
 }
 function refresh() {
   for (let k = 0; k < 4; k++) { const d = $("pl" + k); if (!d) continue;
-    d.classList.toggle("best", st.best === k); d.classList.toggle("worst", st.worst === k); d.classList.toggle("heard", st.heard.has(k));
-    d.classList.toggle("fine", isFine(k)); d.querySelector(".bfine").classList.toggle("on", isFine(k));
-    d.querySelector(".bbest").classList.toggle("on", st.best === k); d.querySelector(".bworst").classList.toggle("on", st.worst === k); }
+    d.classList.toggle("best", st.v[k] === "good"); d.classList.toggle("worst", st.v[k] === "bad"); d.classList.toggle("heard", st.heard.has(k));
+    d.querySelector(".bfine").classList.toggle("on", st.v[k] === "unsure");
+    d.querySelector(".bbest").classList.toggle("on", st.v[k] === "good"); d.querySelector(".bworst").classList.toggle("on", st.v[k] === "bad"); }
   $("next").disabled = !ready();
 }
 const FINE = ["5", "6", "7", "8"];
-const isFine = k => st.best === k || st.fine.has(k);
-function toggleFine(k) { if (st.best === k) return; st.fine.has(k) ? st.fine.delete(k) : st.fine.add(k); refresh();
-  if (st.fine.has(k)) { const rc = $("pl" + k).getBoundingClientRect(); confetti(rc.x + rc.width / 2, rc.y + 20, ["#5fbf6a"], 10); } }
-// a worst is needed unless every other option is fine (then it is just a favourite)
-function ready() { return st.best != null && (st.worst != null || [0, 1, 2, 3].every(isFine)); }
-function mark(which, k) {
-  const other = which === "best" ? "worst" : "best";
-  st[which] = st[which] === k ? null : k; if (st[other] === k) st[other] = null;
-  refresh();
-  if (st[which] === k) { const rc = $("pl" + k).getBoundingClientRect(); confetti(rc.x + rc.width / 2, rc.y + 20, [which === "best" ? "#5fbf6a" : "#e0605a"], which === "best" ? 30 : 12); }
+// 2026-11-28: every option is judged on its own against the finished mod - Good / Bad / Unsure. No forced
+// best or worst: a "least bad" pick can no longer be taught as right, and close calls aren't forced.
+function ready() { return [0, 1, 2, 3].every(k => !$("pl" + k) || st.v[k]); }
+function mark(v, k) {
+  st.v[k] = st.v[k] === v ? undefined : v; refresh();
+  if (st.v[k] === v && v !== "unsure") { const rc = $("pl" + k).getBoundingClientRect(); confetti(rc.x + rc.width / 2, rc.y + 20, [v === "good" ? "#5fbf6a" : "#e0605a"], v === "good" ? 20 : 10); }
 }
 function play(k, at, manual) {
   const q = quads[i]; if (!q) return; ensureAudio();
@@ -467,7 +463,8 @@ function tally() {
   const route = (r, hm, v) => { const steps = (r && r.steps) || []; steps.forEach((s, k) => { if (hm && hm[k]) add(s.style, hm[k]); else if (v && steps.length === 1) add(s.style, v); }); };
   for (const a of raw) {
     if (a.kind === "quad") { a.quad.options.forEach((r, k) => {
-        const v = a.all === "good" ? 1 : a.all === "bad" ? -1 : a.best === k ? 1 : a.worst === k ? -1 : 0;
+        const v = a.verdict ? (a.verdict[k] === "good" ? 1 : a.verdict[k] === "bad" ? -1 : 0)
+          : a.all === "good" ? 1 : a.all === "bad" ? -1 : a.best === k ? 1 : a.worst === k ? -1 : 0;
         route(r, (a.hops || {})[k], v); }); continue; }
     const p = a.pair; if (!p) continue;
     for (const w of ["a", "b"]) route(p[w], (a.hops || {})[w],
@@ -492,14 +489,15 @@ async function saveAnswers() {
 async function submit(all) {
   const q = quads[i]; if (!q) return;
   if (!all && !ready()) return;
-  raw.push({ kind: "quad", quad: q, best: all ? null : st.best, worst: all ? null : st.worst, all: all || null,
-    fine: all ? null : [0, 1, 2, 3].filter(isFine), hops: st.hops, wrong: st.wrong,
+  const n = q.clips.length, verdict = {};
+  for (let k = 0; k < n; k++) verdict[k] = all ? all : st.v[k];
+  raw.push({ kind: "quad", quad: q, verdict, best: null, worst: null, all: null, hops: st.hops, wrong: st.wrong,
     edits: Object.keys(st.edits).length ? st.edits : undefined, at: new Date().toISOString() });
   await saveAnswers();
   session.n++;
   if (all === "bad") { session.streak = 0; $("card").classList.remove("shake"); void $("card").offsetWidth; $("card").classList.add("shake"); toast("All bad", "#e0605a"); }
-  else { session.streak++; const k = all ? 0 : st.best, rc = $("pl" + k).getBoundingClientRect();
-    toast(all ? "All fine" : `${L[st.best]} wins`, all ? "#5fbf6a" : getComputedStyle(document.documentElement).getPropertyValue(`--c${st.best}`));
+  else { session.streak++; const rc = $("pl0").getBoundingClientRect(), ng = Object.values(verdict).filter(x => x === "good").length;
+    toast(all ? "All good" : `${ng} good`, "#5fbf6a");
     confetti(rc.x + rc.width / 2, rc.y + 30, ["#5fbf6a", "#f0a54a", "#ffffff"], 50); }
   if (session.n % 5 === 0) setTimeout(() => { toast(`${session.n} sets! (${session.n * 5} comparisons)`, "#f0a54a"); confetti(innerWidth / 2, innerHeight / 2, ["#f0a54a", "#6aa9d6", "#c58be0", "#5fbf6a"], 120); }, 600);
   board(); i++; show();
@@ -511,9 +509,9 @@ document.addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" && e.target.type === "range") return;
   const k = e.key.toLowerCase();
   if (PLAY.includes(k) && k.length === 1) play(PLAY.indexOf(k), null, true);
-  else if (BEST.includes(k) && k.length === 1) mark("best", BEST.indexOf(k));
-  else if (WORST.includes(k) && k.length === 1) mark("worst", WORST.indexOf(k));
-  else if (FINE.includes(k) && k.length === 1) toggleFine(FINE.indexOf(k));
+  else if (BEST.includes(k) && k.length === 1) mark("good", BEST.indexOf(k));
+  else if (WORST.includes(k) && k.length === 1) mark("bad", WORST.indexOf(k));
+  else if (FINE.includes(k) && k.length === 1) mark("unsure", FINE.indexOf(k));
   else if (k === "enter") { e.preventDefault(); submit(); }
   else if (k === "0") submit("bad"); else if (k === "9") submit("good");
   else if (k === "c") { $("chain").checked = !$("chain").checked; }
