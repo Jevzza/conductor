@@ -249,6 +249,9 @@ def fine_set(a) -> set:
     return set(a.get("fine") or []) | ({a["best"]} if a.get("best") is not None else set())
 
 
+GRADE = {"good": 2, "close": 1, "bad": 0}     # absolute grades: ship it / almost / wrong idea
+
+
 def bad_set(a) -> set:
     """Options you rejected: marked Bad (verdict answers) or not kept (older answers)."""
     if a.get("verdict") is not None:
@@ -261,8 +264,9 @@ def quad_pairs(a) -> list[tuple[int, int]]:
     """(winner, loser) head-to-heads a best/worst/fine answer settles. Your favourite beats every other
     option (a style choice, even over fine ones). The middle ones beat the worst - unless the worst was
     marked fine and they weren't. No worst (all others fine) = only the favourite's wins."""
-    if a.get("verdict") is not None:            # 2026-11-28: each option judged on its own; Unsure = left out
-        return [(x, y) for x in sorted(fine_set(a)) for y in sorted(bad_set(a))]
+    if a.get("verdict") is not None:            # 2026-11-28: each option graded on its own; Unsure = left out
+        g = {int(k): GRADE[v] for k, v in a["verdict"].items() if v in GRADE}
+        return [(x, y) for x in sorted(g) for y in sorted(g) if g[x] > g[y]]
     b, w = a.get("best"), a.get("worst")
     n = len(a["quad"]["options"])
     if b is None or b == w:
@@ -280,9 +284,9 @@ def _rank(a):
     """clip -> 2 best, 1 middle, 0 worst (None if the answer settles nothing). Verdicts: good 2, unsure 1, bad 0."""
     if a.get("verdict") is not None:
         v = a["verdict"]
-        if not any(x in ("good", "bad") for x in v.values()):
+        if not any(x in GRADE for x in v.values()):
             return None
-        return {c: {"good": 2, "bad": 0}.get(v.get(str(k)), 1) for k, c in enumerate(a["quad"]["clips"])}
+        return {c: {"good": 3, "close": 2, "bad": 0}.get(v.get(str(k)), 1) for k, c in enumerate(a["quad"]["clips"])}
     b, w = a.get("best"), a.get("worst")
     if b is None or b == w:
         return None
@@ -314,12 +318,11 @@ def _answers() -> list[dict]:
                                           "choice": ch, "hops": hops or {}, "at": a.get("at")}
         best, worst = a.get("best"), a.get("worst")
         if a.get("verdict") is not None:       # absolute verdicts: Good beats Bad; all-Bad / all-Good stand alone
-            good, bad = sorted(fine_set(a)), sorted(bad_set(a))
-            if good and bad:
-                out += [mk(x, y, "a") for x, y in training_pairs(a, nz)]
-            else:
-                same = good or bad
-                ch = "both_good" if good else "both_bad"
+            tp = training_pairs(a, nz)
+            out += [mk(x, y, "a") for x, y in tp]
+            if not tp:                         # one grade only: all Good / all Bad stand alone (all Close: nothing)
+                good, bad = sorted(fine_set(a)), sorted(bad_set(a))
+                same, ch = (good, "both_good") if good else (bad, "both_bad")
                 out += [mk(same[i], same[min(i + 1, len(same) - 1)], ch) for i in range(0, len(same), 2)]
         elif a.get("all") in ("bad", "good"):
             ch = "both_bad" if a["all"] == "bad" else "both_good"
