@@ -365,11 +365,15 @@ def _answers() -> list[dict]:
     raw = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else []
     out = []
     nz = noisy()
+    regraded = {a["quad"]["repeat_of"] for a in raw if a.get("kind") == "quad" and a["quad"].get("regrade")
+                and a.get("verdict") is not None and _rank(a) is not None}
     for a in raw:
         if a.get("kind") != "quad":
             out.append(a)
             continue
-        if a["quad"].get("repeat_of"):          # blind repeats only measure your own consistency (consistency())
+        if a["quad"]["id"] in regraded:         # 2026-11-28: you graded this set again - the new answer replaces it
+            continue
+        if a["quad"].get("repeat_of") and not a["quad"].get("regrade"):   # blind repeats: consistency() only
             continue
         if stale(a["quad"]["id"]):
             continue
@@ -1116,6 +1120,57 @@ def add_repeats(quads: list, k: int, rng=None) -> list:
     return out
 
 
+def make_doubt(lib, k: int = 1, queued=()) -> list:
+    """2026-11-28 doubt checks: your old forced best/worst answers the model disagrees with most (likeliest
+    "least bad" picks or flips), back blind for a Good / Close / Bad regrade that replaces the old answer.
+    Only sets whose clips still sound like the game now (no stale recipes, no pre-glide beat blends)."""
+    import copy, re as _re
+    from . import planmodel as pm
+    raw = json.load(open(os.path.join(AB, "answers.json"), encoding="utf-8"))
+    rev = os.path.join(HERE, "review")
+    done = {a["quad"].get("repeat_of") for a in raw if a.get("kind") == "quad" and a["quad"].get("regrade")} | set(queued)
+    by = {t.title: t for t in lib.tracks}
+    cands = []
+    for a in raw:
+        q = a.get("quad") or {}
+        if a.get("kind") != "quad" or q.get("repeat_of") or a.get("verdict") is not None or q["id"] in done:
+            continue
+        if stale(q["id"]) or _rank(a) is None or not quad_pairs(a):
+            continue
+        m = _re.match(r"[a-z](\d+)", q["id"])
+        if q.get("mode") == "beat" and (not m or int(m.group(1)) < pm.GLIDE_START):
+            continue                                   # rendered with the old pitch-shifting tempo match
+        if not all(os.path.exists(os.path.join(rev, c)) for c in q.get("clips", [])):
+            continue
+        if any(o.get("a") not in by or (o.get("steps") or [{}])[-1].get("b") not in by for o in q["options"]):
+            continue
+        cands.append(a)
+    scored = []
+    for a in cands:
+        q = a["quad"]; d = _ctx_dir(q.get("context")); stored = q.get("plans") or [None] * len(q["options"])
+        try:
+            sc = taste_many(by, [dict(o, dir=d, _plan=stored[i] if i < len(stored) else None, _pctx=pm._ctx(q, o))
+                                 for i, o in enumerate(q["options"])])
+        except Exception:
+            continue
+        scored.append((sum(max(0.0, sc[y] - sc[x]) for x, y in quad_pairs(a)), a))
+    out = []
+    for _, a in sorted(scored, key=lambda t: -t[0])[:k]:
+        q = copy.deepcopy(a["quad"])
+        perm = list(range(len(q["options"])))
+        while perm == list(range(len(perm))):
+            random.shuffle(perm)
+        for f in ("options", "clips", "seams", "critic", "plans", "role"):
+            if isinstance(q.get(f), list) and len(q[f]) == len(perm):
+                q[f] = [q[f][i] for i in perm]
+        if q.get("model_pick") is not None:
+            q["model_pick"] = perm.index(q["model_pick"])
+        q.pop("conflict", None); q.pop("conflict_pairs", None)
+        q["repeat_of"], q["regrade"], q["id"] = a["quad"]["id"], True, f"d{int(time.time())}_{len(out)}"
+        out.append(q)
+    return out
+
+
 def consistency() -> dict:
     """How often your repeat answer agrees with your first answer, over the head-to-heads both settle."""
     raw = json.load(open(os.path.join(AB, "answers.json"), encoding="utf-8"))
@@ -1127,7 +1182,7 @@ def consistency() -> dict:
     for a in raw:
         if a.get("kind") != "quad" or not a["quad"].get("repeat_of") or a["quad"]["repeat_of"] not in first:
             continue
-        if a["quad"].get("conflict"):            # a labelled tie-breaker, not a blind check of your consistency
+        if a["quad"].get("conflict") or a["quad"].get("regrade"):   # tie-breakers / regrades: not blind checks
             continue
         f = first[a["quad"]["repeat_of"]]
         o1, o2 = order(f), order(a)
