@@ -250,14 +250,24 @@ def score(opt, plan, ctx) -> float | None:
     return float(f @ coef) if len(f) == len(coef) else None
 
 
+NAMES = ([f"family:{f}" for f in FAMILIES] + [f"{ln}@{(i + .5) / N:.2f}" for ln in LANES for i in range(N)] +
+         ["layered", "drums overlap", "bass overlap", "melody overlap", "drums overlap unlocked", "bass overlap unlocked",
+          "B drums in at", "A drums out at", "B bass in at", "A bass out at", "B melody in at", "A melody out at",
+          "has A hook", "has B hook", "has A sound", "has B sound", "fullness min", "fullness max", "fullness jump",
+          "time thin", "locked", "glide", "tempo gap", "same song", "bars/8", "loud tease", "bridge mode"])
+
+
+def feature_dict(opt, plan=None, ctx=None) -> dict:
+    """The recipe features by name ("plan:..."), for the one taste model. plan None = rebuild from the recipe."""
+    if plan is None:
+        plan = plan_of(opt, opt.get("_plan"))
+    v = features(opt, plan, ctx if ctx is not None else (opt.get("_pctx") or {}))
+    return {"plan:" + n: float(x) for n, x in zip(NAMES, v)}
+
+
 def report(top: int = 20) -> list:
     coef = json.load(open(MODEL))["coef"]
-    names = ([f"family:{f}" for f in FAMILIES] + [f"{ln}@{(i + .5) / N:.2f}" for ln in LANES for i in range(N)] +
-             ["layered", "drums overlap", "bass overlap", "melody overlap", "drums overlap unlocked", "bass overlap unlocked",
-              "B drums in at", "A drums out at", "B bass in at", "A bass out at", "B melody in at", "A melody out at",
-              "has A hook", "has B hook", "has A sound", "has B sound", "fullness min", "fullness max", "fullness jump",
-              "time thin", "locked", "glide", "tempo gap", "same song", "bars/8", "loud tease", "bridge mode"])
-    return sorted(zip(names, coef), key=lambda t: -abs(t[1]))[:top]
+    return sorted(zip(NAMES, coef), key=lambda t: -abs(t[1]))[:top]
 
 
 if __name__ == "__main__":

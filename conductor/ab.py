@@ -54,12 +54,18 @@ def _ctx_dir(ctx) -> str | None:
         return None
 
 
+USE_PLAN = True
+
+
 def _feat(lib_by, j) -> dict:
     from . import routes
     f = routes.features(lib_by, j)
     if USE_DIR:          # 2026-11-23: the game's direction (calm-downs were coin flips without it)
         d = j.get("dir")
         f["dir_up"], f["dir_down"], f["dir_same"] = float(d == "up"), float(d == "down"), float(d == "same")
+    if USE_PLAN:         # 2026-11-28: one model decides the move AND the blend recipe (user: "I ideally want one")
+        from . import planmodel
+        f.update(planmodel.feature_dict(j))
     return f
 
 
@@ -278,7 +284,10 @@ def _answers() -> list[dict]:
             continue
         if stale(a["quad"]["id"]):
             continue
-        q, opts = a["quad"], a["quad"]["options"]
+        q = a["quad"]
+        from . import planmodel as _pm
+        stored = q.get("plans") or [None] * len(q["options"])
+        opts = [dict(o, _plan=stored[k] if k < len(stored) else None, _pctx=_pm._ctx(q, o)) for k, o in enumerate(q["options"])]
         mk = lambda i, j, ch, hops=None: {"pair": {"id": f"{q['id']}_{i}{j}", "context": q["context"], "a": opts[i], "b": opts[j],
                                                    "model_pick": ("a" if q.get("model_pick") == i else "b" if q.get("model_pick") == j else None),
                                                    "quad": q["id"]},
@@ -294,6 +303,13 @@ def _answers() -> list[dict]:
                 if a.get("fine") is not None:
                     p["fine"] = {"a": x in fine, "b": y in fine}
                 out.append(p)
+        for k, e in (a.get("edits") or {}).items():      # your Tweak beats the option as it was
+            k = int(k)
+            ed = _pm._apply_edit(_pm.plan_of(opts[k], opts[k]["_plan"]), e)
+            if ed:
+                out.append({"pair": {"id": f"{q['id']}_tw{k}", "context": q["context"], "a": dict(opts[k], _plan=ed),
+                                     "b": opts[k], "model_pick": None, "quad": q["id"]},
+                            "choice": "a", "hops": {}, "at": a.get("at")})
         for k, ms in (a.get("hops") or {}).items():      # per-change marks, once per option
             if any(ms or []):
                 k = int(k)
@@ -799,41 +815,21 @@ def _gen_set(by, j, A, B, t_land, dbA, champ, mode, n_gen, rng, k_set, rev):
     ok = [m for m, (_, sm) in enumerate(rendered) if sm]
     if len(ok) < 4:
         return None
-    # the critic hears every bar line of the blend, not just its two ends
-    jobs = []
-    for m in ok:
-        c, sm = rendered[m]
-        Lb = routes.LEAD_STYLES.get(routes.as_route(cands[m])["steps"][0]["style"], 1)
-        bars = list(np.linspace(sm[0], sm[-1], Lb + 1)) if len(sm) >= 2 else sm
-        jobs.append([os.path.join(rev, c), [round(float(x), 3) for x in bars]])
-    jin, jout = os.path.join(AB, "_score_in.json"), os.path.join(AB, "_score_out.json")
-    json.dump(jobs, open(jin, "w", encoding="utf-8"))
-    env = dict(os.environ, HF_HOME=os.path.join(HERE, ".hf"), PYTHONIOENCODING="utf-8")
-    subprocess.run([CRITIC_PY, "-m", "conductor.critic", "score", jin, jout], cwd=HERE, env=env, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    sc = dict(zip(ok, json.load(open(jout, encoding="utf-8"))))
+    # 2026-11-28 (user: "I ideally want one"): the ONE taste model (song pair + recipe) ranks the options; the
+    # audio critic no longer chooses them (it picked your worst more often than your best on layered sets).
+    ctx = {"locked": float(mode == "beat"), "bridge": float(mode == "bridge"), "glide": float(routes.STRETCH == "glide")}
+    tv = taste_many(by, [dict(cands[m], _plan=plans[m], _pctx=ctx) for m in ok])
+    sc = dict(zip(ok, tv))
     gen_ok = sorted((m for m in ok if routes.gen_parse(routes.as_route(cands[m])["steps"][0]["style"])), key=lambda m: -sc[m])
     yard = [m for m in ok if m not in gen_ok]
     if len(gen_ok) < 3 or not yard:
         return None
-    # 2026-11-27: the plan model (learns from the recipe: which layer plays when) gets its own option, so
-    # every set measures it against the critic. Falls back to the critic's 2nd until a model is trained.
-    from . import planmodel
-    ctx = {"locked": float(mode == "beat"), "bridge": float(mode == "bridge"), "glide": float(routes.STRETCH == "glide")}
-    ps = {m: planmodel.score(cands[m], plans[m] if routes.gen_parse(routes.as_route(cands[m])["steps"][0]["style"]) else None, ctx)
-          for m in gen_ok}
-    if all(v is not None for v in ps.values()):
-        plan_top = max(gen_ok, key=lambda m: ps[m])
-        crit = [m for m in gen_ok if m != plan_top]
-        pick = [plan_top, crit[0], rng.choice(crit[1:]), yard[0]]
-        role = ["plan top", "critic top", "wildcard", "yardstick"]
-    else:
-        pick = gen_ok[:2] + [rng.choice(gen_ok[2:])] + [yard[0]]
-        role = ["critic top", "critic 2nd", "wildcard", "yardstick"]
+    pick = gen_ok[:2] + [rng.choice(gen_ok[2:])] + [yard[0]]
+    role = ["model top", "model 2nd", "wildcard", "yardstick"]
     order = list(range(4)); rng.shuffle(order)
     q = {"id": qid, "kind": "how", "mode": mode, "gen": True, "context": j["context"], "options": [], "clips": [],
          "seams": [], "plans": [], "critic": [], "role": [], "landing": [B.title, round(t_land, 2)],
-         "model_pick": None, "picker": "critic", "synthetic": bool(j.get("synthetic")),
+         "model_pick": None, "picker": "taste", "synthetic": bool(j.get("synthetic")),
          "pool": [[routes.as_route(cands[m])["steps"][0]["style"], round(sc[m], 4)] for m in ok]}
     for k, o in enumerate(order):
         m = pick[o]
@@ -841,10 +837,8 @@ def _gen_set(by, j, A, B, t_land, dbA, champ, mode, n_gen, rng, k_set, rev):
         os.replace(os.path.join(rev, rendered[m][0]), os.path.join(rev, dst))
         q["options"].append(cands[m]); q["clips"].append(dst); q["seams"].append(rendered[m][1])
         q["plans"].append(plans[m]); q["critic"].append(round(sc[m], 4)); q["role"].append(role[o])
-        if role[o] == "critic top" or (o == 0 and role[0] == "critic top"):
+        if role[o] == "model top":
             q["model_pick"] = k
-        if role[o] == "plan top":
-            q["plan_pick"] = k
     for c, _ in rendered:
         f = os.path.join(rev, c)
         if os.path.exists(f) and os.path.basename(c).startswith(qid + "_p"):
@@ -1109,11 +1103,6 @@ def nightly(n: int = 15) -> dict:
     report = {"answers": len(_answers())}
     report["song_model"] = joinmodel.train(lib)
     report["taste_model"] = train_taste(lib)
-    try:                                         # 2026-11-27: the plan model (recipe -> your pick), used live and in sets
-        from . import planmodel
-        report["plan_model"] = planmodel.train()
-    except Exception as e:
-        report["plan_model"] = f"failed: {e}"
     # 2026-11-20: your picks also train a taste layer on the critic, which then chooses each set's favourite
     if os.path.exists(CRITIC_PY) and os.path.exists(CRITIC_PT):
         try:

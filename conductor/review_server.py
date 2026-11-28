@@ -29,6 +29,7 @@ FILES = {"/pins": PINS, "/ab_answers": AB_ANSWERS, "/moments_answers": MOM_ANSWE
 LIVE = {"proc": None}
 TWEAK = {"by": None, "n": 0}
 import threading as _threading
+_SAVE_LOCK = _threading.Lock()
 _TWEAK_LOCK = _threading.Lock()
 
 
@@ -228,16 +229,18 @@ class H(SimpleHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         pins = json.loads(self.rfile.read(n) or b"[]")
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        tmp = target + ".tmp"
-        json.dump(pins, open(tmp, "w", encoding="utf-8"), indent=1)
-        for attempt in range(60):                   # Windows: a reader (e.g. a trainer renderer) can hold it briefly
-            try:
-                os.replace(tmp, target)
-                break
-            except PermissionError:
-                time.sleep(0.05 * (1 + attempt // 10))
-        else:
-            self.send_response(503); self.end_headers(); return
+        tmp = target + f".tmp{_threading.get_ident()}"   # own temp file: two overlapping saves can't trip each other
+        with _SAVE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(pins, fh, indent=1)
+            for attempt in range(60):               # Windows: a reader (e.g. a trainer renderer) can hold it briefly
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    time.sleep(0.05 * (1 + attempt // 10))
+            else:
+                self.send_response(503); self.end_headers(); return
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(b'{"ok":true}')
 
