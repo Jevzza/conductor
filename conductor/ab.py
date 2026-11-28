@@ -255,10 +255,13 @@ def quad_pairs(a) -> list[tuple[int, int]]:
     n = len(a["quad"]["options"])
     if b is None or b == w:
         return []
-    fine = fine_set(a)
-    others = [k for k in range(n) if k != b]
-    mid = [k for k in others if k != w]
-    return [(b, k) for k in others] + ([(k, w) for k in mid if not (w in fine and k not in fine)] if w is not None else [])
+    # 2026-11-28 (user: "it should only ever see one right and one wrong"): only CLEAR head-to-heads, a kept
+    # option (best or fine) over a rejected one. Shades (best vs fine, meh vs worst) taught noise: 59% -> 61%
+    # on unseen clear pairs. Answers from before the Fine mark: only best over worst is certain.
+    if a.get("fine") is None:
+        return [(b, w)] if w is not None else []
+    keep = fine_set(a)
+    return [(x, y) for x in sorted(keep) for y in range(n) if y not in keep]
 
 
 def _rank(a):
