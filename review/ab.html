@@ -54,6 +54,7 @@ canvas.wave { width: 100%; height: 64px; display: block; border-radius: 6px; bac
 button { font: inherit; padding: 9px 8px; border-radius: 9px; border: 1px solid var(--line); background: #222a35; color: var(--ink); cursor: pointer; transition: transform .08s, border-color .15s, background .15s }
 button:hover { border-color: var(--accent) } button:active { transform: scale(.96) }
 .verdict .bfine.on { background: #5fbf6a1f; border-color: var(--good); animation: pop .25s } .pl.fine:not(.best) { border-color: #5fbf6a88 }
+.verdict .bclose.on { background: #e0c04a22; border-color: #e0c04a; animation: pop .25s } .pl.fine:not(.best) { border-color: #e0c04a88 }
 .verdict .bbest.on { background: #5fbf6a33; border-color: var(--good); animation: pop .25s } .verdict .bworst.on { background: #e0605a33; border-color: var(--bad); animation: pop .25s }
 kbd { font: 12px var(--mono); color: var(--muted); margin-left: 4px }
 .hop { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 7px; padding: 2px 6px } .hop .nm { color: var(--ink) }
@@ -201,7 +202,7 @@ function show() {
     if (hot.has(q.clips[k])) d.classList.add("conflicted");
     d.innerHTML = `<h2>${L[k]}${hot.has(q.clips[k]) ? ' <span class="cf">conflict</span>' : ""} <span class="eq">${"<i></i>".repeat(5)}</span><kbd>${PLAY[k].toUpperCase()}</kbd></h2>
       <canvas class="wave" id="cv${k}"></canvas><canvas class="lanes" id="ln${k}"></canvas><div class="row hops"></div><div class="row wrongs">Wrong music:</div>
-      <div class="verdict"><button class="bbest" title="I'd play this in the finished mod">✓ Good<kbd>${BEST[k]}</kbd></button><button class="bfine" title="Can't tell - leave it out of training">? Unsure<kbd>${FINE[k]}</kbd></button><button class="bworst" title="Not good enough for the finished mod">✕ Bad<kbd>${WORST[k].toUpperCase()}</kbd></button></div>
+      <div class="verdict"><button class="bbest" title="I'd play this in the finished mod">✓ Good<kbd>${BEST[k]}</kbd></button><button class="bclose" title="Almost - the right idea, something's off (Tweak it to show what)">≈ Close<kbd>${FINE[k]}</kbd></button><button class="bfine" title="Can't tell - leave it out of training">?</button><button class="bworst" title="Not good enough for the finished mod">✕ Bad<kbd>${WORST[k].toUpperCase()}</kbd></button></div>
       <div class="row"><button class="btw" title="Edit the lanes: drag points to change when and how loud each layer plays">✎ Tweak</button></div><div class="tw" hidden></div>`;
     d.addEventListener("click", e => { if (!e.target.closest("button") && e.target.tagName !== "CANVAS") play(k, null, true); });
     d.querySelector("canvas").addEventListener("click", e => { e.stopPropagation(); const rc = e.currentTarget.getBoundingClientRect(), wv = waves[q.clips[k]];
@@ -209,6 +210,7 @@ function show() {
     d.querySelector(".bbest").onclick = e => { e.stopPropagation(); mark("good", k); };
     d.querySelector(".bworst").onclick = e => { e.stopPropagation(); mark("bad", k); };
     d.querySelector(".bfine").onclick = e => { e.stopPropagation(); mark("unsure", k); };
+    d.querySelector(".bclose").onclick = e => { e.stopPropagation(); mark("close", k); };
     d.querySelector(".btw").onclick = e => { e.stopPropagation(); tweakPanel(k); };
     d.querySelector(".tw").addEventListener("click", e => e.stopPropagation());
     const steps = r.steps || [], seams = q.seams[k] || [], hb = d.querySelector(".hops");
@@ -388,13 +390,14 @@ function tweakReset(k) {
 function refresh() {
   for (let k = 0; k < 4; k++) { const d = $("pl" + k); if (!d) continue;
     d.classList.toggle("best", st.v[k] === "good"); d.classList.toggle("worst", st.v[k] === "bad"); d.classList.toggle("heard", st.heard.has(k));
-    d.querySelector(".bfine").classList.toggle("on", st.v[k] === "unsure");
+    d.querySelector(".bfine").classList.toggle("on", st.v[k] === "unsure"); d.querySelector(".bclose").classList.toggle("on", st.v[k] === "close");
+    d.classList.toggle("fine", st.v[k] === "close");
     d.querySelector(".bbest").classList.toggle("on", st.v[k] === "good"); d.querySelector(".bworst").classList.toggle("on", st.v[k] === "bad"); }
   $("next").disabled = !ready();
 }
 const FINE = ["5", "6", "7", "8"];
 // 2026-11-28: every option is judged on its own against the finished mod - Good / Bad / Unsure. No forced
-// best or worst: a "least bad" pick can no longer be taught as right, and close calls aren't forced.
+// best or worst: a "least bad" pick can no longer be taught as right. Close = almost (user: nothing is perfect yet).
 function ready() { return [0, 1, 2, 3].every(k => !$("pl" + k) || st.v[k]); }
 function mark(v, k) {
   st.v[k] = st.v[k] === v ? undefined : v; refresh();
@@ -463,7 +466,7 @@ function tally() {
   const route = (r, hm, v) => { const steps = (r && r.steps) || []; steps.forEach((s, k) => { if (hm && hm[k]) add(s.style, hm[k]); else if (v && steps.length === 1) add(s.style, v); }); };
   for (const a of raw) {
     if (a.kind === "quad") { a.quad.options.forEach((r, k) => {
-        const v = a.verdict ? (a.verdict[k] === "good" ? 1 : a.verdict[k] === "bad" ? -1 : 0)
+        const v = a.verdict ? (a.verdict[k] === "good" ? 1 : a.verdict[k] === "bad" ? -1 : a.verdict[k] === "close" ? 0.5 : 0)
           : a.all === "good" ? 1 : a.all === "bad" ? -1 : a.best === k ? 1 : a.worst === k ? -1 : 0;
         route(r, (a.hops || {})[k], v); }); continue; }
     const p = a.pair; if (!p) continue;
@@ -497,7 +500,8 @@ async function submit(all) {
   session.n++;
   if (all === "bad") { session.streak = 0; $("card").classList.remove("shake"); void $("card").offsetWidth; $("card").classList.add("shake"); toast("All bad", "#e0605a"); }
   else { session.streak++; const rc = $("pl0").getBoundingClientRect(), ng = Object.values(verdict).filter(x => x === "good").length;
-    toast(all ? "All good" : `${ng} good`, "#5fbf6a");
+    const nc = Object.values(verdict).filter(x => x === "close").length;
+    toast(all ? "All good" : `${ng} good · ${nc} close`, "#5fbf6a");
     confetti(rc.x + rc.width / 2, rc.y + 30, ["#5fbf6a", "#f0a54a", "#ffffff"], 50); }
   if (session.n % 5 === 0) setTimeout(() => { toast(`${session.n} sets! (${session.n * 5} comparisons)`, "#f0a54a"); confetti(innerWidth / 2, innerHeight / 2, ["#f0a54a", "#6aa9d6", "#c58be0", "#5fbf6a"], 120); }, 600);
   board(); i++; show();
@@ -511,7 +515,7 @@ document.addEventListener("keydown", e => {
   if (PLAY.includes(k) && k.length === 1) play(PLAY.indexOf(k), null, true);
   else if (BEST.includes(k) && k.length === 1) mark("good", BEST.indexOf(k));
   else if (WORST.includes(k) && k.length === 1) mark("bad", WORST.indexOf(k));
-  else if (FINE.includes(k) && k.length === 1) mark("unsure", FINE.indexOf(k));
+  else if (FINE.includes(k) && k.length === 1) mark("close", FINE.indexOf(k));
   else if (k === "enter") { e.preventDefault(); submit(); }
   else if (k === "0") submit("bad"); else if (k === "9") submit("good");
   else if (k === "c") { $("chain").checked = !$("chain").checked; }
