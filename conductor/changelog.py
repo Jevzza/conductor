@@ -102,11 +102,18 @@ def rated() -> list[dict]:
     return out
 
 
+# user 2026-11-28: before the chat said what the music actually did, ratings were often of a plain song
+# change mistaken for a transition - noise. Ratings from before then are kept on file but not trained on.
+CHAT_EXPLAINS_FROM = 1795491848.0           # 2026-11-23 21:44 local (conductor/feed.py, "chat shows only what the MUSIC did")
+
+
 def rows(lib) -> list[dict]:
     """Labelled joins for training: the change as a route, good = your thumb."""
     by = {t.title for t in lib.tracks}
     out = []
     for r in rated():
+        if r.get("wall", 0) < CHAT_EXPLAINS_FROM:
+            continue
         c = r["change"]
         if not c.get("a") or c["a"] not in by or c["b"] not in by or c["a"] == c["b"] and not c.get("planned"):
             continue
