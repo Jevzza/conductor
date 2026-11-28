@@ -84,7 +84,7 @@ def labelled(lib) -> list[dict]:
     for a in _answers():
         p = a["pair"]
         d = _ctx_dir(p.get("context"))
-        p = dict(p, a=dict(p["a"], dir=d), b=dict(p["b"], dir=d))
+        p = dict(p, a=dict(p["a"], dir=d, _at=a.get("at")), b=dict(p["b"], dir=d, _at=a.get("at")))
         if a["choice"] == "marks_only":
             for h, m in zip(routes.hops(by, p["a"]), a["hops"]["a"] or []):
                 if m:
@@ -96,7 +96,7 @@ def labelled(lib) -> list[dict]:
                     rows.append(dict(h, dir=d, good=int(m > 0), w=1.8))
         if a["choice"] in ("a", "b"):
             win, lose = (p["a"], p["b"]) if a["choice"] == "a" else (p["b"], p["a"])
-            kind = "how" if str(p.get("quad", "")).startswith("h") else "dest"
+            kind = "how" if str(p.get("quad", "")).startswith(("h", "g")) else "dest"     # g: generated recipe sets
             rows += [dict(win, good=1, w=2.0, _kind=kind), dict(lose, good=0, w=2.0, _kind=kind)]    # clean labels count double
         elif a["choice"] == "both_bad":
             rows += [dict(p["a"], good=0, w=1.5), dict(p["b"], good=0, w=1.5)]
@@ -105,45 +105,99 @@ def labelled(lib) -> list[dict]:
     return rows
 
 
+HALF_LIFE = None      # days; None = every answer counts the same
+AGE_FLOOR = 0.25
+
+
+def age_weight(at) -> float:
+    """2026-11-28 (user): newer answers judged better blends - fade older ones by age, never below AGE_FLOOR."""
+    if not HALF_LIFE or not at:
+        return 1.0
+    import datetime as _dt
+    try:
+        t = _dt.datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except ValueError:
+        return 1.0
+    days = (_dt.datetime.now(_dt.timezone.utc) - t).total_seconds() / 86400
+    return max(AGE_FLOOR, 0.5 ** (max(0.0, days) / HALF_LIFE))
+
+
+def taste_pairs(rows) -> list:
+    """(winner row, loser row, weight, group) for the one model. Your head-to-heads (A/B and four-way
+    answers, tweaks: they arrive as consecutive winner/loser rows of weight 2.0) plus, from the other
+    ratings (mission moments, per-change marks, in-game thumbs), a good and a bad one at the SAME moment."""
+    import zlib
+    grp = lambda r: zlib.crc32(f"{r['a']}|{round(r['t_out'])}".encode("utf-8"))
+    out, k = [], 0
+    rest = []
+    while k < len(rows):
+        r = rows[k]
+        if r.get("w") == 2.0 and k + 1 < len(rows) and rows[k + 1].get("w") == 2.0 and r["good"] == 1 and rows[k + 1]["good"] == 0:
+            out.append((r, rows[k + 1], 2.0 * age_weight(r.get("_at")), grp(r)))
+            k += 2
+            continue
+        rest.append(r)
+        k += 1
+    by_g = {}
+    for r in rest:
+        by_g.setdefault(grp(r), []).append(r)
+    for g, rs in by_g.items():
+        good, bad = [r for r in rs if r["good"]], [r for r in rs if not r["good"]]
+        pairs = [(x, y) for x in good for y in bad][:12]          # a busy moment can't drown the rest
+        for x, y in pairs:
+            out.append((x, y, min(x.get("w", 1.0), y.get("w", 1.0)) * age_weight(x.get("_at")), g))
+    return out
+
+
 def train_taste(lib, save: bool = True) -> dict:
+    """2026-11-28: ONE pairwise model - "which of these two would you rather hear?" - over the song pair,
+    the join and the blend recipe. Trained on head-to-heads only (pointwise good/bad labels mostly told it
+    which SONG PAIRS you like, so it was at chance on sets that differ only in the recipe)."""
     from sklearn.ensemble import HistGradientBoostingClassifier
-    from sklearn.metrics import roc_auc_score
-    from sklearn.model_selection import GroupKFold
     by = {t.title: t for t in lib.tracks}
     rows = [r for r in labelled(lib) if r["a"] in by and r["b"] in by]
-    F = [_feat(by, r) for r in rows]
-    keys = sorted(F[0])
-    X = np.array([[f[k] for k in keys] for f in F]); y = np.array([r["good"] for r in rows])
-    w = np.array([r.get("w", 1.0) for r in rows])
-    # user 2026-11-20: build-up-into-drop routes were in every set and always rated well, so the model
-    # learned "always ride a drop". Count them half so the other decisions carry weight.
     from . import routes as _routes
-    w = w * np.array([0.5 if len(_routes.as_route(r)["steps"]) > 1 else 1.0 for r in rows])
-    # one group per moment, so a moment never trains its own test. 2026-11-25: a STABLE hash - Python's hash()
-    # changes every run, which moved the folds and the scores by 3-4 points between identical runs
-    import zlib
-    g = np.array([zlib.crc32(f"{r['a']}|{round(r['t_out'])}".encode("utf-8")) for r in rows])
-    mk = lambda: HistGradientBoostingClassifier(max_depth=2, max_iter=150, learning_rate=0.05, l2_regularization=2.0)
-    p = np.zeros(len(y))
-    for tr, te in GroupKFold(n_splits=5).split(X, y, g):
-        p[te] = mk().fit(X[tr], y[tr], sample_weight=w[tr]).predict_proba(X[te])[:, 1]
-    auc = float(roc_auc_score(y, p))
-    # the honest test: on A/B pairs it never saw, does it pick the one you picked?
-    ab_rows = [k for k, r in enumerate(rows) if r.get("w") == 2.0]
-    hits = [p[ab_rows[k]] > p[ab_rows[k + 1]] for k in range(0, len(ab_rows) - 1, 2)]
-    split = {}
-    for kind in ("dest", "how"):                 # 2026-11-25: where-to-go and how-to-join questions apart
-        hk = [p[ab_rows[k]] > p[ab_rows[k + 1]] for k in range(0, len(ab_rows) - 1, 2) if rows[ab_rows[k]].get("_kind") == kind]
-        if hk:
-            split[f"ab_{kind}_matched"] = f"{sum(hk)}/{len(hk)} ({100 * sum(hk) / len(hk):.0f}%)"
+    for r in rows:                     # user 2026-11-20: build-up-into-drop routes were in every set: count half
+        if len(_routes.as_route(r)["steps"]) > 1:
+            r["w"] = r.get("w", 1.0) * (0.5 if r.get("w") != 2.0 else 1.0)
+    pairs = taste_pairs(rows)
+    cache = {}
+    def fv(r):
+        if id(r) not in cache:
+            cache[id(r)] = _feat(by, r)
+        return cache[id(r)]
+    keys = sorted({k for a, b, _, _ in pairs for k in (*fv(a), *fv(b))})
+    vec = lambda r: np.array([fv(r).get(k, 0.0) for k in keys])
+    D = np.array([vec(a) - vec(b) for a, b, _, _ in pairs])
+    W = np.array([w for _, _, w, _ in pairs]); G = np.array([g % 5 for _, _, _, g in pairs])
+    X = np.vstack([D, -D]); y = np.r_[np.ones(len(D)), np.zeros(len(D))]; w = np.r_[W, W]; g = np.r_[G, G]
+    mk = lambda: HistGradientBoostingClassifier(max_depth=3, max_iter=200, learning_rate=0.05, l2_regularization=1.0)
+    hit = np.zeros(len(D), bool); ab_ = np.array([a.get("w") == 2.0 for a, _, _, _ in pairs])
+    for f in range(5):
+        tr, te = g != f, G == f
+        if te.any():
+            m = mk().fit(X[tr], y[tr], sample_weight=w[tr])
+            hit[te] = m.predict_proba(D[te])[:, 1] > 0.5
+    kind = np.array([a.get("_kind") for a, _, _, _ in pairs])
+    rep = {"head_to_heads": int(len(D)), "from_your_answers": int(ab_.sum()),
+           "ab_picks_matched": f"{hit[ab_].sum()}/{ab_.sum()} ({100 * hit[ab_].mean():.0f}%)" if ab_.any() else None,
+           "other_ratings_matched": f"{100 * hit[~ab_].mean():.0f}%" if (~ab_).any() else None}
+    import datetime as _dt
+    cut = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=4)).isoformat()
+    recent = ab_ & np.array([str(a.get("_at") or "") >= cut for a, _, _, _ in pairs])
+    if recent.any():
+        rep["last_4_days_matched"] = f"{hit[recent].sum()}/{recent.sum()} ({100 * hit[recent].mean():.0f}%)"
+    for kd in ("dest", "how"):
+        s_ = ab_ & (kind == kd)
+        if s_.any():
+            rep[f"ab_{kd}_matched"] = f"{hit[s_].sum()}/{s_.sum()} ({100 * hit[s_].mean():.0f}%)"
     model = mk().fit(X, y, sample_weight=w)
     if save:
-        if os.path.exists(TASTE):                # keep the previous model (2026-11-25: one got overwritten unbacked)
+        if os.path.exists(TASTE):
             import shutil
             shutil.copy2(TASTE, TASTE.replace(".pkl", ".prev.pkl"))
-        pickle.dump({"model": model, "keys": keys, "auc": auc, "n": len(y)}, open(TASTE, "wb"))
-    return {"labelled_joins": len(y), "auc_unseen": round(auc, 3),
-            "ab_picks_matched": f"{sum(hits)}/{len(hits)}" + (f" ({100 * sum(hits) / len(hits):.0f}%)" if hits else ""), **split}
+        pickle.dump({"model": model, "keys": keys, "pairwise": True, "n": len(D)}, open(TASTE, "wb"))
+    return rep
 
 
 _TM = None
@@ -162,9 +216,7 @@ def _taste_model():
 
 
 def taste(lib_by, j) -> float:
-    tm = _taste_model()
-    f = _feat(lib_by, j)
-    return float(tm["model"].predict_proba(np.array([[f[k] for k in tm["keys"]]]))[0, 1])
+    return taste_many(lib_by, [j])[0]
 
 
 def taste_many(lib_by, routes_, dir: str | None = None) -> list[float]:
@@ -174,8 +226,21 @@ def taste_many(lib_by, routes_, dir: str | None = None) -> list[float]:
     for r in routes_:
         f = _feat(lib_by, dict(r, dir=dir) if dir else r)
         f.setdefault("dir_up", 0.0); f.setdefault("dir_down", 0.0); f.setdefault("dir_same", 0.0)
-        X.append([f[k] for k in tm["keys"]])
-    return tm["model"].predict_proba(np.array(X))[:, 1].tolist() if X else []
+        X.append([f.get(k, 0.0) for k in tm["keys"]])
+    if not X:
+        return []
+    X = np.array(X)
+    if not tm.get("pairwise"):
+        return tm["model"].predict_proba(X)[:, 1].tolist()
+    # 2026-11-28: the model answers "does this one beat that one?" - each candidate's score is how often it
+    # wins against all the others (0.5 for a lone candidate)
+    n = len(X)
+    if n == 1:
+        return [0.5]
+    D = (X[:, None, :] - X[None, :, :]).reshape(n * n, -1)
+    P = tm["model"].predict_proba(D)[:, 1].reshape(n, n)
+    np.fill_diagonal(P, 0.0)
+    return (P.sum(1) / (n - 1)).tolist()
 
 
 # ── clips ───────────────────────────────────────────────────────────────────
