@@ -597,25 +597,26 @@ class StateDirector:
         names, w = zip(*self.LAYERED)
         style = self.UNLOCKED if unlocked else f"{self._lrng.choices(names, w)[0]}{self.LAYER_BARS}"
         t_land = float(s0["t_in"])
-        # 2026-11-27: the plan model (learned from your picks and tweaks: which layer plays when) chooses the
-        # recipe among the hand-made ones and a dozen freshly generated ones; the dice above if it isn't trained
+        # 2026-11-28: the ONE taste model (the same one that chose this move; it also learns which layer plays
+        # when from your picks and tweaks) chooses the recipe among the hand-made ones and a dozen generated ones
         try:
-            from . import ab, planmodel
+            from . import ab
             pool = ([self.UNLOCKED] if unlocked else [f"{n}{self.LAYER_BARS}" for n in names])
             pool += [ab._gen_sample(self._lrng, not unlocked) for _ in range(12)]
             drop = routes.lands_on_drop(B, t_land)
             ctx = {"locked": float(not unlocked), "bridge": float(unlocked), "glide": float(routes.STRETCH == "glide")}
-            scored = []
-            for st in dict.fromkeys(pool):
+            pool = list(dict.fromkeys(pool))
+            cands = []
+            for st in pool:
                 routes.register_gen(st)
-                v = planmodel.score({"a": cur.title, "steps": [{"b": B.title, "style": st}]}, routes.layer_plan(st, drop), ctx)
-                if v is not None:
-                    scored.append((v, st))
-            if scored:
-                v, style = max(scored)
-                print(f"    plan model: {style} ({v:+.2f}, best of {len(scored)} recipes)", flush=True)
+                cands.append(dict(r, steps=[dict(s0, style=st)], _plan=routes.layer_plan(st, drop), _pctx=ctx))
+            sc = ab.taste_many(by, cands)
+            if sc:
+                k = max(range(len(sc)), key=lambda i: sc[i])
+                style = pool[k]
+                print(f"    recipe: {style} ({sc[k]:.2f}, best of {len(sc)})", flush=True)
         except Exception as e:
-            print("    plan model skipped:", e, flush=True)
+            print("    recipe choice skipped:", e, flush=True)
         t_in = routes.lead_start(B, t_land, style)
         at = cur.next_bar(pos + 4.0)               # time to load stems and build the blend
         if t_in is None or t_in < 0 or at - pos > 7.0:
