@@ -168,6 +168,10 @@ class LocalPlayer(Player):
         self._stream.start()
 
     def _decode(self, path: str) -> np.ndarray:
+        from . import routes                       # 2026-11-29: one shared decoded copy (see routes.decoded)
+        return routes.decoded(path)
+
+    def _decode_own(self, path: str) -> np.ndarray:
         if path in self._cache:
             self._cache.move_to_end(path)
             return self._cache[path]
@@ -279,9 +283,14 @@ class LocalPlayer(Player):
         return music
 
     def _callback(self, outdata, frames, _time, _status):
+        _c0 = time.perf_counter()
         with self._lock:
             mix = self._render(frames)
             mix = self._mix_oneshots(frames, mix)
+        _ms = (time.perf_counter() - _c0) * 1000
+        if _ms > 0.5 * frames / self.SR * 1000 or _status:       # 2026-11-29: a block late enough to be heard
+            st = getattr(self, "_stalls", [0, 0.0])
+            self._stalls = [st[0] + 1, max(st[1], _ms)]
         step = frames / (self.trim_time * self.SR)
         start = self.trim
         if self.trim_target > start:
@@ -335,13 +344,19 @@ class LocalPlayer(Player):
             return int((fi if fi else self.PUNCH_PRE) * self.SR)
         return 0
 
-    def _rhythm_for(self, track):
-        """drums+bass stem for vertical layering (cache/stems/<key>_rhythm.flac), if analysed."""
+    def _rhythm_for(self, track, load: bool = True):
+        """drums+bass stem for vertical layering (cache/stems/<key>_rhythm.flac), if analysed.
+        2026-11-29: this ran INSIDE the audio callback on
+        the switch sample and reading the flac takes 0.3-0.5 s, ten 46 ms blocks the sound card never got.
+        The callback now asks with load=False (cached copy or nothing); _start loads it beforehand."""
         if track is None:
             return None
         key = "rhythm:" + track.path
         if key in self._cache:
             return self._cache[key]
+        if not load:
+            threading.Thread(target=self._rhythm_for, args=(track,), daemon=True).start()
+            return None
         try:
             import os
             import soundfile as sf
@@ -366,7 +381,7 @@ class LocalPlayer(Player):
             new, s0 = data
             deck = _Deck(new, s0, 1, cue.track, curve="linear")
             deck.gain = deck.target = 1.0
-            deck.rhythm = self._rhythm_for(cue.track)
+            deck.rhythm = self._rhythm_for(cue.track, load=False)
             for d in self._decks:
                 d.curve = "linear"
                 d.fade_out(int(0.004 * self.SR))      # it continues inside the built audio
@@ -376,7 +391,7 @@ class LocalPlayer(Player):
         style = getattr(cue, "style", "plain")
         if style == "sequence":
             deck = _Deck(data, int(cue.start * self.SR), int(0.02 * self.SR), cue.track, curve="power")
-            deck.rhythm = self._rhythm_for(cue.track)
+            deck.rhythm = self._rhythm_for(cue.track, load=False)
             self._decks.append(deck)
             self._current = deck
             return
@@ -387,7 +402,7 @@ class LocalPlayer(Player):
         curve = "linear" if style == "seam" else ("blend_in" if style == "blend" and new_song else "power")
         deck = _Deck(data, start - pre, pre if style in ("seam", "blend", "punch") else fade,
                      cue.track, curve=curve)
-        deck.rhythm = self._rhythm_for(cue.track)
+        deck.rhythm = self._rhythm_for(cue.track, load=False)
         for d in self._decks:
             if style == "punch" and d is self._current:
                 d.curve = "power" if getattr(cue, "ring", False) else "tail"
@@ -451,23 +466,59 @@ class LocalPlayer(Player):
         import time as _t
         t0 = _t.time()
         data = self._decode(cue.track.path)        # may take a moment; the switch beat may pass
+        self._rhythm_for(cue.track)                # off the audio thread: the callback only takes the cached one
+        while len(self._cache) > 2 * self._cache_size:
+            self._cache.popitem(last=False)
         t1 = _t.time()
+        # 2026-11-28 (standalone: "so buggy and hardly working"): the beat is picked before the decision and
+        # decode run; when they ran long it had passed and the blend was thrown away for a punch on a random
+        # later beat. Move the change to the next bar that leaves time to build it.
+        r_ = getattr(cue, "route", None) or {}
+        need = 2.5 if r_.get("layered") else 0.5      # a plain join builds in ~0.05 s
+        with self._lock:
+            cur = self._current
+            if cue.at is not None and cur is not None and cur.track is not None and cur.loop is None:
+                now_t = cur.pos / self.SR
+                if cue.at < now_t + need:
+                    import dataclasses
+                    new_at = float(cur.track.next_bar(now_t + need))
+                    if new_at > now_t + need * 0.5:
+                        print(f"[join] late by {now_t + need - cue.at:.1f}s: moved to the bar at {new_at:.1f}s", flush=True)
+                        cue = dataclasses.replace(cue, at=new_at)
         built = self._route_data(cue, data)        # learned join, rendered ahead of the beat
         t2 = _t.time()
+        # 2026-11-28 in game: a first layered build took 8.4 s (stems loading) and the blend fell back to a punch.
+        # The stems are cached now, so build it again for the next bar it can still make.
+        if getattr(cue, "route", None) and cue.at is not None:
+            with self._lock:
+                cur = self._current
+                late = (cur is not None and cur.track is not None and cur.loop is None
+                        and int(cue.at * self.SR) <= cur.pos + int(0.05 * self.SR))
+                if late:
+                    import dataclasses
+                    now_t = cur.pos / self.SR
+                    new_at = float(cur.track.next_bar(now_t + 3.0))
+            if late and new_at > now_t:
+                print(f"[join] built too late ({t2 - t1:.1f}s): building again for the bar at {new_at:.1f}s", flush=True)
+                cue = dataclasses.replace(cue, at=new_at)
+                t1 = _t.time()
+                built = self._route_data(cue, data)
+                t2 = _t.time()
         with self._lock:
             spare = ((int(cue.at * self.SR) - self._current.pos) / self.SR
                      if self._current is not None and cue.at is not None else None)
             if built is not None and self._current is not None and cue.at is not None                     and int(cue.at * self.SR) > self._current.pos and self._current.loop is None:
                 self._pending = (cue, built, int(cue.at * self.SR), -1)   # -1: hard swap onto the built audio
                 # 2026-11-23: user hears A/B joins as much better than in game - log whether the join made it
-                print(f"[join] {cue.route['style']} built (decode {t1 - t0:.2f}s + build {t2 - t1:.2f}s, "
-                      f"{spare:.2f}s to spare)", flush=True)
+                st, self._stalls = getattr(self, "_stalls", [0, 0.0]), [0, 0.0]
+                print(f"[join] {__import__('conductor.feed',fromlist=['x']).join_name(cue.route['style'])} built (decode {t1 - t0:.2f}s + build {t2 - t1:.2f}s, "
+                      f"{spare:.2f}s to spare)" + (f"  ! {st[0]} audio stall(s) since the last join, worst {st[1]:.0f} ms" if st[0] else ""), flush=True)
                 return
             if getattr(cue, "route", None):
                 why = ("build failed" if built is None and (spare is None or spare > 0) else
                        "beat already passed" if spare is not None and spare <= 0 else
                        "looping" if self._current is not None and self._current.loop is not None else "no current deck")
-                print(f"[join] MISSED {cue.route['style']} -> {cue.route.get('fallback') or cue.style}: {why} "
+                print(f"[join] MISSED {__import__('conductor.feed',fromlist=['x']).join_name(cue.route['style'])} -> {cue.route.get('fallback') or cue.style}: {why} "
                       f"(decode {t1 - t0:.2f}s + build {t2 - t1:.2f}s, spare {spare if spare is None else round(spare, 2)}s)",
                       flush=True)
                 import dataclasses

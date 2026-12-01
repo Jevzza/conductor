@@ -33,6 +33,41 @@ _SAVE_LOCK = _threading.Lock()
 _TWEAK_LOCK = _threading.Lock()
 
 
+def _clean_answers(rows: list) -> list:
+    """Trainer answers as saved by the page, minus accidents: the same set saved again within 5 s (a held or
+    double-tapped Enter/0/9), and any answer listed in ab/removed.json (taken back so the set comes round again)."""
+    from datetime import datetime
+    try:
+        gone = set(json.load(open(os.path.join(ROOT, "ab", "removed.json"), encoding="utf-8")))
+    except Exception:
+        gone = set()
+    try:                                             # 2026-11-30: a hand-made fix was lost when the page saved its own list
+        fix = json.load(open(os.path.join(ROOT, "ab", "corrections.json"), encoding="utf-8"))
+    except Exception:
+        fix = {}
+    for a in rows:
+        c = fix.get(a.get("at")) if isinstance(a, dict) and a.get("kind") == "quad" else None
+        if c and c.get("quad") == (a.get("quad") or {}).get("id"):
+            a["verdict"].update(c["verdict"])
+            a["edited"] = c.get("why")
+    def t(a):
+        try:
+            return datetime.fromisoformat(str(a.get("at")).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return None
+    out = []
+    for a in rows:
+        if isinstance(a, dict) and a.get("at") in gone:
+            continue
+        if out and isinstance(a, dict) and a.get("kind") == "quad" and out[-1].get("kind") == "quad":
+            qa, qb = (a.get("quad") or {}).get("id"), (out[-1].get("quad") or {}).get("id")
+            ta, tb = t(a), t(out[-1])
+            if qa and qa == qb and ta is not None and tb is not None and 0 <= ta - tb < 5:
+                continue
+        out.append(a)
+    return out
+
+
 def _feed_procs():
     """Background trainer renderers (trainer_feed.py) and everything they started (critic, ffmpeg)."""
     try:
@@ -90,9 +125,10 @@ def _tweak_render_now(body: dict) -> dict:
         try:
             seams = routes.render(TWEAK["by"], r, os.path.join(ROOT, clip))
             plan = routes.LAST_PLAN
+            muted = list(getattr(routes, "LAST_MUTED", []))
         finally:
             routes.TWEAKS = {}
-    return {"clip": clip, "seams": seams, "plan": plan}
+    return {"clip": clip, "seams": seams, "plan": plan, "muted": muted}
 LIVE_DIR = os.path.join(ROOT, "live")
 
 
@@ -228,6 +264,8 @@ class H(SimpleHTTPRequestHandler):
         target = FILES[route]
         n = int(self.headers.get("Content-Length", 0))
         pins = json.loads(self.rfile.read(n) or b"[]")
+        if route == "/ab_answers" and isinstance(pins, list):
+            pins = _clean_answers(pins)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         tmp = target + f".tmp{_threading.get_ident()}"   # own temp file: two overlapping saves can't trip each other
         with _SAVE_LOCK:

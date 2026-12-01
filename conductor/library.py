@@ -366,6 +366,13 @@ class Library:
                 print(f"Song Map: {n} sections follow your labels")
         except Exception as e:
             print("Song Map not applied:", e)
+        try:
+            from .wrongparts import apply as apply_wrong
+            n = apply_wrong(lib)
+            if n:
+                print(f"Wrong-music marks: {n} sections kept out of the states you marked them wrong for")
+        except Exception as e:
+            print("Wrong-music marks not applied:", e)
         return lib
 
     def summary(self) -> str:

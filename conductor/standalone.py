@@ -37,7 +37,10 @@ def _style_name(style: str) -> str:
         nm = {"basscarry": "Bass carry", "rhyfirst": "Rhythm first", "drumbridge": "Drum bridge",
               "melfirst": "Melody first", "hookover": "Hook over", "breakdown": "Breakdown"}[m.group(1)]
         return f"Layered: {nm} ({m.group(2)} bars)"
-    m = re.match(r"gen(\d)_", style)
+    from .states import StateDirector
+    if style == StateDirector.UNLOCKED:
+        return "Layered: fallback AI blend (4 bars, fixed: beats not steady)"
+    m = re.match(r"gen(\d+)_", style)
     if m:
         return f"Layered: AI blend ({m.group(1)} bars)"
     m = re.match(r"xfade(\d)", style)
@@ -91,7 +94,9 @@ class Session:
         if self.director is None:
             self.msg = "No songs ready yet - add or pick a playlist below"
             return
-        with self.lock:
+        # 2026-11-28: no lock here - a decision in progress holds it for up to a few seconds, and a press must
+        # land at once (plain assignments; the director picks the new state up on its next tick)
+        if True:
             self.press_t = time.monotonic()                 # the display's lead-in starts at the press
             if st != self.state:
                 self.pressed_from = self.state if self.started else None
@@ -179,6 +184,14 @@ class Session:
             if self.director is None:
                 self.director = StateDirector(lib, ratings=self.ratings)
                 self.director.forced_state = self.state
+                def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
+                    try:
+                        from . import ab as _ab, policy as _pol
+                        _ab._taste_model(); _pol.current()
+                    except Exception as e:
+                        print('warm-up skipped:', e, flush=True)
+                import threading as _th
+                _th.Thread(target=_warm, daemon=True).start()
             else:
                 self.director.lib = lib
                 if self.started:
@@ -248,6 +261,9 @@ class Session:
         old = self.player.now_playing() or self.director.track
         now = time.monotonic()
         starts_in = max(0.0, (cue.at - pos) if (cue.at is not None and pos is not None) else (cue.delay or 0.0))
+        # 2026-11-28: position() counts samples handed to the
+        # sound card; you hear them one output buffer later (~0.19 s here), so the playhead waits for that too
+        lat = float(getattr(getattr(self.player, "_stream", None), "latency", 0.0) or 0.0)
         layered = bool(r.get("layered")) or style in routes.LAYER_STYLES
         if layered:
             length = routes._bars_len(cue.track, float(cue.start), routes.LEAD_STYLES.get(style, 4))
@@ -269,7 +285,7 @@ class Session:
         self.change = {"id": int(now * 1000), "from_state": frm, "to_state": self.state,
                        "from": old.title if old else "", "to": cue.track.title, "same_song": same,
                        "style": style, "kind": _style_name(style), "layered": layered,
-                       "t0": now + starts_in, "length": round(float(length), 2), "lanes": lanes,
+                       "t0": now + starts_in + lat, "length": round(float(length), 2), "lanes": lanes,
                        "lead": round(now + starts_in - self.press_t if now - getattr(self, "press_t", -1e9) < 30
                                      else starts_in, 2),
                        "plan_from": id(routes.LAST_PLAN), "actual": False}
@@ -282,6 +298,7 @@ class Session:
             c = self.change
             if c["layered"] and not c["actual"] and routes.LAST_PLAN and id(routes.LAST_PLAN) != c["plan_from"]:
                 c["lanes"], c["actual"] = routes.LAST_PLAN, True        # the blend as the player really built it
+                c["length"] = round(c["length"] + getattr(routes, "LAST_SHIFT", 0) / routes.SR, 2)   # tempo glide: real length
             now = time.monotonic()
             ch = {k: v for k, v in c.items() if k not in ("t0", "plan_from")}
             ch["starts_in"] = round(c["t0"] - now, 2)
@@ -463,6 +480,16 @@ def serve(sess: Session, host: str, port: int) -> None:
 
 
 def main(playlist: str | None = None, port: int = 8770, lan: bool = False, cache: str | None = None) -> None:
+    # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
+    # while the game ran); one thread is 3x faster even lightly loaded
+    try:
+        import os as _os
+        _os.environ["OMP_NUM_THREADS"] = "1"
+        import sklearn.ensemble  # noqa: F401  (load OpenMP now so the limit applies)
+        from threadpoolctl import threadpool_limits as _tpl
+        _tpl(1)
+    except Exception:
+        pass
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sess = Session(playlist, cache or os.path.join(here, "cache"))
     threading.Thread(target=sess.run, daemon=True).start()

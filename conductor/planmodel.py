@@ -21,7 +21,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AB = os.path.join(HERE, "review", "ab")
 MODEL = os.path.join(HERE, "cache", "plan_model.json")
-LANES = ["A drums", "A bass", "A melody", "B drums", "B bass", "B melody", "A hook", "B hook", "A sound", "B sound"]
+LANES = ["A drums", "A bass", "A melody", "B drums", "B bass", "B melody", "A hook", "B hook", "A sound", "B sound",
+         "B hook gap"]                            # 2026-11-30: played in rated options, the model could not see it
 N = 8                                         # gain samples per lane across the blend
 GLIDE_START = 1795749700                      # first glide-era AI set (2026-11-26 21:15)
 
@@ -50,6 +51,34 @@ def plan_of(opt, stored=None):
         return routes.layer_plan(st, True)
     except Exception:
         return None
+
+
+GUARD_FROM = "2026-11-30T23:00"                # before this the page always cut A's singing where the guard said so
+
+
+def heard(a, k):
+    """2026-11-30: the lanes as they PLAYED for
+    option k of answer a, from the layers the page mixed: muted / silenced lanes are absent, vocal cuts are in the
+    level, every lane is there. None = no layers saved (an older mixed clip): use the stored plan."""
+    q = a.get("quad") or {}
+    S = (q.get("stems") or [])
+    S = S[k] if k < len(S) else None
+    if not S:
+        return None
+    g = a.get("guard")
+    guard = bool(g) if g is not None else str(a.get("at") or "") < GUARD_FROM
+    out = []
+    for l in S["lanes"]:
+        m = l.get("mult")
+        if l.get("mute") or l["lane"] not in LANES or (m and max(m) < 0.05 and guard):
+            continue
+        pts = [[float(x), float(v)] for x, v in l["pts"]]
+        if m and guard:
+            xs = np.linspace(0, 1, 65)
+            mm = np.interp(xs, np.linspace(0, 1, len(m)), m)
+            pts = [[float(x), float(_gain(pts, x) * c)] for x, c in zip(xs, mm)]
+        out.append({"lane": l["lane"], "pts": pts})
+    return out
 
 
 def _apply_edit(plan, edit):
@@ -142,15 +171,17 @@ def dataset():
         opts, stored = q["options"], (q.get("plans") or [None] * len(q["options"]))
         F = []
         for k, o in enumerate(opts):
-            F.append(features(o, plan_of(o, stored[k] if k < len(stored) else None), _ctx(q, o)))
+            F.append(features(o, heard(a, k) or plan_of(o, stored[k] if k < len(stored) else None), _ctx(q, o)))
         wt = _weight(q)
         for x, y in ab.training_pairs(a, nz):
             pairs.append((F[x], F[y], q["id"], wt))
         rank = ab._rank(a) or {}
         for k, e in (a.get("edits") or {}).items():          # your tweak beats what you edited and all below it
             k = int(k)
+            if k in ab.faulty().get(q["id"], ()):
+                continue
             o = opts[k]
-            pe = _apply_edit(plan_of(o, stored[k] if k < len(stored) else None), e)
+            pe = _apply_edit(heard(a, k) or plan_of(o, stored[k] if k < len(stored) else None), e)
             fe = features(o, pe, _ctx(q, o))
             mine = rank.get(q["clips"][k], 1)
             pairs.append((fe, F[k], q["id"], 2.0 * wt))

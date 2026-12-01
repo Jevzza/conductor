@@ -204,6 +204,8 @@ _TM = None
 
 
 _TM_MTIME = None
+import threading as _threading
+_TM_LOCK = _threading.Lock()
 
 
 def _taste_model():
@@ -211,7 +213,9 @@ def _taste_model():
     global _TM, _TM_MTIME
     m = os.path.getmtime(TASTE)
     if _TM is None or m != _TM_MTIME:
-        _TM, _TM_MTIME = pickle.load(open(TASTE, "rb")), m
+        with _TM_LOCK:                      # 2026-11-29: warm-up + planner threads loaded it twice at once
+            if _TM is None or m != _TM_MTIME:
+                _TM, _TM_MTIME = pickle.load(open(TASTE, "rb")), m
     return _TM
 
 
@@ -380,7 +384,9 @@ def _answers() -> list[dict]:
         q = a["quad"]
         from . import planmodel as _pm
         stored = q.get("plans") or [None] * len(q["options"])
-        opts = [dict(o, _plan=stored[k] if k < len(stored) else None, _pctx=_pm._ctx(q, o)) for k, o in enumerate(q["options"])]
+        flt = faulty().get(q["id"], set())
+        opts = [dict(o, _plan=_pm.heard(a, k) or (stored[k] if k < len(stored) else None), _pctx=_pm._ctx(q, o))
+                for k, o in enumerate(q["options"])]
         mk = lambda i, j, ch, hops=None: {"pair": {"id": f"{q['id']}_{i}{j}", "context": q["context"], "a": opts[i], "b": opts[j],
                                                    "model_pick": ("a" if q.get("model_pick") == i else "b" if q.get("model_pick") == j else None),
                                                    "quad": q["id"]},
@@ -390,7 +396,10 @@ def _answers() -> list[dict]:
             tp = training_pairs(a, nz)
             out += [mk(x, y, "a") for x, y in tp]
             if not tp:                         # one grade only: all Good / all Bad stand alone (all Close: nothing)
-                good, bad = sorted(fine_set(a)), sorted(bad_set(a))
+                gr = {int(k_): v for k_, v in a["verdict"].items() if v in GRADE and int(k_) not in flt}
+                good, bad = sorted(k_ for k_, v in gr.items() if v == "good"), sorted(k_ for k_, v in gr.items() if v == "bad")
+                if len(set(gr.values())) > 1:        # mixed grades but no usable comparison (noisy set): nothing certain
+                    good = bad = []
                 same, ch = (good, "both_good") if good else (bad, "both_bad")
                 out += [mk(same[i], same[min(i + 1, len(same) - 1)], ch) for i in range(0, len(same), 2)]
         elif a.get("all") in ("bad", "good"):
@@ -405,6 +414,8 @@ def _answers() -> list[dict]:
                 out.append(p)
         for k, e in (a.get("edits") or {}).items():      # your Tweak beats the option as it was
             k = int(k)
+            if k in flt:
+                continue
             ed = _pm._apply_edit(_pm.plan_of(opts[k], opts[k]["_plan"]), e)
             if ed:
                 out.append({"pair": {"id": f"{q['id']}_tw{k}", "context": q["context"], "a": dict(opts[k], _plan=ed),
@@ -676,7 +687,26 @@ def contradictions(raw=None) -> dict:
     return out
 
 
+FAULTY = os.path.join(AB, "faulty.json")     # {set id: options}: judged with a fault the AI can't see (2026-11-30)
+USE_FAULTY = False                            # audit only: train with them in, to compare
+
+
+def faulty() -> dict:
+    if USE_FAULTY:
+        return {}
+    try:
+        return {q: set(v["options"]) for q, v in json.load(open(FAULTY, encoding="utf-8")).items()}
+    except (OSError, ValueError):
+        return {}
+
+
 def training_pairs(a, nz) -> list[tuple[int, int]]:
+    """_training_pairs minus the comparisons that touch a faulty option."""
+    bad = faulty().get(a["quad"]["id"], ())
+    return [p for p in _training_pairs(a, nz) if p[0] not in bad and p[1] not in bad]
+
+
+def _training_pairs(a, nz) -> list[tuple[int, int]]:
     """(winner, loser) head-to-heads one first answer contributes, after the noisy marks: dropped bad
     questions and ties, doubled confirmations, and majority verdicts from tie-breaker repeats."""
     qid = a["quad"]["id"]
@@ -876,8 +906,29 @@ def _gen_sample(rng, tm: bool) -> str:
         b[0] = b[1] = min(L, max(gone, a[2] + fb(2)))
         hook = (rng.randint(gone + 1, L - 1), 1) if hook[0] and gone + 1 <= L - 1 else (0, 0)
     loud = int(rng.random() < 0.5)               # ...and teases at full level, solo and on the beat
+    # 2026-11-30: long blends bring B in through the whole blend, not in the last bar: most new
+    # recipes ramp B up or tease it in bursts; 1 in 4 keeps the old switch-on shape so the model can compare
+    ramp = rng.choices((0, 1, 2, 3) if tm else (0, 1, 2), (0.25, 0.3, 0.25, 0.2) if tm else (0.25, 0.35, 0.4))[0]
     return routes.gen_name({"L": L, "a": a, "b": b, "fade": fade, "hook": hook, "loud": loud,
-                            "trail": int(rng.random() < 0.4)})
+                            "trail": int(rng.random() < 0.4), "ramp": ramp})
+
+
+FALLBACK_RATINGS = 12          # bridge sets carry the fixed fallback blend until you've rated it this often
+
+
+def _fallback_rated() -> int:
+    from .states import StateDirector
+    try:
+        raw = json.load(open(os.path.join(AB, "answers.json"), encoding="utf-8"))
+    except Exception:
+        return 0
+    n = 0
+    for a in raw:
+        q, v = a.get("quad") or {}, a.get("verdict") or {}
+        for k, o in enumerate(q.get("options") or []):
+            if (o.get("steps") or [{}])[0].get("style") == StateDirector.UNLOCKED and v.get(str(k)):
+                n += 1
+    return n
 
 
 def _gen_set(by, j, A, B, t_land, dbA, champ, mode, n_gen, rng, k_set, rev):
@@ -886,6 +937,11 @@ def _gen_set(by, j, A, B, t_land, dbA, champ, mode, n_gen, rng, k_set, rev):
     from . import routes
     ctrl = f"drumbridge{rng.choice((4, 8))}h" if mode == "beat" else None
     styles = list(dict.fromkeys(_gen_sample(rng, mode == "beat") for _ in range(n_gen)))
+    fb = None
+    if mode != "beat" and _fallback_rated() < FALLBACK_RATINGS:
+        from .states import StateDirector
+        fb = StateDirector.UNLOCKED                # 2026-11-29: out of the game's line-up until you've rated it
+        styles = [fb] + [s for s in styles if s != fb]
     cands = []
     for st in styles + ([ctrl] if ctrl else []):
         routes.register_gen(st)
@@ -925,6 +981,9 @@ def _gen_set(by, j, A, B, t_land, dbA, champ, mode, n_gen, rng, k_set, rev):
     if len(gen_ok) < 3 or not yard:
         return None
     pick = gen_ok[:2] + [rng.choice(gen_ok[2:])] + [yard[0]]
+    fbm = next((m for m in gen_ok if fb and routes.as_route(cands[m])["steps"][0]["style"] == fb), None)
+    if fbm is not None and fbm not in pick:
+        pick[2] = fbm                              # the fixed fallback takes the wildcard's place
     role = ["model top", "model 2nd", "wildcard", "yardstick"]
     order = list(range(4)); rng.shuffle(order)
     q = {"id": qid, "kind": "how", "mode": mode, "gen": True, "context": j["context"], "options": [], "clips": [],
@@ -1017,8 +1076,12 @@ def make_how(lib, n: int = 12, seed: int | None = None, cross: float = 0.75, onl
         chill_pool = [r for r in pool if okb(r) and routes.chill_at(by[routes.as_route(r)["steps"][0]["b"]],
                                                                        routes.as_route(r)["steps"][0]["t_in"] + 0.1)]
         n_beat = sum(1 for qq in quads if qq.get("mode") == "beat")
-        mode = "beat" if beat_pool and (n_beat < n / 2 or not chill_pool) else "bridge" if chill_pool else None
-        if mode is None or (mode == "beat" and n_beat >= (n + 1) // 2) or (mode == "bridge" and len(quads) - n_beat >= (n + 1) // 2):
+        if want_cross:                       # 2026-11-30: tempos that don't meet were 81-88 % Bad however joined, and
+            chill_pool = []                  # a new song INTO calm 81 % (same song 45 %): neither is made any more
+            if st_now == "calm":
+                continue
+        mode = "beat" if beat_pool and (want_cross or n_beat < n / 2 or not chill_pool) else "bridge" if chill_pool else None
+        if mode is None or (mode == "beat" and not want_cross and n_beat >= (n + 1) // 2) or (mode == "bridge" and len(quads) - n_beat >= (n + 1) // 2):
             continue
         try:
             champ = max(beat_pool if mode == "beat" else chill_pool, key=lambda r: taste(by, r))
@@ -1118,6 +1181,39 @@ def add_repeats(quads: list, k: int, rng=None) -> list:
         q["repeat_of"], q["id"] = src["id"], f"r{int(time.time())}_{len(out)}"
         out.insert(rng.randrange(len(out) + 1), q)
     return out
+
+
+def with_stems(by, q: dict) -> dict:
+    """2026-11-29: render each layered
+    option once more with every layer written unbaked beside its clip (<clip>_st/). The trainer page mixes those
+    itself from the lanes, so a tweak plays instantly and nothing is re-rendered. Other options are left as is."""
+    import copy
+    from . import routes
+    rev = os.path.join(HERE, "review")
+    q = dict(q, clips=list(q["clips"]), seams=list(q["seams"]),
+             plans=list(q.get("plans") or [None] * len(q["options"])), stems=[None] * len(q["options"]))
+    for k, o in enumerate(q["options"]):
+        st = (o.get("steps") or [{}])[0].get("style", "")
+        routes.register_gen(st)
+        if st not in routes.LAYER_STYLES:
+            continue
+        r = copy.deepcopy(o)
+        if q.get("stretch"):
+            r["stretch"] = q["stretch"]
+        keep, routes.STEMS_OUT = routes.STEMS_OUT, True
+        # 2026-11-30: a NEW file name every time - rewriting a clip the trainer page is playing gave it half-written
+        # layers ("layers didn't load")
+        clip = f"ab/clips/{q['id']}_s{k}_{int(time.time() * 1000) % 10**9}.mp3"
+        try:
+            routes.LAST_PLAN = None
+            seams = routes.render(by, r, os.path.join(rev, clip))
+            if routes.LAST_STEMS:
+                q["clips"][k], q["seams"][k], q["plans"][k], q["stems"][k] = clip, seams, routes.LAST_PLAN, routes.LAST_STEMS
+        except Exception as e:
+            print("   stems failed:", q["id"], k, repr(e)[:160], flush=True)
+        finally:
+            routes.STEMS_OUT = keep
+    return q
 
 
 def make_doubt(lib, k: int = 1, queued=()) -> list:
