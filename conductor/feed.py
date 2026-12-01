@@ -59,6 +59,20 @@ JOIN_NAMES = {"xfade1": "1-bar blend", "xfade2": "2-bar blend", "xfade4": "4-bar
               "echo": "echo out", "punch": "punch in", "game": "Darktide-style (game's own rules)"}
 
 
+def join_name(style: str) -> str:
+    """What a join is called in the log (2026-11-29: "gen4_..." read like an old generation - the number is
+    the blend's length in bars). Ids stay as they are: your ratings and the models are keyed on them."""
+    import re
+    from .states import StateDirector
+    style = style or ""
+    if style == StateDirector.UNLOCKED:
+        return "fallback AI blend (4 bars, fixed: beats not steady)"
+    m = re.match(r"gen(\d+)_", style)
+    if m:
+        return f"AI blend ({m.group(1)} bars)"
+    return JOIN_NAMES.get(style, style)
+
+
 class Feed:
     def __init__(self):
         self.lines: list[str] = []
@@ -116,7 +130,7 @@ class Feed:
         why = _why(cue.reason)
         r = getattr(cue, "route", None)
         if r:                                        # the learned join (policy.json)
-            why = (why + " · " if why else "") + "join: " + JOIN_NAMES.get(r["style"], r["style"])
+            why = (why + " · " if why else "") + "join: " + join_name(r["style"])
         if why.startswith("fight started") and (self._phase or "").startswith("Fight"):
             why = why.replace("fight started", "following the fight", 1)   # already fighting
         if cue.track.title != self._song:

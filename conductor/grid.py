@@ -126,8 +126,19 @@ def fits(track) -> list[dict]:
     if track.path not in _FITS:
         import json
         try:
-            _FITS[track.path] = _fold(track, json.load(open(_cache_path(track), encoding="utf-8")))
-            return _FITS[track.path]
+            raw = json.load(open(_cache_path(track), encoding="utf-8"))
+            todo = sum(not f.get("folded") for f in raw)
+            done = _fold(track, raw)
+            if sum(not f.get("folded") for f in done) != todo:      # 2026-11-30: folding reads the song's audio and was
+                try:                                                # redone on every app start: keep the result
+                    tmp = _cache_path(track) + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(done, fh)
+                    os.replace(tmp, _cache_path(track))
+                except OSError:
+                    pass
+            _FITS[track.path] = done
+            return done
         except (OSError, ValueError):
             pass
         out, env = [], None
@@ -148,6 +159,11 @@ def fits(track) -> list[dict]:
         except OSError:
             pass
     return _FITS[track.path]
+
+
+def ready(track) -> bool:
+    """The grid is in memory: asking for it costs nothing (never compute one inside a live decision)."""
+    return track.path in _FITS
 
 
 def fit_at(track, t: float) -> dict | None:

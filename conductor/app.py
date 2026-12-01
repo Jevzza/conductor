@@ -238,6 +238,16 @@ def _no_console_windows() -> None:
 
 
 def run(args) -> None:
+    # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
+    # while the game ran); one thread is 3x faster even lightly loaded
+    try:
+        import os as _os
+        _os.environ["OMP_NUM_THREADS"] = "1"
+        import sklearn.ensemble  # noqa: F401  (load OpenMP now so the limit applies)
+        from threadpoolctl import threadpool_limits as _tpl
+        _tpl(1)
+    except Exception:
+        pass
     _no_console_windows()
     cfg = load_config()
     from . import playlists as pls
@@ -276,6 +286,14 @@ def run(args) -> None:
     director = (Director(lib, ratings=ratings) if os.environ.get("CONDUCTOR_LEGACY")
                 else StateDirector(lib, ratings=ratings))
     livecritic = None
+    def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
+        try:
+            from . import ab as _ab, policy as _pol
+            _ab._taste_model(); _pol.current()
+        except Exception as e:
+            print('warm-up skipped:', e, flush=True)
+    import threading as _th
+    _th.Thread(target=_warm, daemon=True).start()
     if (cfg.get("live_critic") or os.environ.get("CONDUCTOR_LIVE_CRITIC") == "1") and isinstance(director, StateDirector):
         try:                                    # 2026-11-23: listens to likely changes ahead of time (GPU, own process)
             from .livecritic import LiveCritic

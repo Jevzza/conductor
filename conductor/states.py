@@ -37,6 +37,8 @@ def serves(seg, st: str) -> bool:
     r = role_of(seg)
     if r not in POOL[st]:
         return False
+    if st in (getattr(seg, "wrong", None) or ()):     # you marked it "wrong music" for this state (2026-11-30)
+        return False
     return not (st == "calm" and r == "bridge" and seg.energy >= LOUD_BRIDGE)
 
 
@@ -129,7 +131,13 @@ class StateDirector:
 
     # ── main entry ─────────────────────────────────────────────────────────
     def tick(self, intent, now: float, position: float | None) -> Cue | None:
-        cue = self._tick(intent, now, position)
+        self._deciding = True                     # the warm-up thread keeps out of the way meanwhile
+        try:
+            cue = self._tick(intent, now, position)
+        finally:
+            self._deciding = False
+        if cue is not None:
+            self._warm_quiet_until = now + 6.0    # let the change build first
         # 2026-11-23 in game: the critic heard only 12% of decisions because the lookahead ran only at the end
         # of _tick, which returns early through every hold after a change. Now: after any quiet tick.
         if cue is None and getattr(self, "livecritic", None) is not None and position is not None \
@@ -138,7 +146,87 @@ class StateDirector:
                 self._lookahead(now, position)
             except Exception as e:                       # listening ahead must never break the music
                 print("live critic lookahead failed:", e, flush=True)
+        if position is not None and self.state is not None and self.legacy.track is not None:
+            self._warm_next(now, position)
         return cue
+
+    # ── 2026-11-29: the
+    # first blend into a song waited ~4 s for it and its stems to decode. Every WARM_EVERY s (and on a state
+    # change) a background thread asks the planner where it would go next and decodes those songs' audio + stems.
+    WARM_EVERY = 20.0
+    WARM_SONGS = 3
+
+    def _warm_next(self, now, pos):
+        if getattr(self, "_warm_busy", False) or now < getattr(self, "_warm_quiet_until", -1e9):
+            return
+        if not hasattr(self, "_warm_first"):
+            self._warm_first = now + 10.0           # not while the first decision loads the models
+        if now < self._warm_first:
+            return
+        key = self.state
+        if now - getattr(self, "_warm_at", -1e9) < self.WARM_EVERY and key == getattr(self, "_warm_key", None):
+            return
+        self._warm_at, self._warm_key, self._warm_busy = now, key, True
+        import threading
+        threading.Thread(target=self._warm_job, args=(now, pos), daemon=True, name="warm-next").start()
+
+    def _warm_job(self, now, pos):
+        import time as _t
+        from . import ab, routes
+        try:
+            L = self.legacy
+            cur = L.track
+            if cur is None:
+                return
+            if not hasattr(self, "_warm_rng"):
+                import random as _r
+                self._warm_rng = _r.Random(37)
+            songs = [cur] + [t for t in getattr(self, "_warm_songs", []) if t is not cur]
+            opts = (self.state,) + tuple(self.NEXT_STATES.get(self.state, ()))
+            self._warm_turn = getattr(self, "_warm_turn", -1) + 1
+            nxt = opts[self._warm_turn % len(opts)]            # one likely state per pass: short bursts
+            for nxt in (nxt,):
+                if getattr(self, "_deciding", False):
+                    return
+                dest = self._pick(cur, nxt, now, self.state, after=cur.segment_at(pos))   # as the lookahead asks
+                start = self._land(cur, dest) if dest is not None else pos
+                pool, ok = self._candidates(nxt, self.state, now, cur, start, False, cur.next_bar(pos + 1.6),
+                                            rng=self._warm_rng)
+                if not ok:
+                    continue
+                sc = ab.taste_many(self._by, ok)
+                for i in sorted(range(len(ok)), key=lambda i: -sc[i]):
+                    t = self._by.get(ok[i]["steps"][-1]["b"])
+                    if t is not None and t is not cur:
+                        if t in songs:
+                            songs.remove(t)
+                        songs.insert(1, t)          # newest guess first; older guesses fall off the end
+                        break                       # the best song for this likely state
+            songs = songs[:1 + self.WARM_SONGS]
+            self._warm_songs = songs[1:]
+            t0, loaded = _t.time(), []
+            for t in songs:
+                if getattr(self, "_deciding", False):
+                    break
+                if routes.warm(t):
+                    loaded.append(t.title)
+            from . import grid as _grid                        # one more song's beat grid per pass, off the decision
+            for t in songs + list(L.lib.tracks):
+                if getattr(self, "_deciding", False):
+                    break
+                if not _grid.ready(t):
+                    _grid.fits(t)
+                    break
+            names = tuple(t.title for t in songs[1:])
+            if loaded and names and names != getattr(self, "_warm_said", None):        # one quiet line, only when it changes
+                self._warm_said = names
+                print(f"[warm] next likely: {', '.join(n[:28] for n in names)}  ({_t.time() - t0:.1f}s)", flush=True)
+        except Exception as e:
+            if not getattr(self, "_warm_err", False):
+                self._warm_err = True
+                print("[warm] skipped:", e, flush=True)
+        finally:
+            self._warm_busy = False
 
     def _tick(self, intent, now: float, position: float | None) -> Cue | None:
         st = getattr(self, "forced_state", None) or state_of(intent)      # forced: standalone mode's buttons
@@ -204,6 +292,8 @@ class StateDirector:
         r = role_of(seg)
         if r not in POOL[st]:      # (director keeps loud bridges for calm until A/B data backs serves())
             return False
+        if st in (getattr(seg, "wrong", None) or ()):     # you marked it "wrong music" for this state
+            return False
         if track is not None and r != POOL[st][0] and any(
                 role_of(x) == POOL[st][0] and self._span(track, x)[1] - self._span(track, x)[0] >= MIN_LEN
                 for x in track.segments):
@@ -213,7 +303,7 @@ class StateDirector:
             return b - a >= MIN_LEN
         return seg.length >= MIN_LEN
 
-    STATE_ROLE_RANK = {"calm": 0, "fight": 2, "horde": 3, "boss": 4}
+    STATE_ROLE_RANK = {"calm": 0, "build": 1, "fight": 2, "horde": 3, "boss": 4}
     FRESH = 180.0          # 2026-11-21 in-game: re-landing on a part heard <3 min ago = 56% 👎 (fresh: 29%)
 
     def _near(self, seg: Segment, st: str, track: Track) -> bool:
@@ -289,7 +379,8 @@ class StateDirector:
         prev, self.state, self.state_since, self._cand = self.state, st, now, None
         cur = L.track
         cur_seg = cur.segment_at(pos)
-        up = prev is None or RANK[st] > RANK[prev]
+        # 2026-11-30: no previous state (mission start / end) -> calm counted as going UP, so it rode a drop into calm
+        up = (prev is None and st != "calm") or (prev is not None and RANK[st] > RANK[prev])
         song = force_song
         if song is None:
             tired = st == "calm" and now - L.song_since >= SONG_TIRED
@@ -319,7 +410,7 @@ class StateDirector:
         p_old = _period_at(cur, pos)
         # fixed transition per kind. Every move: cut on the beat INTO the exact section (no pre-roll
         # of the music before it); the old part rings out underneath for `fade` seconds.
-        if prev is None or up:                             # cut on the beat; the old part rings one beat
+        if up:                                             # cut on the beat; the old part rings one beat
             at, fade, style = cur.beat_after(pos + 0.05), p_old, "punch"
         else:                                              # easing off: on the next bar, a 1-bar crossfade
             at, style = cur.next_bar(pos + 0.05), "xfade"  # (new part from its exact start; old fades under it)
@@ -361,6 +452,11 @@ class StateDirector:
         combat = prev in ("fight", "horde", "boss") and st in ("fight", "horde", "boss")
         keep = (combat and self._serves(cur, st) and now - L.song_since < SONG_TIRED) or (
             force_song is None and song is cur and st != "boss" and now - L.song_since < MIN_SONG)
+        # 2026-11-30: fight -> calm with a song change is hard to make not jarring. The song playing goes to
+        # its own calm part first; the change of song comes later, calm -> calm (part ending / song worn out).
+        calm_first = (prev in (None, "fight", "horde", "boss") and st == "calm" and force_song is None
+                      and self._pick(cur, st, now, prev, after=cur_seg) is not None)
+        keep = keep or calm_first
         if keep and song is not cur:
             # 2026-11-22 replay: planner told to stay found nothing, then the hand-made move switched song anyway
             s2 = self._pick(cur, st, now, prev, after=cur_seg)
@@ -368,7 +464,9 @@ class StateDirector:
                 song, start, self._lead = cur, self._land(cur, s2), None
                 style, fade = ("punch", p_old) if up else ("xfade", min(2.5, 4 * p_old))
         planned = self._plan(st, prev, now, pos, song, start, same_only=keep,
-                             trigger=f"game: {prev} → {st}" + ("  (fight states: keep the song)" if keep else ""))
+                             trigger=f"game: {prev} → {st}" + ("  (calm: same song first, new song later)" if calm_first
+                                                                 else "  (fight states: keep the song)" if keep and combat
+                                                                 else "  (song too new to change)" if keep else ""))
         if planned is not None:
             song, start, at, route, lead = planned
             self._lead = lead
@@ -473,11 +571,11 @@ class StateDirector:
 
     @staticmethod
     def _say_route(r, cur_title) -> str:
-        from .feed import JOIN_NAMES
+        from .feed import join_name
         st = r["steps"]
         fin = st[-1]["b"]
         where = "same song" if fin == cur_title else fin[:34]
-        how = JOIN_NAMES.get(st[0]["style"], st[0]["style"])
+        how = join_name(st[0]["style"])
         if len(st) == 2:
             return f"{where} · into its build-up @{st[0]['t_in']:.0f}s, ride the drop @{st[1]['t_in']:.0f}s · {how}"
         return f"{where} @{st[0]['t_in']:.0f}s · {how}"
@@ -601,8 +699,11 @@ class StateDirector:
         # when from your picks and tweaks) chooses the recipe among the hand-made ones and a dozen generated ones
         try:
             from . import ab
-            pool = ([self.UNLOCKED] if unlocked else [f"{n}{self.LAYER_BARS}" for n in names])
-            pool += [ab._gen_sample(self._lrng, not unlocked) for _ in range(12)]
+            # 2026-11-29: the fixed fallback (never rated) sat in
+            # every unlocked line-up and won 12 of 17 in game; its beat only swaps on the last beat. The model
+            # now picks among generated beat-safe recipes (4 and 8 bars); the fixed one is the last resort.
+            pool = ([] if unlocked else [f"{n}{self.LAYER_BARS}" for n in names])
+            pool += [ab._gen_sample(self._lrng, not unlocked) for _ in range(16 if unlocked else 12)]
             drop = routes.lands_on_drop(B, t_land)
             ctx = {"locked": float(not unlocked), "bridge": float(unlocked), "glide": float(routes.STRETCH == "glide")}
             pool = list(dict.fromkeys(pool))
@@ -614,12 +715,15 @@ class StateDirector:
             if sc:
                 k = max(range(len(sc)), key=lambda i: sc[i])
                 style = pool[k]
-                print(f"    recipe: {style} ({sc[k]:.2f}, best of {len(sc)})", flush=True)
+                from .feed import join_name
+                print(f"    recipe: {join_name(style)} ({sc[k]:.2f}, best of {len(sc)})  [{style}]", flush=True)
         except Exception as e:
             print("    recipe choice skipped:", e, flush=True)
         t_in = routes.lead_start(B, t_land, style)
         at = cur.next_bar(pos + 4.0)               # time to load stems and build the blend
         if t_in is None or t_in < 0 or at - pos > 7.0:
+            print("    layered blend skipped: " + ("no room before the landing for its run-in" if t_in is None or t_in < 0
+                  else "the next bar it could start on is too far off") + " - normal join", flush=True)
             return None
         blend = routes._bars_len(B, t_in, routes.LEAD_STYLES.get(style, self.LAYER_BARS))
         why = None
@@ -644,7 +748,8 @@ class StateDirector:
                  "steps": [{"b": B.title, "t_in": t_in, "bars": None, "style": style, "land": t_land}]}
         # hold everything else until it has landed and settled
         self._layer_hold = now + (at - pos) + blend + 3.0
-        print(f"    ▶ LAYERED {style}: starts on the bar at {at:.1f}s, lands {B.title[:30]} @{t_land:.0f}s "
+        from .feed import join_name
+        print(f"    ▶ LAYERED {join_name(style)}: starts on the bar at {at:.1f}s, lands {B.title[:30]} @{t_land:.0f}s "
               f"{blend:.1f}s later", flush=True)
         return B, float(t_in), float(at), route, None
 
@@ -656,13 +761,15 @@ class StateDirector:
         cur = L.track
         if getattr(self, "_by_lib", None) is not L.lib:        # playlist switched: re-index
             self._by, self._by_lib = {t.title: t for t in L.lib.tracks}, L.lib
+        if cur is not None and cur.title not in self._by:     # 2026-11-28: playlist switched mid-song
+            self._by[cur.title] = cur
         if not hasattr(self, "_plan_rng"):
             import random as _r
             self._plan_rng = _r.Random(23)
         by, rng = self._by, rng or self._plan_rng
         if True:
             j = {"a": cur.title, "t_out": at, "b": song.title, "t_in": start}
-            down = prev is not None and RANK.get(prev, 0) > RANK[st]
+            down = (prev is None and st == "calm") or (prev is not None and RANK.get(prev, 0) > RANK[st])
             pool = routes.natural_routes(L.lib, j, st, down, rng) + routes.candidates(L.lib, j, st, rng)
             ok = []
             for r in pool:
@@ -672,6 +779,8 @@ class StateDirector:
                     continue                    # the live player builds joins into one destination song
                 if (st == "boss" or prev == st) and any(x["style"] in ("dj", "djverb", "djblend", "xfade2") for x in steps):
                     continue                    # boss / part-ending: dj + xfade2 joins rated 9/9 bad in game (2026-11-22)
+                if st == "calm" and (len(steps) == 2 or any(x["style"] in ("dj", "djverb", "djblend") for x in steps)):
+                    continue                    # 2026-11-30: never a drop, or a swap on one, into calm
                 if len(steps) > 1 and (len(steps) != 2 or steps[1]["style"] != "natural"):
                     continue
                 if len(steps) == 2 and (prev == st or (prev is not None and RANK.get(prev, 0) >= RANK[st])):
@@ -691,6 +800,13 @@ class StateDirector:
                 if not self._ok(land, st, by[fin]):
                     continue                    # somewhere the director would leave again at once
                 ok.append(r)
+            # 2026-11-30: different-song options whose tempos don't meet rated far worse; dropped when one meets
+            # (only songs whose grid is already loaded: computing one here made a fight change 5 s late)
+            from . import grid as _grid
+            meets = {} if not _grid.ready(cur) else {id(r): routes.tempo_match(cur, at, by[r["steps"][-1]["b"]], r["steps"][-1]["t_in"] + 1)
+                     for r in ok if r["steps"][-1]["b"] != cur.title and _grid.ready(by[r["steps"][-1]["b"]])}
+            if any(meets.values()):
+                ok = [r for r in ok if meets.get(id(r), True)]
         return pool, ok
 
     # ── live critic lookahead (2026-11-23): listen to the likely next changes BEFORE they're needed ──

@@ -268,10 +268,33 @@ _GAIN: dict = {}
 _STEM: dict = {}
 
 
+import threading as _threading
+_CACHE_LOCK = _threading.RLock()       # 2026-11-29: the player, the planner and the warm-up thread share these
+KEEP = 8                               # songs (and their stems) kept decoded: playing + likely next ones
+
+
+def _lru(d: dict, key):
+    """Mark key as just used (dicts keep insertion order: oldest first)."""
+    d[key] = d.pop(key)
+    return d[key]
+
+
+def warm(track) -> bool:
+    """Decode a song and the stems a blend into it needs, ahead of time. True if anything was loaded."""
+    with _CACHE_LOCK:
+        fresh = track.path not in _AUDIO or (track.path, "rhythm") not in _STEM or (track.path, "drums") not in _STEM
+    if fresh:
+        _audio(track); _stem(track, "rhythm"); _stem(track, "drums")
+    return fresh
+
+
 def _stem(track, kind: str = "rhythm") -> np.ndarray | None:
     """The song's drums+bass stem (cache/stems/<key>_rhythm.flac) or drums alone ("drums"), at the
     mix's level; None if missing."""
-    if (track.path, kind) not in _STEM:
+    with _CACHE_LOCK:
+        if (track.path, kind) in _STEM:
+            return _lru(_STEM, (track.path, kind))
+    if True:
         from .analysis import cache_key
         p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
                          cache_key(track.path) + f"_{kind}.flac")
@@ -282,10 +305,11 @@ def _stem(track, kind: str = "rhythm") -> np.ndarray | None:
             y = np.vstack([y, y]) if y.shape[0] == 1 else y[:2]
             _audio(track)
             y = np.ascontiguousarray(y.T, dtype=np.float32) * _GAIN.get(track.path, 1.0)
-        _STEM[(track.path, kind)] = y
-        if len(_STEM) > 12:
-            _STEM.pop(next(iter(_STEM)))
-    return _STEM[(track.path, kind)]
+        with _CACHE_LOCK:
+            _STEM[(track.path, kind)] = y
+            while len(_STEM) > 2 * KEEP:
+                _STEM.pop(next(iter(_STEM)))
+    return y
 
 
 def _callout(track, kind: str, max_s: float) -> np.ndarray | None:
@@ -379,7 +403,7 @@ RECIPES = {
 # A lanes switch OFF at bar a (1..L), B lanes ON at bar b (0..L; L = at the landing); fades 0 = 1 beat,
 # 1 = 1 bar, 2 = 2 bars; hook bar 0 = no B hook, else it enters at bar (k-1) for n bars.
 import re as _re
-_GEN = _re.compile(r"gen(\d)_([0-8]{3})([0-8]{3})([0-2]{6})h(\d)(\d)(\d?)t(\d)$")   # 3rd hook digit: 1 = loud tease
+_GEN = _re.compile(r"gen(\d)_([0-8]{3})([0-8]{3})([0-2]{6})h(\d)(\d)(\d?)t(\d)(?:r(\d))?$")   # 3rd hook digit: 1 = loud tease
 
 
 def gen_parse(style: str):
@@ -389,12 +413,13 @@ def gen_parse(style: str):
     L = int(m.group(1))
     return {"L": L, "a": [int(c) for c in m.group(2)], "b": [int(c) for c in m.group(3)],
             "fade": [int(c) for c in m.group(4)], "hook": (int(m.group(5)), int(m.group(6))),
-            "loud": int(m.group(7) or 0), "trail": int(m.group(8))}
+            "loud": int(m.group(7) or 0), "trail": int(m.group(8)), "ramp": int(m.group(9) or 0)}
 
 
 def gen_name(p: dict) -> str:
     return (f"gen{p['L']}_{''.join(map(str, p['a']))}{''.join(map(str, p['b']))}{''.join(map(str, p['fade']))}"
-            f"h{p['hook'][0]}{p['hook'][1]}{p.get('loud', 0) or ''}t{p['trail']}")
+            f"h{p['hook'][0]}{p['hook'][1]}{p.get('loud', 0) or ''}t{p['trail']}"
+            + (f"r{p['ramp']}" if p.get("ramp") else ""))
 
 
 def register_gen(style: str) -> bool:
@@ -439,7 +464,59 @@ def gen_plan(style: str, drop: bool = True) -> list[dict]:
         lanes.insert(3, {"lane": "B hook", "pts": [(0, 0), (x0, 0), (x0 + 0.01, v), (max(x0 + 0.02, x1 - 0.02), v), (x1, 0)]})
     if p["trail"]:
         lanes.append({"lane": "A hook", "pts": [(0, 0), (0.72, 0), (0.78, 0.45), (1, 0)]})
+    if p.get("ramp"):
+        lanes = _ramp_lanes(lanes, p, L)
     return lanes
+
+
+def _ramp_lanes(lanes: list, p: dict, L: int) -> list:
+    """2026-11-30. r1 = ramp: each B layer comes in quiet on its bar and rises
+    steadily to full on the landing (A's mirror: it thins out from its exit bar instead of one fade).
+    r2 = teasers: before B's melody is fully in, short bursts of it on bar lines - sparse and soft early,
+    longer, louder and closer together towards the landing. r3 = r2 + drum teasers (only when the beats lock)."""
+    beat, bar = 1 / (4 * L), 1 / L
+    r = p["ramp"]
+    out = []
+    for ln in lanes:
+        name, pts = ln["lane"], ln["pts"]
+        side, layer = name.split(" ", 1) if " " in name else (name, "")
+        if layer not in ("drums", "bass", "melody") or side not in ("A", "B"):
+            out.append(ln); continue
+        i = ("drums", "bass", "melody").index(layer)
+        x = (p["a"] if side == "A" else p["b"])[i] / L
+        if side == "B":
+            # the landing-only lanes too (the user's screenshot): melody ramps from halfway; drums/bass from the
+            # moment A's beat has gone (beats that can't lock never sound together)
+            on = min(1.0, max(x, 0.0))
+            ws = (beat, bar, 2 * bar)
+            gone = max(p["a"][i_] / L + (ws[p["fade"][i_]] if p["a"][i_] < L else 0) for i_ in (0, 1))   # A's beat fully out
+            if on < 1:
+                rs = on if layer == "melody" else max(on, min(1.0, gone))
+            elif layer == "melody":
+                rs = 0.5
+            else:
+                rs = gone if gone < 1 - bar + 1e-9 else None
+            if rs is not None and rs >= 1:
+                rs = None
+            if rs is None:
+                out.append(ln); continue
+            new = [(0, 0), (rs, 0), (min(1.0, rs + beat), 0.3), (1.0, 1.0)] if rs > 0 else [(0, 0.3), (1.0, 1.0)]
+            if r >= 2 and (layer == "melody" or (r == 3 and layer == "drums")):
+                bars = list(range(int(round(rs * L))))                   # the bars before it ramps in
+                for k_ in bars:
+                    late = (k_ + 1) / max(1, len(bars))                  # 0..1 through the teasing
+                    if late < 0.5 and k_ % 2:
+                        continue                                         # every other bar early on
+                    w = beat * (1 if late < 0.5 else 2)
+                    lvl = 0.3 + 0.4 * late
+                    x0 = k_ * bar
+                    new += [(x0, 0), (x0 + 0.004, lvl), (x0 + w - 0.004, lvl), (x0 + w, 0)]
+            out.append(dict(ln, pts=_clean(new)))
+        elif side == "A" and layer == "melody" and 0 < x < 1:     # A's beat keeps its exit: never under B's
+            out.append(dict(ln, pts=_clean([(0, 1.0), (x, 1.0), (min(1.0, x + bar), 0.5), (min(1.0, x + 2 * bar), 0.2), (1.0, 0.0)])))
+        else:
+            out.append(ln)
+    return out
 
 
 BEAT_RECIPES = ("melfirst", "rhyfirst", "drumbridge", "basscarry", "hookover")   # need both beats locked
@@ -528,13 +605,14 @@ def _adapt_plan(plan: list, layers: dict, ref_db: float, L: int, m: int, keep_be
     live = lambda d: np.clip((d - (ref_db - 30)) / 24, 0, 1)
     idx = lambda i: min(m - 1, int((i + 0.5) * half * m))
     pres = [P["A drums"][idx(i)] * live(ad[i]) + P["B drums"][idx(i)] * live(bd[i]) for i in range(len(ad))]
-    holes = [i for i, v in enumerate(pres) if v < 0.3 and (i + 1) * half <= 1 - half + 1e-9]
+    # 2026-11-29 (user, set d1795897171_1): A's drums at ~40 % for a bar = the music "stopped" - a hole too
+    holes = [i for i, v in enumerate(pres) if v < 0.5 and (i + 1) * half <= 1 - half + 1e-9]
     if holes and keep_beat:                  # a breakdown bridge drops the beat on purpose (2026-11-25)
         i0, j0 = holes[0], holes[-1]
         lane = {p["lane"]: p for p in plan}
         bar_dn = lambda x: np.floor(x * L + 1e-6) / L               # user 2026-11-24 (set 8): changes only ON a
         bar_up = lambda x: np.ceil(x * L - 1e-6) / L                # bar line - off-bar drops feel wrong
-        if np.median([live(ad[i]) for i in holes]) > 0.3:          # A has drums there: let them play on
+        if np.median([live(ad[i]) for i in holes]) > 0.6:          # A has drums there: let them play on
             end = min(1.0, bar_up((j0 + 1) * half))
             lane["A drums"]["pts"] = ([(0, 1), (end, 1), (min(1.0, end + beat), 0)] if end < 1 - beat
                                       else [(0, 1), (1 - beat / 2, 1), (1, 0)])
@@ -577,6 +655,26 @@ def _bandpass(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
 
 LAST_LOCK = None
 LAST_SHIFT = 0            # samples the last join's body is longer than the new song's own span (tempo glide)
+LAST_MUTED: list = []     # hooks the vocal guard silenced in the last blend
+WAVES: dict = {}          # lane -> how loud that layer's own audio is across the blend (trainer's lane editor)
+
+
+def _moved(lane: str, x0: float, plan0: dict) -> bool:
+    """You dragged this lane's start on the trainer: then it may land on any beat, not just the bar line."""
+    if not _tw_pts(lane) or lane not in plan0:
+        return False
+    o = next((x for x, v in plan0[lane] if v > 0), 0)
+    return abs(float(x0) - float(o)) > 1e-4
+
+
+def _wave(x: np.ndarray, ref_db: float, off: int = 0, m: int = 0, n: int = 96) -> list:
+    """0..1 level of a layer's audio in n slices of an m-sample blend (x starts at sample off)."""
+    m = m or len(x)
+    e = np.zeros(m, np.float32)
+    e[off:off + len(x)] = np.mean(np.asarray(x, np.float32) ** 2, axis=1)[:m - off]
+    b = np.array_split(e, n)
+    db = np.array([10 * np.log10(np.mean(c) + 1e-12) for c in b])
+    return [round(float(v), 2) for v in np.clip((db - (ref_db - 36)) / 36, 0, 1)]
 TWEAKS: dict = {}         # trainer "Tweak": {lane: {"db": gain dB, "end": +/- beats}} for the blend being rendered
 
 
@@ -714,7 +812,7 @@ class _VoxGuard:
 
 
 def _sprinkle_sounds(mix: np.ndarray, A, B, a_ml: np.ndarray, t_new: float, m: int, plan: list, L: int = 4,
-                     loud: bool = False, vg=None, pa=None, pb=None, a_acc=None) -> np.ndarray:
+                     loud: bool = False, vg=None, pa=None, pb=None, a_acc=None, ref_db=None, raw=None) -> np.ndarray:
     """User-isolated signature sounds (hook picker "Sounds", 2026-11-24 - e.g. Miasma's high spooky tone).
     B's sound, filtered to the user's band, fades in under the first half as the announcement; A's own
     sound (its live melodic layer through A's band) carries on as the rest of A leaves, then fades."""
@@ -722,39 +820,49 @@ def _sprinkle_sounds(mix: np.ndarray, A, B, a_ml: np.ndarray, t_new: float, m: i
     x = np.linspace(0, 1, m, dtype=np.float32)[:, None]
     sb = hooks.sounds(B)
     if sb:
-        # beat-snapped (hooks.snap_sound); enters on the blend's first bar line, and a sound shorter than the
-        # first 60 % repeats on the bar grid (every bar, or every n bars for longer ones) - never off the beat
+        before = mix.copy()
+        # 2026-11-30: no more looping one copy on a bar grid. B's OWN passage
+        # from where the sound starts plays on, through the sound's band - so it repeats exactly as the song does
+        # (its spacing, its variations), on the blend's first bar line (the sound is beat-snapped).
         c = min(sb, key=lambda h: abs(h["t"] - t_new))
-        bar = m / max(1, L)
-        k = min(int(0.6 * m), int(c["len"] * SR))
-        src = _bandpass(hooks.melodic(B, c["t"], k), c["lo"], c["hi"])
-        f = min(k // 4, int(0.006 * SR))
-        if f > 0:
-            src[:f] *= np.linspace(0, 1, f, dtype=np.float32)[:, None]
-            src[-f:] *= np.linspace(1, 0, f, dtype=np.float32)[:, None]
-        src = _hook_level(src, mix[:k], rel_db=0.0 if loud else -8.0)
-        every = int(bar * max(1, int(np.ceil(k / bar - 1e-6))))
-        pos, n = 0, 0
+        k = min(m, int(c["len"] * SR))
         stop = min(1.0, max(0.1, 0.6 + _tw_end("B sound", L)))           # trainer tweak: end earlier / later
-        src = src * _tw_gain("B sound")
         drawn = _tw_pts("B sound")
-        if drawn is not None:
-            envd = _env(drawn, m)
-            while pos + k <= m and n < 32:
-                seg = envd[pos:pos + k]
-                if float(seg.max()) > 0.01:
-                    g = seg if vg is None else seg * vg.gate(B, c["t"], pos, k, pa, pb)
-                    mix[pos:pos + k] += src * g
-                pos += every; n += 1
-            pos = m + 1                                                        # skip the planned loop below
-        while pos + k <= int(stop * m) + 1 and n < 16:
-            g = 1.0 if loud else 0.6 if n == 0 else 0.75                      # first one a touch softer
-            if vg is not None:                                                 # a sung sound never over singing
-                g = g * vg.gate(B, c["t"], pos, k, pa, pb)
-            mix[pos:pos + k] += src * g
-            pos += every; n += 1
         v = 1.0 if loud else 0.6
-        plan.append({"lane": "B sound", "pts": drawn if drawn is not None else [(0, 0), (0.02, v), (stop - 0.02, v), (stop, 0)]})
+        # 2026-11-30: from the BAR line at or before the sound, beat for beat on the blend's own beats - started on
+        # whatever beat the sound sat on, it was off B's bar, and a passage at another tempo drifted off the beat
+        from . import grid
+        bars_ = [d for d in (B.downbeats or []) if d <= c["t"] + 0.05]
+        t0_ = bars_[-1] if bars_ else c["t"]
+        nb_ = int(np.ceil(m / SR / max(0.2, grid.period(B, t_new)))) + 2
+        dst, frm = grid.beats_from(B, t_new, nb_), grid.beats_from(B, t0_, nb_)
+        if dst and frm and 0.97 < (frm[-1] - frm[0]) / (dst[-1] - dst[0]) < 1.03:
+            at_ = np.interp(t_new + np.arange(m) / SR, dst, frm)
+            y_ = grid.take_at(hooks.melodic(B, 0.0, len(_audio(B))), at_, SR)
+        else:
+            at_, y_ = t0_ + np.arange(m) / SR, hooks.melodic(B, t0_, m)
+        src = _bandpass(y_, c["lo"], c["hi"])
+        f = int(0.006 * SR)
+        src[:f] *= np.linspace(0, 1, f, dtype=np.float32)[:, None]
+        lvl = _hook_level(src[:max(k, f + 1)], mix[:max(k, f + 1)], rel_db=0.0 if loud else -8.0)
+        src = src * (float(np.sqrt(np.mean(lvl ** 2)) + 1e-9) / (float(np.sqrt(np.mean(src[:max(k, f + 1)] ** 2))) + 1e-9))
+        src = src * _tw_gain("B sound")
+        pts = drawn if drawn is not None else [(0, 0), (0.02, v), (max(0.04, stop - 0.04), v), (stop, 0)]
+        env = _env(pts, m)
+        gsb = None
+        if vg is not None:                                 # only where the passage itself sings over singing
+            from . import vocals
+            hv_ = vocals.at(B, at_[vg.idx])
+            g_ = vg._smooth((hv_ > 0) & (vg.va * vg._g(pa) * vg.da + vg.vb * vg._g(pb) > 0.25))
+            gsb = None if g_ is None else vg._up(g_, m)
+        if gsb is not None:                                # a sung sound never over singing
+            env = env * gsb
+        mix += src * env
+        if raw is not None:                                # unbaked: the passage at unit level; the guard as a curve
+            raw["B sound"] = [src.astype(np.float32), "B", 1.0, None, gsb, False]
+        if ref_db is not None:                             # what it really added (after the vocal guard)
+            WAVES["B sound"] = _wave(mix - before, ref_db)
+        plan.append({"lane": "B sound", "pts": pts})
     sa = hooks.sounds(A)
     if sa:
         c = sa[0]
@@ -763,14 +871,162 @@ def _sprinkle_sounds(mix: np.ndarray, A, B, a_ml: np.ndarray, t_new: float, m: i
         env = np.clip((x - 0.5) * 4, 0, 1) * np.clip((e - x) * 4, 0, 1) * _tw_gain("A sound")    # as A leaves
         if _tw_pts("A sound") is not None:
             env = _env(_tw_pts("A sound"), m) / 0.6
-        if vg is not None:                                 # A's band carries A's voice: never over B singing
-            env = env * vg.gate_a_over_b(pb)
+        gab = vg.gate_a_over_b(pb) if vg is not None else None
+        if gab is not None:                                # A's band carries A's voice: never over B singing
+            env = env * gab
+        if raw is not None:
+            raw["A sound"] = [_hook_level(src, mix, rel_db=-8.0), "A", 1 / 0.6, None, gab, False]
         add = _hook_level(src, mix, rel_db=-8.0) * env
+        if ref_db is not None:
+            WAVES["A sound"] = _wave(add, ref_db)
         mix += add
         if a_acc is not None:
             a_acc += add
         plan.append({"lane": "A sound", "pts": _tw_pts("A sound") or [(0, 0), (0.5, 0), (0.75, 0.6), (1, 0)]})
     return mix
+
+
+STEMS_OUT = False        # trainer renders: also write each layer unbaked (render() puts them beside the clip)
+LAST_STEMS = None
+_STEM_RAW = None
+
+
+def _stem_lanes(raw: dict, plan: list, m: int, rho, locked: bool, g: float, s0: int, M_out: int) -> dict:
+    """Each layer on the clip's output timeline: the same tempo glide and pitch fix as the mix, the same make-up
+    gain, but NO lane level - the trainer page applies the lanes itself. raw: lane -> [audio (m), side,
+    scale, cap, multiplier (m) or None, muted by the vocal guard]."""
+    r0 = 1.0 / float(np.mean(rho[:max(1, min(len(rho), SR // 2))])) if locked else 1.0
+    if abs(r0 - 1.0) < 0.002:
+        M, pos, r = m, np.arange(m, dtype=np.float64), np.ones(m)
+    else:
+        M = int(round(m * 2.0 / (r0 + 1.0)))
+        u = np.linspace(0, 1, M)
+        r = r0 + (1.0 - r0) * (u * u * (3 - 2 * u))
+        pos = np.concatenate([[0.0], np.cumsum(r)[:-1]])
+        pos *= (m - 1) / pos[-1]
+    xs = np.arange(m)
+    pa = np.interp(pos, xs, rho) * r
+    pts = {p["lane"]: [[float(x), float(v)] for x, v in p["pts"]] for p in plan}
+    keep = {k: v for k, v in raw.items() if k in pts and v[0] is not None and float(np.max(np.abs(v[0]))) >= 1e-3}
+
+    gg = np.asarray(g, np.float32)
+    gg = gg.reshape(-1, 1)[:m] if gg.ndim and gg.size > 1 else float(gg)     # make-up gain: a curve on B's timeline
+
+    def one(item):
+        k, (y, side, *_r) = item
+        y = y[:m] if len(y) >= m else np.vstack([y, np.zeros((m - len(y), 2), np.float32)])
+        y = y * (gg if not isinstance(gg, np.ndarray) or len(gg) == m else np.vstack([gg, np.repeat(gg[-1:], m - len(gg), 0)]))
+        y_o = np.stack([np.interp(pos, xs, y[:, c]) for c in range(2)], 1).astype(np.float32) if M != m else y
+        if side == "A":
+            y_o = _pitch_fix(y_o, 1.0 / pa)
+        elif M != m:
+            y_o = _pitch_fix(y_o, 1.0 / r)
+        return k, y_o.astype(np.float32)
+
+    _rb_latency()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(4) as ex:
+        audio = dict(ex.map(one, keep.items()))
+    N = 400
+
+    def samp(a):
+        if a is None:
+            return None
+        a = np.asarray(a, np.float32)
+        if a.ndim == 0 or a.size == 1:                     # a plain number: no curve needed
+            v = float(a.reshape(-1)[0]) if a.size else 1.0
+            return None if abs(v - 1.0) < 1e-6 else [round(v, 4)] * 2
+        a = a.reshape(len(a), -1)[:, 0]
+        return [round(float(v), 4) for v in np.interp(np.linspace(0, len(a) - 1, N), np.arange(len(a)), a)]
+
+    xmap = [round(float(v), 5) for v in np.interp(np.linspace(0, M - 1, N), np.arange(M), pos / max(1, m - 1))]
+    lanes = [{"lane": k, "pts": pts[k], "scale": float(raw[k][2]), "cap": raw[k][3], "mult": samp(raw[k][4]),
+              "mute": bool(raw[k][5])} for k in audio]
+    return {"s0": int(s0), "M": int(M_out), "audio": audio, "lanes": lanes, "xmap": xmap}
+
+
+def _whole(gt):
+    """2026-11-29: the vocal guard used to gate a hook beat by beat, cutting
+    it off mid-phrase. Now a hook plays whole or not at all."""
+    gt = np.asarray(gt, np.float32)
+    if gt.size == 0:
+        return gt
+    return gt if float(gt.min()) >= 0.99 else np.zeros_like(gt)
+
+
+def _fit_hooks(plan: list, hb, ha, m: int, L: int) -> list:
+    """Hook lanes as long as the hook itself (its picked length), so it never stops mid-phrase: the B hook's
+    lane runs to the hook's end (moved earlier when it wouldn't fit before the landing); A's trail starts early
+    enough to finish. Lanes you drew on the trainer are left as drawn."""
+    beat, bar = 1 / (4 * L), 1 / L
+    out = []
+    for p in plan:
+        pts = p["pts"]
+        hk = hb if p["lane"] == "B hook" else ha if p["lane"] == "A hook" else None
+        if hk is None or not hk.get("len") or _tw_pts(p["lane"]) is not None:
+            out.append(p); continue
+        hl = float(hk["len"]) * SR / m + 0.01                          # the hook as a fraction of the blend
+        on = [x for x, v in pts if v > 0]
+        if not on:
+            out.append(p); continue
+        if hl >= 1:
+            continue                                                   # longer than the blend: it could only be cut
+        v = max(float(g) for _, g in pts)
+        # 2026-11-30: opens ON a bar line (the audio starts on the same one) and closes after the hook ends
+        x0 = round((min(on) - 0.01) / bar) * bar if p["lane"] == "B hook" else np.floor(0.72 / bar + 1e-6) * bar
+        if x0 + hl > 1:
+            x0 = np.floor((1 - hl) / bar + 1e-6) * bar
+        x0 = max(0.0, float(x0)); x1 = min(1.0, x0 + hl + beat)
+        pts = _clean([(0, 0), (x0, 0), (x0 + 0.004, v), (min(x0 + hl, x1 - 0.002), v), (x1, 0), (1, 0)])
+        out.append(dict(p, pts=pts))
+    return out
+
+
+def _ogg(y: np.ndarray, path: str) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-", "-c:a", "libopus",
+                    "-b:a", "128k", "-y", path], input=np.ascontiguousarray(y, np.float32).tobytes(), check=True)
+
+
+try:                                          # taken when this process LOADED the code, not from the file later
+    import hashlib as _hl
+    CODE = _hl.sha1(open(__file__, "rb").read()).hexdigest()[:10]
+except OSError:
+    CODE = "?"
+
+
+def _record(out_mp3: str, route, r, seams) -> None:
+    """2026-11-30: <clip>.json beside every rendered clip - the exact route, code, seams, lanes and layers."""
+    try:
+        import json as _j, time as _t
+        layered = any(s_["style"] in LAYER_STYLES for s_ in r["steps"])
+        rec = {"code": CODE, "made": _t.strftime("%Y-%m-%dT%H:%M:%S%z"), "clip": os.path.basename(out_mp3),
+               "route": route, "stretch": STRETCH, "seams": [round(float(x), 3) for x in seams],
+               "plan": LAST_PLAN if layered else None, "muted": list(LAST_MUTED) if layered else [], "layers": LAST_STEMS}
+        with open(out_mp3[:-4] + ".json", "w", encoding="utf-8") as fh:
+            _j.dump(rec, fh, default=float)
+    except Exception as e:
+        print("   record not written:", repr(e)[:160], flush=True)
+
+
+def _write_stems(st: dict, clip: np.ndarray, z: float, out_mp3: str) -> dict:
+    """<clip>_st/: ctx.ogg = the clip with the blend left out (A before it, B after it), one .ogg per layer
+    covering the blend. Same codec for all, so they stay sample-aligned in the browser."""
+    d = out_mp3[:-4] + "_st"
+    os.makedirs(d, exist_ok=True)
+    s0, M = st["s0"], st["M"]
+    ctx = clip.copy()
+    ctx[s0:s0 + M] = 0.0
+    jobs = [(ctx, os.path.join(d, "ctx.ogg"))]
+    files = {}
+    for n, ln in enumerate(st["lanes"]):
+        f = f"l{n}.ogg"
+        files[ln["lane"]] = f
+        jobs.append((st["audio"][ln["lane"]][:M] / z, os.path.join(d, f)))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(lambda j: _ogg(*j), jobs))
+    return {"code": CODE, "dir": os.path.basename(d), "t0": round(s0 / SR, 5), "dur": round(M / SR, 5), "xmap": st["xmap"],
+            "lanes": [dict(ln, file=files[ln["lane"]]) for ln in st["lanes"]]}
 
 
 def _hook_level(h: np.ndarray, under: np.ndarray, rel_db: float = -6.0) -> np.ndarray:
@@ -920,20 +1176,30 @@ def lead_start(B, t_land: float, style: str) -> float | None:
 
 
 def _audio(track) -> np.ndarray:
-    if track.path not in _AUDIO:
+    return decoded(track.path)
+
+
+def decoded(path: str) -> np.ndarray:
+    """The song decoded at SR, every song at the same loudness - ONE copy shared by the player and the
+    blend builder (2026-11-29: they each decoded it, so the first blend into a song decoded it twice)."""
+    with _CACHE_LOCK:
+        if path in _AUDIO:
+            return _lru(_AUDIO, path)
+    if True:
         import librosa
         from .players import _level_gain
-        y, _ = librosa.load(track.path, sr=SR, mono=False)
+        y, _ = librosa.load(path, sr=SR, mono=False)
         y = np.atleast_2d(y)
         y = np.vstack([y, y]) if y.shape[0] == 1 else y[:2]
         y = np.ascontiguousarray(y.T, dtype=np.float32)
-        g = _level_gain(track.path, y, SR)
+        g = _level_gain(path, y, SR)
         y *= g
-        _GAIN[track.path] = g
-        _AUDIO[track.path] = y
-        if len(_AUDIO) > 12:
-            _AUDIO.pop(next(iter(_AUDIO)))
-    return _AUDIO[track.path]
+        with _CACHE_LOCK:
+            _GAIN[path] = g
+            _AUDIO[path] = y
+            while len(_AUDIO) > KEEP:
+                _AUDIO.pop(next(iter(_AUDIO)))
+    return y
 
 
 def _take(y, t0: float, dur: float = 0.0, n: int | None = None) -> np.ndarray:
@@ -1335,53 +1601,127 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
                                    _take(db_, t_new, n=m) if sb is not None and db_ is not None else None)
         L = LEAD_STYLES[style]
         layers = {"A drums": a_dr, "A bass": a_bs, "A melody": a_ml, "B drums": b_dr, "B bass": b_bs, "B melody": b_ml}
+        global _STEM_RAW
+        _STEM_RAW = None
+        SR_ = {} if (STEMS_OUT and glide) else None                # 2026-11-29: unbaked layers for the trainer
+        if SR_ is not None:
+            SR_.update({k: [v.copy(), k[0], 1.0, None, None, False] for k, v in layers.items() if v is not None})
         ref_db = 20 * np.log10(np.sqrt(np.mean(buf[max(0, n - int(1.5 * SR)):] ** 2)) + 1e-9)
         _gp = gen_parse(style)
         loud = bool(_gp and _gp.get("loud"))                         # a loud tease: hook/sound at full level
         plan, gap_at = _adapt_plan(layer_plan(style, lands_on_drop(B, t_new + m / SR)), layers, ref_db, L, m,
                                    keep_beat=src is not None and not style.startswith("breakdown"))   # 2026-11-26: unlocked = never refill A's beat over B
+        plan0 = {p["lane"]: p["pts"] for p in plan}                      # as planned, before your tweak
         if TWEAKS:
             plan = _tw_plan(plan, L)
+        from . import hooks
+        hb, ha = hooks.near(B, t_new + m / SR), hooks.near(A, t_old)
+        plan = _fit_hooks(plan, hb, ha, m, L)                            # 2026-11-29: hooks play whole
+        global LAST_MUTED, WAVES
+        LAST_MUTED, WAVES = [], {}                                                # hooks the vocal guard silenced (shown on the trainer)
         P = {p["lane"]: _env(p["pts"], m) for p in plan}
         # user 2026-11-26: never two vocals on top of each other. Where both songs sing at once, A's
         # (outgoing) melody layer ducks out on beat-long fades; hooks/sounds that sing are gated the same way.
         a_times = src if src is not None else t_old + np.arange(m) / SR * sp
         vg = _VoxGuard(A, a_times, B, t_new, m, period_at(B, t_new))
         duck = vg.duck_a(P["A melody"], P["B melody"])
+        if duck is not None and SR_ is not None and "A melody" in SR_:
+            SR_["A melody"][4] = duck                                  # A's singing ducked under B's: a multiplier
+        a_raw = a_ml                                                   # uncut: the lane's picture, A's sound layer
         if duck is not None:
-            a_ml *= duck
+            a_ml = a_ml * duck                                         # (was in place: the drawn wave looked "stopped")
+            layers["A melody"] = a_ml
             plan.append({"lane": "A vocal ducked", "pts": vg.pts(1 - duck)})
         if TWEAKS:
             layers = {k: v * _tw_gain(k) for k, v in layers.items()}
-        mix = sum(layers[k] * P[k] for k in layers)
+        # 2026-11-29: a layer at zero all the way, or with no audio
+        # (missing stem), is neither mixed nor drawn nor stored
+        SILENT = {k for k in layers if layers[k] is None or float(np.max(P[k])) < 0.01}
+        heard = {k: layers[k] * P[k] for k in layers if k not in SILENT}
+        SILENT |= {k for k, v in heard.items() if float(np.max(np.abs(v))) < 1e-3}   # playing only where it's silent
+        mix = sum(v for k, v in heard.items() if k not in SILENT)
+        if isinstance(mix, int):
+            mix = np.zeros((m, 2), np.float32)
+        for k_ in layers:
+            if k_ not in SILENT:
+                WAVES[k_] = _wave(a_raw if k_ == "A melody" else layers[k_], ref_db)
         a_acc = sum(layers[k] * P[k] for k in layers if k.startswith("A ")).copy() if glide else None
-        from . import hooks
-        hb, ha = hooks.near(B, t_new + m / SR), hooks.near(A, t_old)
+        if "B hook" in P and hb is None:
+            SILENT.add("B hook")                                   # no hook in this song here
         if "B hook" in P and hb is not None:                       # the hook plays from ITS start, where its lane starts
             x0 = next((x for x, v in next(p for p in plan if p["lane"] == "B hook")["pts"] if v > 0), 0)
-            g0 = int(round(x0 * L) / L * m)                            # on the bar line, never mid-beat
-            _, h = _split(hooks.melodic(B, hb["t"], m - g0), 250.0)
-            h = _hook_level(h, mix[g0:], rel_db=0.0 if loud else -6.0)    # user 2026-11-25: try it LOUD
+            q_ = 4 * L if _moved("B hook", x0, plan0) else L                   # drawn: on any beat; else the bar line
+            g0 = int(round(x0 * q_) / q_ * m)                          # never mid-beat
             on = np.flatnonzero(P["B hook"][g0:, 0] > 0.05)
             span = int(on[-1]) + 1 if len(on) else m - g0
-            h *= vg.gate(B, hb["t"], g0, span, P["A melody"], P["B melody"])
-            hg = P["B hook"][g0:] / 0.7 if _tw_pts("B hook") else (1.0 if loud else np.minimum(1.0, P["B hook"][g0:] / 0.7))
+            gt = _whole(vg.gate(B, hb["t"], g0, span, P["A melody"], P["B melody"]))
+            if np.max(gt) == 0 or not len(on):
+                LAST_MUTED.append("B hook")
+                SILENT.add("B hook")
+        if SR_ is not None and "B hook" in P and hb is not None and "B hook" in LAST_MUTED:
+            _, h = _split(hooks.melodic(B, hb["t"], m - g0), 250.0)
+            h = _hook_level(h, mix[g0:], rel_db=0.0 if loud else -6.0)
+            SR_["B hook"] = [np.vstack([np.zeros((g0, 2), np.float32), h]), "B", 1 / (1.0 if loud else 0.7), 1.0, None, True]
+        if "B hook" in P and hb is not None and "B hook" not in SILENT:
+            _, h = _split(hooks.melodic(B, hb["t"], m - g0), 250.0)
+            h = _hook_level(h, mix[g0:], rel_db=0.0 if loud else -6.0)    # user 2026-11-25: try it LOUD
+            if SR_ is not None:
+                SR_["B hook"] = [np.vstack([np.zeros((g0, 2), np.float32), h]), "B", 1 / (1.0 if loud else 0.7), 1.0, None, False]
+            WAVES["B hook"] = _wave(h, ref_db, g0, m)
+            h *= gt
+            # drawn on the trainer: relative to the level it was planned at, so an untouched lane renders the same
+            base = lambda Pl: 1.0 if loud else np.minimum(1.0, Pl / 0.7)
+            hg = base(P["B hook"][g0:])
+            if _tw_pts("B hook") and "B hook" in plan0:            # only what you changed: untouched = identical
+                P0 = _env(plan0["B hook"], m)[g0:]
+                pk = max(1e-3, max(float(g) for _, g in plan0["B hook"]))
+                hg = np.maximum(0.0, base(P0) + (P["B hook"][g0:] - P0) * (np.max(base(np.float32(pk))) / pk))
             mix[g0:] += h * hg * _tw_gain("B hook")
+        if gap_at is not None and hb is not None and np.max(_whole(vg.gate(B, hb["t"], int(gap_at * m),
+                min(m - int(gap_at * m), max(int(_bars_len(B, t_new, 2) * SR), int((hb.get("len") or 0) * SR))),
+                P["A melody"], P["B melody"]))) == 0:
+            gap_at = None                                          # it would be muted: don't build it (2026-11-29)
         if gap_at is not None and hb is not None:                  # B announces itself in A's gap
             g0 = int(gap_at * m)
-            k = min(m - g0, int(_bars_len(B, t_new, 2) * SR))
+            k = min(m - g0, max(int(_bars_len(B, t_new, 2) * SR), int((hb.get("len") or 0) * SR) + int(0.05 * SR)))
             _, h = _split(hooks.melodic(B, hb["t"], k), 250.0)
             h = _hook_level(h, mix[g0:g0 + k] + 1e-4, rel_db=-3.0)     # in a gap: the hook carries the moment
-            h *= vg.gate(B, hb["t"], g0, k, P["A melody"], P["B melody"])
-            fade = np.minimum(1, np.minimum(np.arange(k) / (0.05 * SR), (k - np.arange(k)) / (0.3 * SR)))
-            mix[g0:g0 + k] += h * fade.astype(np.float32)[:, None] * _tw_gain("B hook")
-            plan.append({"lane": "B hook", "pts": [(0, 0), (gap_at, 0), (gap_at + 0.01, 0.7), (gap_at + k / m - 0.02, 0.7), (gap_at + k / m, 0)]})
+            WAVES["B hook gap"] = _wave(h, ref_db, g0, m)
+            gt = _whole(vg.gate(B, hb["t"], g0, k, P["A melody"], P["B melody"]))
+            if np.max(gt) == 0:
+                LAST_MUTED.append("B hook gap")
+                SILENT.add("B hook gap")
+            if SR_ is not None:
+                hh = np.zeros((m, 2), np.float32)
+                hh[g0:g0 + len(h)] = h[:m - g0]
+                SR_["B hook gap"] = [hh, "B", 1 / 0.7, None, None, bool(np.max(gt) == 0)]
+            h *= gt
+            # its own lane name: two lanes called "B hook" made a tweak of one land on the other
+            gpts = [(0, 0), (gap_at, 0), (gap_at + 0.01, 0.7), (gap_at + k / m - 0.02, 0.7), (gap_at + k / m, 0)]
+            drawn = _tw_pts("B hook gap")
+            if drawn:
+                fade = _env(drawn, m)[g0:g0 + k, 0] / 0.7
+                gpts = drawn
+            else:
+                fade = np.minimum(1, np.minimum(np.arange(k) / (0.05 * SR), (k - np.arange(k)) / (0.3 * SR)))
+            mix[g0:g0 + k] += h * fade.astype(np.float32)[:, None] * _tw_gain("B hook gap") * _tw_gain("B hook")
+            plan.append({"lane": "B hook gap", "pts": gpts})
         global LAST_PLAN
         LAST_PLAN = _show_actual(plan, layers, ref_db, L, m)
+        if "A hook" in P and ha is None:
+            SILENT.add("A hook")
+        if "A hook" in P and ha is not None:
+            x0 = next((x for x, v in next(p for p in plan if p["lane"] == "A hook")["pts"] if v > 0), 0)
+            q_ = 4 * L if _moved("A hook", x0, plan0) else L
+            g0 = int(round(x0 * q_) / q_ * m)
+            on = np.flatnonzero(P["A hook"][g0:, 0] > 0.05)
+            span = int(on[-1]) + 1 if len(on) else m - g0
+            gt = _whole(vg.gate(A, ha["t"], g0, span, P["A melody"], P["B melody"], speed=sp))
+            if np.max(gt) == 0 or not len(on):
+                LAST_MUTED.append("A hook")
+                SILENT.add("A hook")                               # muted: never built (2026-11-29)
         if "A hook" in P:
-            if ha is not None:
-                x0 = next((x for x, v in next(p for p in plan if p["lane"] == "A hook")["pts"] if v > 0), 0)
-                g0 = int(round(x0 * L) / L * m)
+            if ha is not None and ("A hook" not in SILENT or (SR_ is not None and "A hook" in LAST_MUTED)):
                 src_h = hooks.melodic(A, ha["t"], int((m - g0) * sp) + 4096)
                 if glide:                                   # resampled like the rest of A: one pitch fix for all of A
                     keep_h, STRETCH = STRETCH, "resample"
@@ -1392,17 +1732,29 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
                 else:
                     _, h = _split(_take_speed(src_h, 0.0, m - g0, sp), 250.0)
                 h = _hook_level(h, mix[g0:])
-                on = np.flatnonzero(P["A hook"][g0:, 0] > 0.05)
-                span = int(on[-1]) + 1 if len(on) else m - g0
-                h *= vg.gate(A, ha["t"], g0, span, P["A melody"], P["B melody"], speed=sp)
-                add = h * (P["A hook"][g0:] / 0.5 if _tw_pts("A hook") else np.minimum(1.0, P["A hook"][g0:] / 0.5)) * _tw_gain("A hook")
+                if SR_ is not None:
+                    SR_["A hook"] = [np.vstack([np.zeros((g0, 2), np.float32), h]), "A", 1 / 0.5, 1.0, None,
+                                     "A hook" in LAST_MUTED]
+                if "A hook" in SILENT:
+                    h = h * 0
+                WAVES["A hook"] = _wave(h, ref_db, g0, m)
+                h *= gt
+                ag = np.minimum(1.0, P["A hook"][g0:] / 0.5)
+                if _tw_pts("A hook") and "A hook" in plan0:
+                    P0 = _env(plan0["A hook"], m)[g0:]
+                    pk = max(1e-3, max(float(g) for _, g in plan0["A hook"]))
+                    ag = np.maximum(0.0, np.minimum(1.0, P0 / 0.5) + (P["A hook"][g0:] - P0) * (min(1.0, pk / 0.5) / pk))
+                add = h * ag * _tw_gain("A hook")
                 mix[g0:] += add
                 if a_acc is not None:
                     a_acc[g0:] += add
         nlanes = len(plan)
         mix = _sprinkle_sounds(mix, A, B, a_ml, t_new, m, plan, L, loud=loud,    # user-isolated signature sounds
-                               vg=vg, pa=P["A melody"], pb=P["B melody"], a_acc=a_acc)
+                               vg=vg, pa=P["A melody"], pb=P["B melody"], a_acc=a_acc, ref_db=ref_db, raw=SR_)
         LAST_PLAN = LAST_PLAN + plan[nlanes:]                          # show them on the trainer too
+        LAST_PLAN = [dict(p, **({"wave": WAVES[p["lane"]]} if p["lane"] in WAVES else {}))
+                     for p in LAST_PLAN if p["lane"] not in SILENT          # silent lanes: not shown, not stored
+                     and not (p["lane"] in WAVES and max(WAVES[p["lane"]], default=0) < 0.02)]
         if glide:
             g = _hold_gain(mix, buf[max(0, n - int(1.5 * SR)):], ref_after=body[m:m + int(1.5 * SR)])
             g = 1.0 if g is None else g
@@ -1415,6 +1767,11 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
                 rho = _speed_curve(m, sp, ramp=m / SR > RAMP_FROM)
             g_out = _glide(a_acc * g, (mix - a_acc) * g, m, rho, glide=src is not None)
             g_out = (0.98 * np.tanh(g_out / 0.98)).astype(np.float32)
+            if SR_ is not None:
+                try:
+                    _STEM_RAW = _stem_lanes(SR_, plan, m, rho, src is not None, g, sum(len(p) for p in out), len(g_out))
+                except Exception as e:
+                    print("   stems skipped:", repr(e)[:160], flush=True)
             LAST_SHIFT = len(g_out) - m
             body = np.concatenate([g_out, body[m:]])
             M = len(g_out)
@@ -1562,7 +1919,18 @@ def _render(lib_by, route, out_mp3: str | None):
                 wash = tail                         # the old song's top end, carrying on past the drop
         cur, t_old = T, s["t_in"] + dur
     clip = np.vstack(out)
-    clip /= max(1.0, float(np.abs(clip).max()) / 0.95)
+    z = max(1.0, float(np.abs(clip).max()) / 0.95)
+    clip /= z
+    global LAST_STEMS, _STEM_RAW
+    LAST_STEMS = None
+    if STEMS_OUT and out_mp3 is not None and _STEM_RAW is not None:
+        try:
+            LAST_STEMS = _write_stems(_STEM_RAW, clip, z, out_mp3)
+        except Exception as e:
+            print("   stems not written:", repr(e)[:160], flush=True)
+    _STEM_RAW = None
+    if out_mp3 is not None:
+        _record(out_mp3, route, r, seams)
     if out_mp3 is None:
         return clip, [round(x, 2) for x in seams]
     wav = out_mp3[:-4] + ".wav"
