@@ -148,7 +148,7 @@ const partsOf = r => { const steps = r.steps || [], one = steps.length < 2;
 let actx, an, freq;
 function ensureAudio() {
   if (actx) { actx.resume(); return; }
-  try { actx = new (window.AudioContext || window.webkitAudioContext)(); const src = actx.createMediaElementSource(au);
+  try { actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }); /* the layers' own rate: the sound card's 384 kHz made them 8x bigger */ const src = actx.createMediaElementSource(au);
     an = actx.createAnalyser(); an.fftSize = 256; an.smoothingTimeConstant = 0.7; src.connect(an); an.connect(actx.destination); freq = new Uint8Array(an.frequencyBinCount);
     SM = actx.createGain(); SM.gain.value = VOL;           // the unbaked layers' master: volume -> limiter -> analyser
     const lim = actx.createDynamicsCompressor(); lim.threshold.value = -1.5; lim.knee.value = 0; lim.ratio.value = 20;
@@ -162,6 +162,12 @@ function ensureAudio() {
 let GUARD = false, SM = null, SP = null, SPT = 0, SPAUSE = null, VOL = 0.7; const SB = {};
 const hasStems = (q, k) => !!(q && q.stems && q.stems[k] && q.stems[k].lanes);
 const stemUrl = (q, k, f) => { const c = q.clips[k]; return c.slice(0, c.lastIndexOf("/") + 1) + q.stems[k].dir + "/" + f; };
+const SKEEP = [];                       // options whose layers stay decoded (last 4 played): every set ever opened used to stay in memory
+function stemKeep(q, k) {
+  const b = stemUrl(q, k, ""), at = SKEEP.indexOf(b); if (at >= 0) SKEEP.splice(at, 1);
+  SKEEP.push(b); while (SKEEP.length > 4) SKEEP.shift();
+  for (const u in SB) if (!SKEEP.some(x => u.startsWith(x))) delete SB[u];
+}
 function stemBuf(url) {
   if (!SB[url]) SB[url] = fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(b => actx.decodeAudioData(b))
     .catch(e => { delete SB[url]; throw e; });
@@ -194,10 +200,10 @@ function stemGains() {
 function stemStop() { if (!SP) return; const s = SP; SP = null; try { s.ctxS.onended = null; s.ctxS.stop(); } catch (e) {} s.lanes.forEach(L => { try { L.s.stop(); } catch (e) {} }); }
 async function stemPlay(k, at) {
   const q = quads[i], S = q.stems[k]; ensureAudio(); if (!actx) return false;
-  au.pause(); stemStop(); SPAUSE = null; const tok = ++SPT;
+  au.pause(); stemStop(); SPAUSE = null; const tok = ++SPT; stemKeep(q, k);
   let bufs; const load = () => Promise.all([stemBuf(stemUrl(q, k, "ctx.ogg"))].concat(S.lanes.map(l => stemBuf(stemUrl(q, k, l.file)))));
   try { try { bufs = await load(); } catch (e) { await new Promise(r => setTimeout(r, 1500)); if (tok !== SPT) return; bufs = await load(); } }
-  catch (e) { if (tok === SPT && quads[i] === q) { q.stems[k] = null; toast("Layers didn't load - playing the mixed clip", "#e0605a"); play(k, at); } return; }
+  catch (e) { console.error("layers", q.id, k, e); if (tok === SPT && quads[i] === q) { q.stems[k] = null; toast("Layers didn't load - playing the mixed clip", "#e0605a"); play(k, at); } return; }
   if (tok !== SPT || quads[i] !== q || playing !== k) return;
   at = Math.max(0, Math.min(at || 0, bufs[0].duration - 0.05)); const when = actx.currentTime + 0.04;
   const ctxS = actx.createBufferSource(); ctxS.buffer = bufs[0]; ctxS.connect(SM); ctxS.start(when, at);
@@ -222,7 +228,8 @@ let LIVE_T = 0;
 function liveTweak(k, final) {                         // a lane changed: hear it now
   const e = ED[k], q = quads[i]; if (!e) return;
   const plan = {}; e.lanes.forEach(ln => { if (e.dirty.has(ln.lane)) plan[ln.lane] = ln.pts.map(p => [p[0], p[1]]); });
-  if (Object.keys(plan).length) st.edits[k] = { plan, live: true }; else delete st.edits[k];
+  const shift = {}; e.lanes.forEach(ln => { if (ln.shift) shift[ln.lane] = ln.shift; });
+  if (Object.keys(plan).length) st.edits[k] = { plan, live: true, shift, guard: GUARD }; else delete st.edits[k];
   $("pl" + k).classList.toggle("tweaked", !!st.edits[k]);
   if (st.useOrig) st.useOrig[k] = false;
   if (SP && SP.k === k) { const moved = e.lanes.some(ln => (ln.shift || 0) !== ((SP.shift || {})[ln.lane] || 0));
@@ -665,7 +672,7 @@ async function submit(all) {
   const n = q.clips.length, verdict = {};
   for (let k = 0; k < n; k++) verdict[k] = all ? all : st.v[k];
   raw.push({ kind: "quad", quad: q, verdict, best: null, worst: null, all: null, hops: st.hops, wrong: st.wrong,
-    edits: Object.keys(st.edits).length ? st.edits : undefined, guard: GUARD, at: new Date().toISOString() });
+    edits: Object.keys(st.edits).length ? Object.fromEntries(Object.entries(st.edits).map(([k, e]) => [k, e.live ? { ...e, ratedOriginal: !!(st.useOrig && st.useOrig[k]) } : e])) : undefined, guard: GUARD, at: new Date().toISOString() });
   saveAnswers();
   session.n++;
   if (all === "bad") { session.streak = 0; $("card").classList.remove("shake"); void $("card").offsetWidth; $("card").classList.add("shake"); toast("All bad", "#e0605a"); }

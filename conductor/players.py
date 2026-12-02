@@ -234,6 +234,34 @@ class LocalPlayer(Player):
             cue, data, trig, pre = self._pending   # the switch point wrapped with the loop
             self._pending = (cue, data, trig - (b - a), pre)
 
+    def set_tone(self, wet: float, seconds: float) -> None:
+        """2026-12-01: soft high-cut on the whole mix (0 = off .. 1 = fully filtered), eased over `seconds`."""
+        if not hasattr(self, "_tone_ba"):          # set up here, never inside the audio callback
+            from scipy.signal import butter, lfilter
+            self._lfilter = lfilter
+            self._tone_zi = np.zeros((2, 2))
+            self.tone = 0.0
+            self._tone_ba = butter(2, 3200 / (self.SR / 2), "low")
+        self.tone_target = max(0.0, min(1.0, wet))
+        self.tone_time = max(0.05, seconds)
+
+    def _apply_tone(self, block: np.ndarray) -> np.ndarray:
+        if not hasattr(self, "_tone_ba"):
+            return block
+        lfilter = self._lfilter
+        b, a = self._tone_ba
+        lp = np.empty_like(block)
+        for c in range(2):                         # always run, so the filter has no stale state when it opens
+            lp[:, c], self._tone_zi[:, c] = lfilter(b, a, block[:, c], zi=self._tone_zi[:, c])
+        t0, tgt = self.tone, getattr(self, "tone_target", 0.0)
+        step = len(block) / (getattr(self, "tone_time", 1.0) * self.SR)
+        t1 = min(tgt, t0 + step) if tgt > t0 else max(tgt, t0 - step)
+        self.tone = t1
+        if t0 < 1e-3 and t1 < 1e-3:
+            return block
+        w = np.linspace(t0, t1, len(block), dtype=np.float32)[:, None]
+        return block + w * (lp.astype(np.float32) - block)
+
     def set_trim(self, target: float, seconds: float) -> None:
         """Smoothly move the mix gain (ducking, background mute) to `target` over ~`seconds`."""
         self.trim_target = max(0.0, min(1.0, target))
@@ -287,7 +315,11 @@ class LocalPlayer(Player):
         with self._lock:
             mix = self._render(frames)
             mix = self._mix_oneshots(frames, mix)
-        _ms = (time.perf_counter() - _c0) * 1000
+            try:
+                mix = self._apply_tone(mix)
+            except Exception:
+                pass
+        _ms =(time.perf_counter() - _c0) * 1000
         if _ms > 0.5 * frames / self.SR * 1000 or _status:       # 2026-11-29: a block late enough to be heard
             st = getattr(self, "_stalls", [0, 0.0])
             self._stalls = [st[0] + 1, max(st[1], _ms)]
@@ -377,6 +409,11 @@ class LocalPlayer(Player):
 
     def _start_now(self, cue: Cue, data, pre: int = 0):
         """Called with the lock held, exactly on the trigger sample (`pre` frames before the beat)."""
+        self.switches = getattr(self, "switches", 0) + 1
+        rr = getattr(self, "rest_release", None)
+        if rr is not None:                  # 2026-12-01: coming out of a rest - in exactly with the new part
+            self.rest_release = None
+            self.trim_target, self.trim_time = rr
         if pre == -1:                       # learned join: the built audio already holds the old song
             new, s0 = data
             deck = _Deck(new, s0, 1, cue.track, curve="linear")
@@ -474,7 +511,8 @@ class LocalPlayer(Player):
         # decode run; when they ran long it had passed and the blend was thrown away for a punch on a random
         # later beat. Move the change to the next bar that leaves time to build it.
         r_ = getattr(cue, "route", None) or {}
-        need = 2.5 if r_.get("layered") else 0.5      # a plain join builds in ~0.05 s
+        from . import routes as _routes
+        need = _routes.build_need() if r_.get("layered") else 0.5      # a plain join builds in ~0.05 s
         with self._lock:
             cur = self._current
             if cue.at is not None and cur is not None and cur.track is not None and cur.loop is None:
@@ -510,6 +548,9 @@ class LocalPlayer(Player):
             if built is not None and self._current is not None and cue.at is not None                     and int(cue.at * self.SR) > self._current.pos and self._current.loop is None:
                 self._pending = (cue, built, int(cue.at * self.SR), -1)   # -1: hard swap onto the built audio
                 # 2026-11-23: user hears A/B joins as much better than in game - log whether the join made it
+                if r_.get("layered"):
+                    _routes.BUILD_TIMES.append(t2 - t1)
+                    del _routes.BUILD_TIMES[:-24]
                 st, self._stalls = getattr(self, "_stalls", [0, 0.0]), [0, 0.0]
                 print(f"[join] {__import__('conductor.feed',fromlist=['x']).join_name(cue.route['style'])} built (decode {t1 - t0:.2f}s + build {t2 - t1:.2f}s, "
                       f"{spare:.2f}s to spare)" + (f"  ! {st[0]} audio stall(s) since the last join, worst {st[1]:.0f} ms" if st[0] else ""), flush=True)

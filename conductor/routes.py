@@ -279,6 +279,26 @@ def _lru(d: dict, key):
     return d[key]
 
 
+BUILD_TIMES: list = []      # seconds the last layered blends took to build in this run
+
+
+def is_warm(track) -> bool:
+    with _CACHE_LOCK:
+        return track.path in _AUDIO and (track.path, "rhythm") in _STEM and (track.path, "drums") in _STEM
+
+
+def build_lead(A, B) -> float:
+    """How far ahead a layered blend must start: 4 s unless both songs are loaded and recent builds were quicker."""
+    if len(BUILD_TIMES) < 4 or not (is_warm(A) and is_warm(B)):
+        return 4.0
+    return float(min(4.0, max(2.2, np.percentile(BUILD_TIMES[-12:], 90) + 0.7)))
+
+
+def build_need() -> float:
+    """The least time the player keeps for a layered build before moving it to a later bar."""
+    return 2.5 if len(BUILD_TIMES) < 4 else float(min(2.5, max(1.4, np.percentile(BUILD_TIMES[-12:], 90) + 0.2)))
+
+
 def warm(track) -> bool:
     """Decode a song and the stems a blend into it needs, ahead of time. True if anything was loaded."""
     with _CACHE_LOCK:

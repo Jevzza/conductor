@@ -56,7 +56,7 @@ def plan_of(opt, stored=None):
 GUARD_FROM = "2026-11-30T23:00"                # before this the page always cut A's singing where the guard said so
 
 
-def heard(a, k):
+def heard(a, k, edit=None):
     """2026-11-30: the lanes as they PLAYED for
     option k of answer a, from the layers the page mixed: muted / silenced lanes are absent, vocal cuts are in the
     level, every lane is there. None = no layers saved (an older mixed clip): use the stored plan."""
@@ -67,18 +67,62 @@ def heard(a, k):
         return None
     g = a.get("guard")
     guard = bool(g) if g is not None else str(a.get("at") or "") < GUARD_FROM
-    out = []
+    out, drawn = [], (edit or {}).get("plan") or {}
     for l in S["lanes"]:
-        m = l.get("mult")
-        if l.get("mute") or l["lane"] not in LANES or (m and max(m) < 0.05 and guard):
+        m, mine = l.get("mult"), l["lane"] in drawn       # a lane you drew plays as drawn, muted at the start or not
+        if (l.get("mute") and not mine) or l["lane"] not in LANES or (m and max(m) < 0.05 and guard):
             continue
-        pts = [[float(x), float(v)] for x, v in l["pts"]]
+        pts = [[float(x), float(v)] for x, v in (drawn[l["lane"]] if mine else l["pts"])]
         if m and guard:
             xs = np.linspace(0, 1, 65)
             mm = np.interp(xs, np.linspace(0, 1, len(m)), m)
             pts = [[float(x), float(_gain(pts, x) * c)] for x, c in zip(xs, mm)]
         out.append({"lane": l["lane"], "pts": pts})
     return out
+
+
+ORIGINALS = os.path.join(AB, "tweak_originals.json")
+_ORIG = None
+
+
+def _original(a, k):
+    """An older (re-rendered) tweak replaced the stored plan: the original, rebuilt with that day's renderer."""
+    global _ORIG
+    if _ORIG is None:
+        try:
+            _ORIG = json.load(open(ORIGINALS, encoding="utf-8"))
+        except (OSError, ValueError):
+            _ORIG = {}
+    r = _ORIG.get(f"{a.get('at')}|{(a.get('quad') or {}).get('id')}|{k}")
+    return r["original"] if r and r.get("usable") else None
+
+
+def graded(a, k):
+    """2026-11-30: the blend your grade is FOR: your tweak where you tweaked (the page plays it while you rate),
+    the option itself elsewhere. Live tweaks used to credit the untouched original. None = stored plan."""
+    e = (a.get("edits") or {}).get(str(k))
+    if not e:
+        return heard(a, k)
+    if e.get("live") and e.get("ratedOriginal"):          # "Original" was playing when you rated
+        return heard(a, k)
+    if e.get("live"):
+        return heard(a, k, e) or _apply_edit(((a["quad"].get("plans") or [])[k:k + 1] or [None])[0], e)
+    if a["quad"]["clips"][k] != e.get("clip"):            # "Original" was playing when you rated
+        return _original(a, k)
+    return None                                           # re-rendered: the stored plan already is the tweak
+
+
+def tweak_pair(a, k):
+    """(your tweak, the original it improved), or None."""
+    e = (a.get("edits") or {}).get(str(k))
+    if not e:
+        return None
+    stored = ((a["quad"].get("plans") or [])[k:k + 1] or [None])[0]
+    if e.get("live"):
+        w, l = heard(a, k, e) or _apply_edit(stored, e), heard(a, k) or stored
+    else:
+        w, l = stored, _original(a, k)
+    return (w, l) if w and l else None
 
 
 def _apply_edit(plan, edit):
@@ -171,7 +215,7 @@ def dataset():
         opts, stored = q["options"], (q.get("plans") or [None] * len(q["options"]))
         F = []
         for k, o in enumerate(opts):
-            F.append(features(o, heard(a, k) or plan_of(o, stored[k] if k < len(stored) else None), _ctx(q, o)))
+            F.append(features(o, graded(a, k) or plan_of(o, stored[k] if k < len(stored) else None), _ctx(q, o)))
         wt = _weight(q)
         for x, y in ab.training_pairs(a, nz):
             pairs.append((F[x], F[y], q["id"], wt))
@@ -181,10 +225,12 @@ def dataset():
             if k in ab.faulty().get(q["id"], ()):
                 continue
             o = opts[k]
-            pe = _apply_edit(heard(a, k) or plan_of(o, stored[k] if k < len(stored) else None), e)
-            fe = features(o, pe, _ctx(q, o))
+            tp = tweak_pair(a, k)
+            if tp is None:
+                continue
+            fe = features(o, tp[0], _ctx(q, o))
             mine = rank.get(q["clips"][k], 1)
-            pairs.append((fe, F[k], q["id"], 2.0 * wt))
+            pairs.append((fe, features(o, tp[1], _ctx(q, o)), q["id"], 2.0 * wt))
             for j, c in enumerate(q["clips"]):
                 if j != k and rank.get(c, 1) <= mine:
                     pairs.append((fe, F[j], q["id"], 1.5 * wt))
