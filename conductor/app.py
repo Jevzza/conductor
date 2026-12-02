@@ -31,8 +31,26 @@ STATUS_PATH = os.path.join(os.environ.get("TEMP", "/tmp"), "conductor_status.txt
 LOCK_PORT = 47613
 
 # Vanilla-style mixing. dB below normal while something important is being said.
-DUCK_DIALOGUE_DB = -4.0
+DUCK_DIALOGUE_DB = -9.0     # 2026-12-01 user: -4 dB under the mission giver was too little to hear
 DUCK_VOICE_DB = -8.0
+# 2026-12-01 user: duck under story speech too (announcer, conversations, NPCs), not combat barks.
+# The mod sends one "vo" event when a line starts, with no length: duck for STORY_HOLD_S after the last one.
+STORY_CATS = ("vox_", "conversations_", "npc_", "mission_giver")
+STORY_HOLD_S = 4.5
+DUCK_CINEMATIC_DB = -16.0   # cutscenes: music almost out of the way
+# 2026-12-01 user: lower the music when no enemies are around. presence 0 (nobody near) .. 1 (in a fight)
+PRESENCE_MIN_DB = -5.0      # level with nobody near
+PRESENCE_TONE = 0.7         # how much of the soft high-cut with nobody near (0 = none)
+PRESENCE_UP_S, PRESENCE_DOWN_S = 1.5, 6.0
+# 2026-12-01 user: "it's relentless". The game's own score is silent 54% of a mission (only hordes, bosses and
+# objective events have music; missions start silent ~86 s). Conductor rests too, less often: calm, nobody near.
+REST_AFTER_CALM_S = 40.0     # calm this long, nobody near -> the music fades out
+REST_QUIET = 0.15            # presence below this counts as "nobody near"
+REST_BACK = 0.4              # enemies closing in (presence) -> the music swells back
+REST_MAX_S = (90.0, 120.0)   # never silent longer than this (random in range)
+REST_START_MAX_S = 60.0      # mission start: silent until the first action or this long
+REST_GAP_S = 60.0            # at least this much music between rests
+REST_OUT_S = 5.0             # fade out
 DUCK_ATTACK_S = 0.12
 DUCK_RELEASE_S = 0.6
 FOCUS_FADE_S = 0.25
@@ -319,7 +337,8 @@ def run(args) -> None:
     print(f"Conductor: {len(lib.tracks)} tracks from {music}, profile '{profile.game}'")
     print(f"  ratings: {len(ratings.items()) - banned} liked, {banned} banned; listening on {args.events}")
 
-    mix = {"focus_muted": False, "dialogue": False, "voice": False}
+    mix = {"focus_muted": False, "dialogue": False, "voice": False, "story_until": 0.0, "cinematic": False,
+           "presence": 1.0, "flags": None, "sent": None}
     playing_list = {"name": current}
     base_tune = dict(director.tune.__dict__)
     direction = {"name": "conductor"}
@@ -424,12 +443,94 @@ def run(args) -> None:
             player.set_trim(0.0, FOCUS_FADE_S)
             return
         db = 0.0
-        if mix["dialogue"]:
+        resting = bool(mix.get("rest"))
+        story = time.monotonic() < mix["story_until"]
+        if mix["dialogue"] or story:
             db = min(db, DUCK_DIALOGUE_DB)
         if mix["voice"]:
             db = min(db, DUCK_VOICE_DB)
-        target = 10 ** (db / 20)
-        player.set_trim(target, DUCK_ATTACK_S if target < player.trim else DUCK_RELEASE_S)
+        if mix["cinematic"]:
+            db = min(db, DUCK_CINEMATIC_DB)
+        p = mix["presence"]
+        target = 10 ** ((db + PRESENCE_MIN_DB * (1 - p)) / 20)
+        mix["open"] = target                      # the level without the rest (the player jumps to it on a switch)
+        if resting:
+            target = 0.0
+        flags = (mix["dialogue"], story, mix["voice"], mix["cinematic"], resting)
+        if mix["flags"] is not None and flags[4] != mix["flags"][4]:
+            secs = mix.get("rest_secs", REST_OUT_S)   # the rest starting / ending
+        elif flags != mix["flags"]:               # a duck starting / ending: fast
+            secs = DUCK_ATTACK_S if target < player.trim else DUCK_RELEASE_S
+        else:                                     # only the enemies moved: slow
+            secs = PRESENCE_DOWN_S if target < player.trim else PRESENCE_UP_S
+        mix["flags"] = flags
+        if mix["sent"] is None or abs(mix["sent"] - target) > 0.005 or secs in (DUCK_ATTACK_S, DUCK_RELEASE_S):
+            mix["sent"] = target
+            player.set_trim(target, secs)
+        if hasattr(player, "set_tone"):
+            player.set_tone(PRESENCE_TONE * max(0.0, 1 - p / 0.5), PRESENCE_UP_S if p > 0.5 else PRESENCE_DOWN_S)
+
+    import random as _random
+    rest = {"mission": False, "until": 0.0, "wait": None, "last_end": -1e9, "since": 0.0}
+
+    def rest_start(now, max_s, why):
+        mix["rest"], mix["rest_secs"] = True, REST_OUT_S
+        rest.update(until=now + max_s, wait=None, since=now)
+        apply_mix()
+        print(f"♪ rest: the music fades out ({why}; back on the next action, or within {max_s:.0f} s)", flush=True)
+
+    def rest_end(now, secs, why):
+        mix["rest"], mix["rest_secs"] = False, secs
+        rest.update(wait=None, last_end=now)
+        if hasattr(player, "rest_release"):
+            player.rest_release = None
+        apply_mix()
+        print(f"♪ rest over after {now - rest['since']:.0f} s: {why}", flush=True)
+
+    def rest_tick(now, p):
+        st = getattr(director, "state", None)
+        in_mission = state.states.get("music_game_state") == "mission"
+        event = state.states.get("music_objective") not in (None, "None", "none")
+        if not in_mission:
+            rest["mission"] = False
+            if mix.get("rest"):
+                rest_end(now, 2.0, "left the mission")
+            return
+        if not rest["mission"]:                   # just dropped in: start silent, like the game
+            rest["mission"] = True
+            if st in (None, "calm") and not event and presence() < REST_QUIET:   # raw: the eased value is still 1 from the menus
+                rest_start(now, REST_START_MAX_S, "mission start")
+            return
+        if mix.get("rest"):
+            sw = getattr(player, "switches", 0)
+            if rest["wait"] is not None:
+                if sw != rest["wait"][0] or now > rest["wait"][1]:
+                    rest_end(now, 0.05 if sw != rest["wait"][0] else 0.3, f"{st} - in with the change")
+            elif st in ("fight", "horde", "boss"):
+                rest["wait"] = (sw, now + 3.0)    # back exactly when the director's change starts
+                player.rest_release = (mix.get("open", 1.0), 0.05)
+            elif event:
+                rest_end(now, 2.0, "objective event")
+            elif (st == "build" or p >= REST_BACK) and now - rest["since"] >= 8.0:   # no fade out-and-straight-back
+                rest_end(now, 3.0, "enemies closing in")
+            elif now >= rest["until"]:
+                rest_end(now, 6.0, "long enough")
+            return
+        if (st == "calm" and not event and now - getattr(director, "state_since", now) >= REST_AFTER_CALM_S
+                and p < REST_QUIET and now - rest["last_end"] >= REST_GAP_S):
+            rest_start(now, _random.uniform(*REST_MAX_S), "calm, nobody near")
+
+    def presence() -> float:
+        """0 = no enemies anywhere near, 1 = in the thick of it (mission only; elsewhere 1 = untouched)."""
+        if state.states.get("music_game_state") != "mission":
+            return 1.0
+        g = state.params.get
+        cl = lambda x: max(0.0, min(1.0, x))
+        p = max(cl(g("foe_20", 0) / 12), cl((25 - g("foe_nearest", 999)) / 20),
+                cl((12 - g("eta_5", 99)) / 10), cl(g("foe_40", 0) / 35))
+        if state.states.get("music_combat") not in (None, "None"):
+            p = max(p, 0.75)
+        return p
 
     last_intent = None
     from .feed import Feed
@@ -484,6 +585,10 @@ def run(args) -> None:
                     if hasattr(player, "volume") and abs(getattr(player, "volume") - level) > 1e-3:
                         player.volume = level
                         print(f"volume → {level:.2f} (master {d.get('master')}, music {d.get('music')}, level {d.get('level')})")
+                elif ev.kind == "vo":
+                    if not catching_up and str(ev.data.get("category", "")).startswith(STORY_CATS):
+                        mix["story_until"] = now + STORY_HOLD_S
+                        apply_mix()
                 else:
                     if ev.kind == "state" and ev.data.get("group") == "player_state" and not catching_up:
                         _player_event(ev.data.get("value"), player, director, feed, stinger_cfg)
@@ -502,6 +607,20 @@ def run(args) -> None:
                     mix[k] = False
                     mix[k + "_off"] = None
                     apply_mix()
+            cine = state.states.get("music_game_state") == "cinematic"
+            p_now = presence()
+            p_now = p_now if p_now > mix["presence"] else max(p_now, mix["presence"] - 0.01)   # ease down over ~10 s, not flicker
+            story_end = mix["story_until"] and now >= mix["story_until"]
+            if cine != mix["cinematic"] or abs(p_now - mix["presence"]) > 0.02 or story_end:
+                if story_end:
+                    mix["story_until"] = 0.0
+                mix["cinematic"], mix["presence"] = cine, p_now
+                apply_mix()
+            try:
+                rest_tick(now, mix["presence"])
+            except Exception as e:
+                print("rest failed:", e)
+                mix["rest"] = False
 
             if now - last_status >= 2.0:
                 _write_status(player.now_playing(), ratings)

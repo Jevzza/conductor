@@ -141,8 +141,48 @@ mod:hook_safe("WwiseWorld", "trigger_resource_event", function(_wwise_world, eve
 	if not mod:is_enabled() or type(event_name) ~= "string" then return end
 	if event_name:find("/music/", 1, true) then
 		emit("stinger", { event = event_name })
+	elseif mod._signal_sound then
+		mod._signal_sound(event_name)
 	end
 end)
+
+-- 2026-12-01: possible early warnings, recorded only (nothing acts on them yet): sounds that may come before a horde
+-- or a boss, and the name of each spoken line. A name is checked once and remembered; at most one line per name per 2 s.
+do
+	local WORDS = { "horde", "monster", "boss", "chaos_spawn", "plague_ogryn", "beast_of_nurgle", "daemonhost", "ambush", "alarm", "siren", "stinger", "warning", "mutator" }
+	local wanted, last, count, window = {}, {}, 0, 0
+	local function allowed(key)
+		local t = game_time() or 0
+		if t < window or t - window >= 10 then window, count = t, 0 end
+		if count >= 40 then return false end                       -- never more than 40 lines in 10 s
+		if last[key] and t >= last[key] and t - last[key] < 2 then return false end
+		last[key] = t
+		count = count + 1
+		return true
+	end
+	mod._signal_sound = function(name)
+		local w = wanted[name]
+		if w == nil then
+			w = false
+			for i = 1, #WORDS do
+				if name:find(WORDS[i], 1, true) then w = true; break end
+			end
+			wanted[name] = w
+		end
+		if w and allowed(name) then emit("sound", { event = name }) end
+	end
+	mod:hook_safe("DialogueSystemSubtitle", "add_playing_localized_dialogue", function(_self, a, b, _c, _d, e)
+		if not mod:is_enabled() then return end
+		pcall(function()
+			local dialogue, speaker
+			if type(a) == "table" then dialogue, speaker = a, e else speaker, dialogue = a, b end
+			local name = type(dialogue) == "table" and (dialogue.name or dialogue.currently_playing_subtitle)
+			if type(name) == "string" and allowed("vo:" .. name) then
+				emit("vo", { line = name, category = tostring(dialogue.category or ""), speaker = tostring(speaker or "") })
+			end
+		end)
+	end)
+end
 
 -- Never ask for the local player before the network is up: that crashes the ENGINE (pcall can't catch it).
 local function _safe_local_player()
@@ -156,11 +196,6 @@ end
 -- enemies near me by type/distance, arrivals of specials/elites/monsters, my movement,
 -- kills, toughness, ability use, team state, and mission metadata once per mission.
 local _tel = { kills = {}, seen = {} }
-local ENEMY_KEYS = {}
-for _, kind in ipairs({ "horde", "other", "elite", "special", "monster" }) do
-	for _, band in ipairs({ "8", "20", "40" }) do ENEMY_KEYS[#ENEMY_KEYS + 1] = "en_" .. kind .. "_" .. band end
-end
-
 local function _breed_of(unit)
 	local ok, breed = pcall(function() return ScriptUnit.extension(unit, "unit_data_system"):breed() end)
 	if not ok or not breed then return "other", nil end
@@ -196,48 +231,201 @@ pcall(function()
 	end)
 end)
 
+-- A unit's position as plain numbers, read fresh from the engine (nil if it's gone). Engine calls only on live units.
+mod._xyz = function(u)
+	if not u or not ALIVE[u] or not Unit.alive(u) then return nil end
+	local v = Unit.world_position(u, 1)
+	if not v then return nil end
+	return v.x, v.y, v.z
+end
+
+-- Enemies as GROUPS (2026-12-01): enemies that appear together are one group, followed through ONE of them (its
+-- leader), so a horde of 40 costs one position read. Counts and deaths come from tables the game already keeps. A few
+-- members are spot-checked each time and split off if they've wandered. A group counts for less as it reaches me.
+-- Straight lines, so walls and floors make arrival early.
+do
+	local RANGE, ARRIVE, JOIN, STRAY = 90, 6, 9, 15      -- metres
+	local NEW_MAX, AUDIT = 30, 6                         -- position reads per scan: newcomers, spot checks
+	local group_of = setmetatable({}, { __mode = "k" })  -- unit -> its group
+	local breed = setmetatable({}, { __mode = "k" })
+	local groups, next_id, audit_at, map_at, last_now = {}, 1, 0, -1, -1
+	local order = {}
+	local function new_group(u, x, y, z, now, kind)
+		local g = { id = next_id, leader = u, x = x, y = y, z = z, t = now, first = now, v = 0, n = 0, kind = kind }
+		next_id = next_id + 1
+		groups[#groups + 1] = g
+		group_of[u] = g
+		return g
+	end
+	local function place(u, x, y, z, now, kind, young)   -- into a group close by (a young one if asked), or a new one
+		if kind ~= "monster" then
+			local best, bd = nil, JOIN * JOIN
+			for i = 1, #groups do
+				local g = groups[i]
+				if g.kind ~= "monster" and (not young or now - g.first <= 4) then
+					local d = (g.x - x) ^ 2 + (g.y - y) ^ 2 + (g.z - z) ^ 2
+					if d < bd then best, bd = g, d end
+				end
+			end
+			if best then group_of[u] = best; return best end
+		end
+		return new_group(u, x, y, z, now, kind)
+	end
+	mod._enemy_scan = function(list, px, py, pz, now)
+		if now < last_now then                            -- a new level: start over
+			groups, group_of = {}, setmetatable({}, { __mode = "k" })
+		end
+		last_now = now
+		local reads, added, fresh, total = 0, 0, 0, 0
+		for i = 1, #groups do local g = groups[i]; g.n, g.spare, g.seen = 0, nil, false end
+		for i = 1, #list do
+			local u = list[i]
+			if u and (HEALTH_ALIVE == nil or HEALTH_ALIVE[u]) and ALIVE[u] then
+				total = total + 1
+				local g = group_of[u]
+				if not g and added < NEW_MAX then         -- just appeared
+					local x, y, z = mod._xyz(u)
+					reads, added = reads + 1, added + 1
+					if x then
+						local b = breed[u]
+						if not b then local kind, name = _breed_of(u); b = { kind, name }; breed[u] = b end
+						g = place(u, x, y, z, now, b[1], true)
+						local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+						if d <= 60 and (b[1] == "special" or b[1] == "elite" or b[1] == "monster") then
+							emit("game", { event = "enemy_near", kind = b[1], breed = b[2], dist = math.floor(d) })
+						end
+					end
+				end
+				if g then
+					g.n = (g.n or 0) + 1
+					if u == g.leader then g.seen = true else g.spare = g.spare or u end
+				end
+			end
+		end
+		-- spot checks: a few followers per scan, round and round the list
+		local m = #list
+		for _ = 1, math.min(AUDIT, m) do
+			audit_at = audit_at % m + 1
+			local u = list[audit_at]
+			local g = u and group_of[u]
+			if g and u ~= g.leader and (HEALTH_ALIVE == nil or HEALTH_ALIVE[u]) then
+				local x, y, z = mod._xyz(u)
+				reads = reads + 1
+				local far2 = x and (x - g.x) ^ 2 + (y - g.y) ^ 2 + (z - g.z) ^ 2
+				if x and far2 <= STRAY * STRAY and g.d then      -- how far ahead of or behind the leader the others are
+					local ahead = g.d - math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+					g.lead = g.lead and 0.85 * g.lead + 0.15 * ahead or ahead
+					g.sprd = g.sprd and 0.85 * g.sprd + 0.15 * math.abs(ahead - g.lead) or 2
+				end
+				if x and far2 > STRAY * STRAY then
+					g.n = g.n - 1
+					local h = place(u, x, y, z, now, g.kind, false)
+					h.n = (h.n or 0) + 1
+					if u == h.leader then h.seen = true end
+				end
+			end
+		end
+		-- leaders: where each group is and when it gets here
+		local no, n10, n20, n40, n70, closing, vsum, off = 0, 0, 0, 0, 0, 0, 0, 0
+		local mon_d, mon_eta, nearest, coming = 999, 99, 999, 0
+		local keep = {}
+		for i = 1, #groups do
+			local g = groups[i]
+			if not g.seen and g.spare then g.leader, g.seen = g.spare, true; g.t = now; g.jump = true end
+			if g.n > 0 and g.seen then
+				keep[#keep + 1] = g
+				local far = g.d and g.d > RANGE
+				if not far or now - g.t >= 2 then
+					local x, y, z = mod._xyz(g.leader)
+					reads = reads + 1
+					if x then
+						local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+						if g.d and now > g.t and not g.jump and now - g.t <= 3 then
+							local v = (g.d - d) / (now - g.t)
+							if v > 20 or v < -20 then v = 0 end
+							g.v = g.m and 0.5 * g.v + 0.5 * v or v
+							g.m = true
+						end
+						g.x, g.y, g.z, g.d, g.t, g.jump = x, y, z, d, now, nil
+					end
+				end
+				local d = g.d or 999
+				if now - g.first <= 5 then fresh = fresh + g.n end
+				if d <= RANGE then
+					if d < nearest then nearest = d end
+					if d <= 10 then n10 = n10 + g.n end
+					if d <= 20 then n20 = n20 + g.n end
+					if d <= 40 then n40 = n40 + g.n end
+					if d <= 70 then n70 = n70 + g.n end
+					if math.abs(g.z - pz) > 5 then off = off + g.n end
+					g.eta = 99
+					if d <= ARRIVE then g.eta = 0
+					elseif g.v > 1 then g.eta = math.min(99, (d - ARRIVE) / g.v); closing = closing + g.n; vsum = vsum + g.v * g.n end
+					g.w = g.n * math.max(0, math.min(1, (d - ARRIVE) / 10))        -- what it still counts for
+					coming = coming + (g.eta > 0 and g.eta < 99 and g.w or 0)
+					no = no + 1
+					order[no] = g
+					if g.kind == "monster" then mon_d, mon_eta = math.min(mon_d, d), math.min(mon_eta, g.eta) end
+				end
+			end
+		end
+		groups = keep
+		for i = no + 1, #order do order[i] = nil end
+		table.sort(order, function(a, b) return a.eta < b.eta end)
+		local at = function(k)                             -- seconds until the k-th enemy is here: a group arrives spread out
+			local c = 0                                    -- around its middle, not all at its leader's moment
+			for i = 1, no do
+				local g = order[i]
+				if g.eta >= 99 then return 99 end
+				if c + g.n >= k then
+					if g.eta <= 0 or g.v <= 1 then return g.eta end
+					local frac = g.n > 1 and (k - c - 1) / (g.n - 1) or 0.5
+					return math.max(0, g.eta + ((frac - 0.5) * 4 * (g.sprd or 0) - (g.lead or 0)) / g.v)
+				end
+				c = c + g.n
+			end
+			return 99
+		end
+		local r = function(v) return math.floor(v * 10 + 0.5) / 10 end
+		local p = _pending_param
+		p.foe_known, p.foe_70, p.foe_10, p.foe_20, p.foe_40, p.foe_nearest = total, n70, n10, n20, n40, r(nearest)
+		p.foe_closing, p.foe_speed, p.foe_new5, p.foe_offlevel = closing, closing > 0 and r(vsum / closing) or 0, fresh, off
+		p.foe_groups, p.foe_coming, p.foe_reads = #groups, r(coming), reads
+		p.eta_1, p.eta_5, p.eta_10, p.eta_20 = r(at(1)), r(at(5)), r(at(10)), r(at(20))
+		p.eta_bulk = n70 >= 6 and r(at(math.ceil(n70 / 2))) or 99
+		p.mon_dist, p.mon_eta = r(mon_d), r(mon_eta)
+		-- one short line a second for the top-down replay: me, then each group as x,y,count,seconds away,kind
+		if now - map_at >= 1 and no > 0 or now - map_at >= 3 or now < map_at then
+			map_at = now
+			local s = {}
+			for i = 1, math.min(no, 24) do
+				local g = order[i]
+				s[i] = string.format("%d,%d,%d,%d,%s", math.floor(g.x), math.floor(g.y), g.n, math.floor(g.eta), string.sub(g.kind or "o", 1, 1))
+			end
+			emit("map", { me = string.format("%d,%d,%d", math.floor(px), math.floor(py), math.floor(pz)), g = table.concat(s, ";") })
+		end
+	end
+end
+
 local function telemetry_tick()
 	local now = game_time()
 	local player = Managers.player and _safe_local_player()
 	local unit = player and player.player_unit
 	if not now or not unit or not ALIVE[unit] then return end
-	local pos = POSITION_LOOKUP[unit]
-	if not pos then return end
+	local px, py, pz = mod._xyz(unit)
+	if not px then return end
 	-- movement
 	guard("movement", function()
-		if _tel.last_pos and _tel.last_t and now > _tel.last_t then
-			_pending_param.speed = Vector3.distance(pos, _tel.last_pos:unbox()) / (now - _tel.last_t)
+		if _tel.lx and _tel.last_t and now > _tel.last_t then
+			_pending_param.speed = math.sqrt((px - _tel.lx) ^ 2 + (py - _tel.ly) ^ 2 + (pz - _tel.lz) ^ 2) / (now - _tel.last_t)
 		end
-		_tel.last_pos, _tel.last_t = Vector3Box(pos), now
+		_tel.lx, _tel.ly, _tel.lz, _tel.last_t = px, py, pz, now
 	end)
-	-- enemies near me, by type and distance band (cumulative: within 8 / 20 / 40 m)
+	-- 2026-12-01: where the enemies are, who is closing on me and when they get here. (The old block compared
+	-- POSITION_LOOKUP vectors that had expired by the time a mod runs: it failed on the first enemy of every mission.)
 	guard("enemies", function()
 		local side = Managers.state.extension:system("side_system").side_by_unit[unit]
-		local list = side:relation_units("enemy") or {}          -- every enemy this client knows about
-		local n = #list
-		_tel.res = list
-		local c = {}
-		for _, k in ipairs(ENEMY_KEYS) do c[k] = 0 end
-		local seen_now = {}
-		for i = 1, n do
-			local u = _tel.res[i]
-			local upos = u and ALIVE[u] and POSITION_LOOKUP[u]
-			if upos and Vector3.distance(pos, upos) <= 40 then
-				local kind, name = _breed_of(u)
-				local d = Vector3.distance(pos, upos)
-				if d <= 8 then c["en_" .. kind .. "_8"] = c["en_" .. kind .. "_8"] + 1 end
-				if d <= 20 then c["en_" .. kind .. "_20"] = c["en_" .. kind .. "_20"] + 1 end
-				c["en_" .. kind .. "_40"] = c["en_" .. kind .. "_40"] + 1
-				if kind == "special" or kind == "elite" or kind == "monster" then
-					seen_now[u] = true
-					if not _tel.seen[u] then
-						emit("game", { event = "enemy_near", kind = kind, breed = name, dist = math.floor(d) })
-					end
-				end
-			end
-		end
-		_tel.seen = seen_now
-		for k, v in pairs(c) do _pending_param[k] = v end
+		mod._enemy_scan(side:relation_units("enemy") or {}, px, py, pz, now)
 	end)
 	-- kills in the last 5 s
 	guard("kills", function()
@@ -276,8 +464,9 @@ local function telemetry_tick()
 				else
 					standing = standing + 1
 				end
-				if u ~= unit and POSITION_LOOKUP[u] then
-					nearest = math.min(nearest, Vector3.distance(pos, POSITION_LOOKUP[u]))
+				if u ~= unit then
+					local ax, ay, az = mod._xyz(u)
+					if ax then nearest = math.min(nearest, math.sqrt((ax - px) ^ 2 + (ay - py) ^ 2 + (az - pz) ^ 2)) end
 				end
 			else
 				down = down + 1

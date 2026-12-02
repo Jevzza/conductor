@@ -149,6 +149,11 @@ def taste_pairs(rows) -> list:
     return out
 
 
+# 2026-12-01: tested with whole songs held out - the newer half of the answers 69.8 %, everything 65.3 %, the older
+# half a coin flip. The taste model learns only from answers since then (None = everything).
+TRAIN_SINCE = "2026-11-27T01:56"
+
+
 def train_taste(lib, save: bool = True) -> dict:
     """2026-11-28: ONE pairwise model - "which of these two would you rather hear?" - over the song pair,
     the join and the blend recipe. Trained on head-to-heads only (pointwise good/bad labels mostly told it
@@ -161,6 +166,8 @@ def train_taste(lib, save: bool = True) -> dict:
         if len(_routes.as_route(r)["steps"]) > 1:
             r["w"] = r.get("w", 1.0) * (0.5 if r.get("w") != 2.0 else 1.0)
     pairs = taste_pairs(rows)
+    if TRAIN_SINCE:
+        pairs = [p for p in pairs if p[0].get("w") == 2.0 and str(p[0].get("_at") or "") >= TRAIN_SINCE]
     cache = {}
     def fv(r):
         if id(r) not in cache:
@@ -385,7 +392,7 @@ def _answers() -> list[dict]:
         from . import planmodel as _pm
         stored = q.get("plans") or [None] * len(q["options"])
         flt = faulty().get(q["id"], set())
-        opts = [dict(o, _plan=_pm.heard(a, k) or (stored[k] if k < len(stored) else None), _pctx=_pm._ctx(q, o))
+        opts = [dict(o, _plan=_pm.graded(a, k) or (stored[k] if k < len(stored) else None), _pctx=_pm._ctx(q, o))
                 for k, o in enumerate(q["options"])]
         mk = lambda i, j, ch, hops=None: {"pair": {"id": f"{q['id']}_{i}{j}", "context": q["context"], "a": opts[i], "b": opts[j],
                                                    "model_pick": ("a" if q.get("model_pick") == i else "b" if q.get("model_pick") == j else None),
@@ -416,10 +423,10 @@ def _answers() -> list[dict]:
             k = int(k)
             if k in flt:
                 continue
-            ed = _pm._apply_edit(_pm.plan_of(opts[k], opts[k]["_plan"]), e)
-            if ed:
-                out.append({"pair": {"id": f"{q['id']}_tw{k}", "context": q["context"], "a": dict(opts[k], _plan=ed),
-                                     "b": opts[k], "model_pick": None, "quad": q["id"]},
+            tp = _pm.tweak_pair(a, k)
+            if tp:
+                out.append({"pair": {"id": f"{q['id']}_tw{k}", "context": q["context"], "a": dict(opts[k], _plan=tp[0]),
+                                     "b": dict(opts[k], _plan=tp[1]), "model_pick": None, "quad": q["id"]},
                             "choice": "a", "hops": {}, "at": a.get("at")})
         for k, ms in (a.get("hops") or {}).items():      # per-change marks, once per option
             if any(ms or []):
@@ -886,11 +893,11 @@ HOW_STYLES = ("swap8", "swap8d", "swap4", "swap4d", "layer4", "layer8")
 HOW_ALWAYS = ("swap8", "swap8d")               # the user's drop swap (both versions) + 1 more vs the quick blend
 
 
-def _gen_sample(rng, tm: bool) -> str:
+def _gen_sample(rng, tm: bool, bars: int | None = None) -> str:
     """One random blend plan (routes.gen_name). tm = the two beats can run together; if not, B's drums and
     bass only come in once A's are gone."""
     from . import routes
-    L = rng.choice((4, 8))
+    L = bars or rng.choice((4, 8))
     a = [rng.randint(1, L) for _ in range(3)]
     b = [rng.randint(0, L) for _ in range(3)]
     # user 2026-11-25: the new song always FADED in - B's early layers snap in on the bar more often

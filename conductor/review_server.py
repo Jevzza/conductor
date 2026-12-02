@@ -171,6 +171,11 @@ class H(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def end_headers(self):                           # 2026-12-01: a reload kept running the browser's cached old page
+        if self.path.split("?")[0].endswith(".html"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _send_file(self, path, ctype):
         size = os.path.getsize(path)
         rng = self.headers.get("Range")
