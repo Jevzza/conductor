@@ -493,7 +493,21 @@ local function telemetry_tick()
 end
 
 local _fps = { n = 0, t = 0, worst = 0 }
+local function soft_reload()
+	mod._soft_reload_pending = nil
+	if mod.on_unload then pcall(mod.on_unload) end
+	mod._soft_reloading = true
+	local ok, err = pcall(Mods.file.dofile, "conductor/scripts/mods/conductor/conductor")
+	mod._soft_reloading = nil
+	if ok then
+		mod:echo("[Conductor] reloaded (this mod only)")
+	else
+		mod:echo("[Conductor] reload FAILED: " .. tostring(err))
+	end
+end
+
 mod.update = function(dt)
+	if mod._soft_reload_pending then return soft_reload() end
 	_fps.n, _fps.t, _fps.worst = _fps.n + 1, _fps.t + dt, math.max(_fps.worst, dt)
 	if _fps.t >= 5 then                     -- frame rate, worst frame, and the most our telemetry cost (ms)
 		_pending_param.fps = _fps.n / _fps.t
@@ -644,7 +658,7 @@ local function feed_tick(dt)
 	local f = _io.open(FEED_PATH, "r")
 	if not f then return end
 	local newest = _feed_seen or 0
-	local show = mod:get("echo_states") and _feed_seen ~= nil
+	local show = mod:is_enabled() and mod:get("echo_states") and _feed_seen ~= nil   -- 2026-12-07: silent when disabled
 	for line in f:lines() do
 		local id, text = line:match("^(%d+)|(.*)$")
 		id = tonumber(id)
@@ -768,6 +782,11 @@ local _cmd_timer = 0
 
 local function run_dev_command(cmd)
 	if cmd == "reload" then
+		-- 2026-12-07: reloading ALL mods crashed the game twice (other mods' UI packages unloaded while still in
+		-- use). Reload only this mod: re-run its script in place (hooks are replaced via allow_rehooking).
+		mod._soft_reload_pending = true
+		emit("dev", { cmd = cmd, ok = true, soft = true })
+	elseif cmd == "reload_all" then
 		local mm = Managers and Managers.mod
 		if mm then
 			emit("dev", { cmd = cmd, ok = true })
@@ -1073,7 +1092,20 @@ end
 mod.addlist_tick = addlist_tick
 mod.now_unix = now_unix
 
+mod.viz_io = _io
+mod.viz_path = temp_dir .. "\\conductor_viz.txt"
 pcall(function()
+	if mod._soft_reloading then return end   -- already registered; re-registering would inject a second copy
+	mod:register_hud_element({
+		class_name = "HudElementConductorViz",
+		filename = "conductor/scripts/mods/conductor/HudElementConductorViz",
+		use_hud_scale = true,
+		visibility_groups = { "alive", "dead", "tactical_overlay" },
+	})
+end)
+
+pcall(function()
+	if mod._soft_reloading then return end   -- already registered; re-registering would inject a second copy
 	mod:register_hud_element({
 		class_name = "HudElementConductorProgress",
 		filename = "conductor/scripts/mods/conductor/HudElementConductorProgress",
@@ -1099,8 +1131,13 @@ mod.on_setting_changed = function(setting_id)
 end
 
 mod.on_disabled = function()
+	-- 2026-12-07 user: disabled in mod options -> no music at all. Always hand the music slider back
+	-- (don't trust the cached mute flag) and tell the app to go quiet and stop directing.
 	send_volume(true)
-	apply_mute()
+	_muted = false
+	local v = _music_param or user_sound("options_music_slider", 100)
+	local ok, err = pcall(Wwise.set_parameter, "options_music_slider", v)
+	mod:info("[Conductor] disabled - game music slider restored to %s (%s)", tostring(v), ok and "ok" or tostring(err))
 end
 
 mod:command("conductor_start", "Start the Conductor music app", function()

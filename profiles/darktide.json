@@ -333,9 +333,20 @@
    "aggro_near": 3,
    "horde_near": 1,
    "boss_near": 1,
-   "enemies_8m": 2,
-   "enemies_20m": 8
-  }
+   "foe_10": 2,
+   "foe_20": 8
+  },
+  "crowd_fight": 8,
+  "crowd_hold": 5,
+  "boss_near": 25,
+  "boss_wait": 20,
+  "_note_round5": "2026-12-05 ratings: crowd_hold = fight continues while 5+ within 20 m; boss music waits till the boss is within boss_near m (max boss_wait s).",
+  "_note_crowd_fight": "2026-12-03: 8+ enemies within 20 m = fight even when music_combat says none (user saw peak horde scored as exploring).",
+  "params_below": {
+   "eta_5": 5
+  },
+  "_note_eta5": "2026-12-03: eta_5 <= 10 lifted ~7 s before anything on screen (user: 'nothing's happening, moving between empty rooms'). eta_5 0-5 s -> first enemy within 20 m in 1-2 s.",
+  "_note_eta": "2026-12-02: eta_5 <= 10 s while calm -> a fight within 15 s 96% of the time (165 cases); moment sets rated every 'enemies closing in' option too calm. enemies_8m/20m were stale names (telemetry sends foe_10/foe_20)."
  },
  "tiers": {
   "_note": "game intensity 0 calm, 1 skirmish, 2 horde, 3 peak; the max of all matching rules (combat only)",

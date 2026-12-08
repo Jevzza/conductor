@@ -69,6 +69,7 @@ class Track:
     phrases8: list[float] = field(default_factory=list)   # 8-bar phrase starts (incl. every section start)
     intensity: float = 0.0     # 0..1 how hard this song can go (library-relative rank)
     tier: int = 1              # 1 skirmish, 2 horde, 3 peak — the fights this song can carry
+    chill: bool = False        # no real drums even at its strongest: hub / early exploring only (user 2026-12-03)
 
     def next_beat(self, t: float) -> float:
         for b in self.beats:
@@ -252,6 +253,26 @@ def _phrase_grid(t: "Track") -> None:
     t.phrases8 = sorted(p8)
 
 
+CHILL_DRUMS = 0.4
+
+
+def _is_chill(raw: dict) -> bool:
+    """2026-12-03 (user: Darktide is fast, a lot of the Video Games playlist is chill): a song whose strongest
+    30 s has drums under 40 % of the time is chill, an absolute measure (energy is library-relative). Darktide /
+    DNB playlists: 0-8 % chill; Video Games 43 %."""
+    c = raw.get("curve") or {}
+    if "drum_presence" not in c or "rms_db" not in c:
+        return False
+    dp, rms = np.asarray(c["drum_presence"], float), np.asarray(c["rms_db"], float)
+    n = min(len(dp), len(rms))
+    if n == 0:
+        return False
+    w = np.ones(min(30, n)) / min(30, n)
+    d30, r30 = np.convolve(dp[:n], w, "valid"), np.convolve(rms[:n], w, "valid")
+    k = int(np.argmax(d30 + (r30 + 60) / 60))
+    return float(d30[k]) < CHILL_DRUMS
+
+
 def _rate_intensity(tracks: list["Track"]) -> None:
     """How intense each song can get: the loud end of its fight sections (energy and driving
     beat), ranked across the library, then split into tiers: bottom 35 % skirmish, middle 40 %
@@ -355,6 +376,8 @@ class Library:
                 beats=r["beats"], mode=r["mode"], key=r["key"], energy=energy, beat=beat, segments=segs,
                 downbeats=r.get("downbeats", []), downbeat_strength=r.get("downbeat_strength", []),
             ))
+        for t, r in zip(tracks, raws):
+            t.chill = _is_chill(r)
         _rate_intensity(tracks)
         for t in tracks:
             _phrase_grid(t)

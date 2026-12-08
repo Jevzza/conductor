@@ -1,5 +1,6 @@
 # your data: music analysis, ratings, renders, recordings, trained models
 cache/
+models/
 review/*
 !review/*.html
 recordings/

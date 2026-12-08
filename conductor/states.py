@@ -20,6 +20,9 @@ from .director import Cue, Director, Tuning
 from .library import Library, Segment, Track
 from .ratings import BAN, LIKE
 
+FLOW = os.environ.get("CONDUCTOR_FLOW", "1") != "0"     # let a fighting song play its own build-ups / short breathers
+FLOW_BREATH = 16.0                                       # s: a breakdown this short is a breather, not a mood change
+FLOW_CROWD = 6.0                                         # ...and only with fewer enemies than this within 20 m
 POOL = {   # Song Map roles that serve each state, best first
     "calm": ("explore", "bridge"),
     "build": ("build",),
@@ -283,6 +286,12 @@ class StateDirector:
             self._roster_maybe(intent, now)
             return L.tick(intent, now, position)
         L._now, L._position, L._intent = now, position, intent
+        self._feel_crowd(intent, now)
+        if st in ("fight", "horde", "boss"):
+            self._fought = True
+        # 2026-12-03: how long until the enemies are actually on us (eta_5 0-5 s -> 5 within 20 m after ~0.6 x eta).
+        # A fight's way in may take that long and no longer: enemies already here -> no long blend.
+        self._arrive = 0.6 * min(30.0, float(getattr(intent, "eta", 99.0))) if getattr(intent, "building", False) else 0.0
         if now < self._busy_until:
             return None
         if self._skip or (intent.scene != L.scene and intent.family != L.family
@@ -291,6 +300,7 @@ class StateDirector:
             self._skip_was, self._skip = self._skip, False
             L.scene, L.family, L._skip_requested = intent.scene, intent.family, False
             self._mission_at = now
+            self._fought = False
             keep = self._serves(L.track, st) and not self._skip_was      # user 2026-11-22: lobby song carries into the mission
             song = L.track if keep else self._choose_song(st, exclude=L.track)
             return self._enter(st, intent, now, position, force_song=song, why="st:mission")
@@ -364,9 +374,17 @@ class StateDirector:
         r = role_of(seg)
         if r is None or r not in ROLE_RANK:
             return False
+        a, b = self._span(track, seg)
+        breather = r in ("explore", "bridge") and b - a <= FLOW_BREATH and getattr(self, "_crowd", -1.0) < FLOW_CROWD             and st != "boss"                     # a breather only when few enemies are on you (crowd known and small)
+        nxt = next((x for x in track.segments if x.start >= seg.end - 0.5), None)
+        into_drop = r == "build" and b - a <= FLOW_BREATH and nxt is not None and role_of(nxt) in ("horde", "peak")
+        if FLOW and st in ("fight", "horde", "boss") and (into_drop or (breather and getattr(self, "_crowd", -1.0) >= 0)):
+            # 2026-12-03: in a real mission 55 of 122 changes an hour were jumps to another part of the SAME song
+            # (hard cuts unrelated to the game) when its own next section was a build-up or a short breather.
+            # Your moment ratings: "keep the song going" was the best option in fights. Let the song do its thing.
+            return b - a >= MIN_LEN or into_drop
         if abs(ROLE_RANK[r] - self.STATE_ROLE_RANK[st]) > 1 or (st != "calm" and r in ("explore", "bridge")):
             return False
-        a, b = self._span(track, seg)
         return b - a >= MIN_LEN
 
     def _fresh(self, track: Track, seg: Segment, now: float) -> bool:
@@ -379,7 +397,22 @@ class StateDirector:
                    if role_of(s) == POOL[st][0] and self._ok(s, st, track))     # the state's own kind of part
 
     def _serves(self, track: Track | None, st: str) -> bool:
+        if track is not None and getattr(track, "chill", False) and not self._chill_ok(st):
+            return False
+        if (st == "build" and track is not None and not getattr(self, "_all_chill", False)
+                and not any(self._ok(s, "fight", track) for s in track.segments)):
+            return False      # 2026-12-05 ratings: a song with no fight part can't carry enemies closing in - switch
         return track is not None and any(self._ok(s, st, track) for s in track.segments)
+
+    def _chill_ok(self, st: str) -> bool:
+        """Chill songs (no real drums): only while calm before the mission's first fight (and in the hub,
+        which the legacy director plays). If every song is chill (a chill playlist), they're all allowed."""
+        if st == "calm" and not getattr(self, "_fought", False):
+            return True
+        lib = self.legacy.lib
+        if getattr(self, "_chill_lib", None) is not lib:
+            self._chill_lib, self._all_chill = lib, all(getattr(t, "chill", False) for t in lib.tracks)
+        return self._all_chill
 
     def _choose_song(self, st: str, exclude: Track | None = None, near: Track | None = None) -> Track | None:
         """A song for this mission: must serve `st`; best if it serves every state (a whole piece)."""
@@ -419,6 +452,31 @@ class StateDirector:
     # 2026-12-01: measured over 30 missions, fight / horde / boss music had the same intensity (0.82 / 0.84 / 0.87): the
     # roles alone don't separate them. Parts are now also placed by how strong they are INSIDE their own song.
     LEVEL = {"fight": 0.35, "horde": 0.7, "boss": 1.0}
+
+    # 2026-12-03 (user's idea, checked on 2 sessions): enemies within 20 m, uncapped, is the best read of how intense a
+    # fight is (it leads the game's fight flag by ~2 s and kills by ~6 s). The fight's part strength follows it.
+    CROWD_FULL = 30.0
+    CROWD_UP_GAP, CROWD_UP_COOLDOWN = 0.35, 12.0
+
+    def _target(self, st: str) -> float:
+        lv = self.LEVEL[st]
+        c = getattr(self, "_crowd", -1.0)
+        if st in ("fight", "horde") and c >= 0:
+            lv = 0.1 + 0.9 * min(1.0, c / self.CROWD_FULL)
+            if st == "horde":
+                lv = max(lv, 0.5)
+        return lv
+
+    def _feel_crowd(self, intent, now):
+        """Rises at once, falls slowly (a part isn't dropped because the crowd thinned for a moment)."""
+        c = getattr(intent, "crowd", -1.0)
+        if c is None or c < 0 or os.environ.get("CONDUCTOR_CROWD") == "0":
+            self._crowd = -1.0
+            return
+        prev, t = getattr(self, "_crowd", -1.0), getattr(self, "_crowd_t", now)
+        dt = max(0.0, now - t)
+        self._crowd = c if prev < 0 or c >= prev else max(c, prev - dt * 2.0)    # -2 enemies a second
+        self._crowd_t = now
 
     def _strength(self, track: Track, seg: Segment) -> float:
         """0 = the mildest fighting part of this song, 1 = its strongest (energy, then how driving the beat is)."""
@@ -467,7 +525,7 @@ class StateDirector:
         def cost(s):
             c = POOL[st].index(role_of(s)) * (0.3 if st in self.LEVEL else 1.0)
             if st in self.LEVEL:
-                c += 2.5 * abs(self._strength(track, s) - self.LEVEL[st])
+                c += 2.5 * abs(self._strength(track, s) - self._target(st))
             used = self.used.get((track.path, s.start))
             if used is not None and now - used < 240:
                 c += 2.0 * (1 - (now - used) / 240)     # rotate through the song's fitting parts
@@ -698,6 +756,10 @@ class StateDirector:
         a_end = self._span(cur, seg)[1]           # where the sound actually stops (fade-outs, drop-outs)
         gap = seg.end - a_end > 0.75
         if a_end - pos > lead:
+            if self._ok(seg, self.state, cur) and self.state in ("fight", "horde") and a_end - pos > 4.0:
+                up = self._crowd_up(cur, seg, now, pos)
+                if up is not None:
+                    return up
             if self._ok(seg, self.state, cur) or self._near(seg, self.state, cur) or a_end - pos < 1.0:
                 return None
             # in a part that doesn't serve (e.g. landed before a state change settled): move on the bar
@@ -730,6 +792,20 @@ class StateDirector:
         at = cur.beat_after(min(a_end, seg.end) - 0.03)
         return self._commit_planned(song, self._land(song, dest), cur._period(), at, pos, now,
                                     "st:next" if song is cur else "st:next:song", "punch", 0.02, same_only=song is cur)
+
+    def _crowd_up(self, cur, seg, now, pos):
+        """Mid-fight: the crowd has grown well past what this part delivers -> step up to a stronger part of the song."""
+        if self.legacy.track is not cur or now < getattr(self, "_crowd_up_until", 0.0) or now - self.state_since < 4.0:
+            return None
+        want, have = self._target(self.state), self._strength(cur, seg)
+        if want - have < self.CROWD_UP_GAP:
+            return None
+        dest = self._pick(cur, self.state, now, self.state, after=seg)
+        if dest is None or dest is seg or self._strength(cur, dest) < have + 0.25:
+            return None
+        self._crowd_up_until = now + self.CROWD_UP_COOLDOWN
+        return self._commit_planned(cur, self._land(cur, dest), cur._period(), cur.next_bar(pos + 0.05), pos, now,
+                                    "st:crowd", "punch", 0.02, same_only=True)
 
     @staticmethod
     def _say_route(r, cur_title) -> str:
@@ -803,6 +879,7 @@ class StateDirector:
             # short changes): the blend runs across that build-up and lands on the drop. 4 bars when the action
             # rises (the music must not be late), mostly 8 otherwise.
             self._rising = prev is not None and prev != st and RANK.get(prev, 0) < RANK[st]
+            self._plan_st = st
             def long_(x):
                 return x if len(x["steps"]) != 2 else dict(x, steps=[{"b": x["steps"][1]["b"], "t_in": x["steps"][1]["t_in"],
                                                                          "bars": None, "style": x["steps"][0]["style"]}])
@@ -814,6 +891,11 @@ class StateDirector:
             if up is not None:
                 return up
             s0, T = r["steps"][0], by[r["steps"][-1]["b"]]
+            if T is not cur and s0["style"] in self.BLENDY and self._clash(cur, T, st):
+                hard = "dj" if len(r["steps"]) == 2 else "punch"
+                print(f"    different genres at {st}: {s0['style']} -> {hard} (no long blend)", flush=True)
+                s0 = dict(s0, style=hard)
+                r = dict(r, steps=[s0] + r["steps"][1:])
             lead = None
             if len(r["steps"]) == 2:
                 dur = s0["until"] - s0["t_in"]
@@ -840,6 +922,21 @@ class StateDirector:
     LAYERED = (("basscarry", 0.37), ("rhyfirst", 0.35), ("drumbridge", 0.28))
     LAYER_BARS = 4                     # ~8 s: the change starts now and lands 4 bars later, on the bar
 
+    # 2026-12-05 (user): blending two songs of different genres at high intensity is too hard to do well -
+    # unless it's a drop/cut. Style distance = cosine distance of the Discogs-EffNet song embeddings (style_pass).
+    GENRE_CLASH = 0.40                 # within a playlist median 0.25; Darktide vs DNB 0.40, vs Video Games 0.54
+    BLENDY = ("xfade1", "xfade2", "xfade4", "mix", "djblend", "djverb", "echo", "game")
+
+    def _clash(self, A, B, st) -> bool:
+        if A is None or B is None or A is B or RANK.get(st, 0) < RANK["fight"]:
+            return False
+        try:
+            from .style_pass import distance
+            d = distance(A.path, B.path)
+        except Exception:
+            return False
+        return d is not None and d > self.GENRE_CLASH
+
     # no beat lock: A's drums+bass leave over bar 1-2, the melodies cross (B's from bar 2, A's out by bar 4),
     # B's beat lands on the landing. One hook bar at bar 3 (vocal guard applies). Beats never sound together.
     UNLOCKED = "gen4_113442111001h31t0"
@@ -858,6 +955,9 @@ class StateDirector:
         B = by.get(s0["b"])
         if B is None:
             return None
+        if self._clash(cur, B, getattr(self, "_plan_st", None)):
+            print(f"    layered blend skipped: different genres at {self._plan_st} - hard change", flush=True)
+            return None
         if not hasattr(self, "_lrng"):
             import random as _r
             self._lrng = _r.Random(23)            # its own dice: never shifts the director's choices
@@ -865,6 +965,8 @@ class StateDirector:
         rising = getattr(self, "_rising", False)
         # 2026-12-01 in game: 8 bars of a slow song ran 19-27 s and their builds came in late. 8 only if it fits 16 s.
         long_ok = 32 * cur._period() <= 16.0 and 32 * B._period() <= 16.0
+        if rising and 16 * max(cur._period(), B._period()) > getattr(self, "_arrive", 0.0) + 1.0:
+            return None                  # the enemies arrive before 4 bars would land: a quick change instead
         hand_bars = self.LAYER_BARS if rising or not long_ok else 8
         style = self.UNLOCKED if unlocked else f"{self._lrng.choices(names, w)[0]}{hand_bars}"
         t_land = float(s0["t_in"])
@@ -1121,6 +1223,8 @@ class StateDirector:
             import random as _r
             self._prng = _r.Random(17)          # its own dice: never shifts the director's choices
         st = policy.choose(old is track, lead, self._prng)
+        if st in self.BLENDY and self._clash(old, track, self.state):
+            st = "dj" if lead else "punch"
         self._route_log = getattr(self, "_route_log", []) + [(st, old is track, lead)]
         if st is None:
             return None

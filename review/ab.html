@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;800;900&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
 :root { --bg:#0d1116; --panel:#161c24; --ink:#e6ebf1; --muted:#93a0b1; --line:#2a323e; --accent:#f0a54a; --good:#5fbf6a; --bad:#e0605a;
-  --c0:#6aa9d6; --c1:#c58be0; --c2:#5fc4a8; --c3:#e8b04f;
+  --c0:#6aa9d6; --c1:#c58be0; --c2:#5fc4a8; --c3:#e8b04f; --c4:#e07a6a; --c5:#9fd36a;
   --display:"Archivo","Segoe UI",system-ui,sans-serif; --body:"IBM Plex Sans","Segoe UI",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
   --pulse: 0; --hue: var(--c0); color-scheme: dark; }
 * { box-sizing: border-box } [hidden] { display: none !important }
@@ -15,7 +15,7 @@ body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 var(--bod
 body::before { content:""; position:fixed; inset:-20%; z-index:-1; pointer-events:none;
   background: radial-gradient(40% 35% at 30% 20%, color-mix(in srgb, var(--hue) calc(6% + var(--pulse) * 22%), transparent), transparent 70%),
               radial-gradient(35% 30% at 75% 80%, color-mix(in srgb, var(--accent) calc(3% + var(--pulse) * 10%), transparent), transparent 70%) }
-.wrap { max-width: 1400px; margin: 0 auto; padding: 18px 16px 40px; display: grid; grid-template-columns: 1fr 290px; gap: 14px; align-items: start }
+.wrap { max-width: none; margin: 0; padding: 18px 16px 40px; display: grid; grid-template-columns: 1fr 290px; gap: 14px; align-items: start }
 @media (max-width: 1080px) { .wrap { grid-template-columns: 1fr } }
 .main { display: grid; gap: 14px; min-width: 0 }
 header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap }
@@ -36,6 +36,11 @@ h1 { font: 900 26px var(--display); margin: 0 } h1 span { color: var(--accent) }
 .pl.worst { border-color: var(--bad); background: #e0605a0d; opacity: .8 }
 .pl.heard::after { content: "✓ heard"; position: absolute; top: 12px; right: 12px; font: 11px var(--mono); color: var(--muted) }
 .pl h2 { margin: 0; font: 900 22px var(--display); color: var(--c); display: flex; align-items: center; gap: 8px }
+.pbtn { margin-left: auto; font: 800 15px var(--display); padding: 6px 14px; border-radius: 999px; border: 2px solid var(--c); background: transparent; color: var(--c); cursor: pointer; min-width: 64px }
+.pl.playing .pbtn { background: var(--c); color: #111 }
+#tapgo { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; background: #000a; font: 900 28px var(--display); color: #fff; border: 0; cursor: pointer }
+body.needtap #tapgo { display: flex }
+#mstrip canvas, #mvid { cursor: pointer }
 .eq { display: inline-flex; gap: 2px; align-items: end; height: 16px; opacity: 0 } .pl.playing .eq { opacity: 1 }
 .eq i { width: 3px; background: var(--c); border-radius: 1px; height: 4px }
 canvas.lanes { width: 100%; display: block; border-radius: 6px; background: #ffffff05 }
@@ -84,15 +89,72 @@ kbd { font: 12px var(--mono); color: var(--muted); margin-left: 4px }
 .done { text-align: center; padding: 30px 10px } .stat { font: 13px var(--mono); color: var(--muted) }
 details summary { cursor: pointer; color: var(--muted); font-size: 13px }
 label.chain { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted) }
+/* 2026-12-01: moment sets - a game moment + the music's possible responses */
+.mkind { padding: 2px 10px; border-radius: 999px; font: 700 13px var(--display); background: #c58be022; color: #d9b2f0; text-transform: uppercase; letter-spacing: .04em }
+.mhl { font: 800 20px var(--display) }
+#mstrip { display: grid; gap: 4px } #mstrip canvas { width: 100%; height: 150px; display: block; border-radius: 8px; background: #ffffff06 }
+#mstrip .leg { display: flex; flex-wrap: wrap; gap: 4px 14px; font: 12px var(--mono); color: var(--muted) } #mstrip .leg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px }
+.mlabel { font-size: 14px; color: var(--ink); min-height: 40px }
+.tags { display: flex; flex-wrap: wrap; gap: 5px } .tags button { padding: 2px 8px; font-size: 12px; background: transparent; color: var(--muted) }
+.tags button.on { background: #e0a03a33; border-color: #e0a03a; color: var(--ink); animation: pop .25s }
+.diffb { display:inline-block; margin-left:6px; padding:1px 7px; border-radius:9px; font-size:11px; font-weight:700; background:#ffffff1a; color:#e6e1d6 }
+.diffb.same { background:#e0604a33; color:#ffb4a6 }
+#mvid { width: 100%; max-height: 56vh; border-radius: 8px; background: #000; display: block }
+/* 2026-12-02 user: moment sets - video left, the options right, full width, no sidebar */
+body.mwide .wrap { grid-template-columns: 1fr } body.mwide aside.side { display: none }
+body.mwide #card { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: start }
+body.mwide #card > * { grid-column: 1 / -1 }
+body.mwide #card > #mstrip { grid-column: 1; position: sticky; top: 8px }
+body.mwide #card > #grid { grid-column: 2 }
+.gtags { margin-top: 5px } .gtags button.on { background: #3ac08a33; border-color: #3ac08a }
+.pair .neg.on { background: #e0606a33; border-color: #e0606a; color: var(--ink) } .pair .pos.on { background: #3ac08a33; border-color: #3ac08a; color: var(--ink) }
+/* 2026-12-06 user: tidy - verdicts in one row, reasons as aligned bad | good columns */
+.pl .verdict { grid-template-columns: repeat(4, 1fr); gap: 6px } .pl .verdict button { padding: 6px 4px; font-size: 14px; white-space: nowrap }
+.pairs { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 6px; margin-top: 2px } .pair { display: contents }
+.pairs .ph { font: 700 11px var(--body); letter-spacing: .03em; text-transform: uppercase; padding: 0 2px } .ph.neg { color: #e0606a } .ph.pos { color: #3ac08a }
+.pair button { padding: 4px 8px; font-size: 12.5px; text-align: left; background: transparent; color: var(--muted); border-radius: 6px }
+.should { margin-top: 4px; align-items: center; gap: 4px } .should button { padding: 2px 7px; font-size: 12px } .shl { font-size: 12px; color: var(--muted) } .should button.on { background: #6aa9d633; border-color: #6aa9d6 }
+.rstat { display: flex; align-items: center; gap: 10px; font: 12.5px var(--mono); color: var(--muted); margin: -4px 0 10px }
+.rbar { flex: 0 0 160px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden }
+#rfill { height: 100%; width: 0; background: var(--accent); transition: width .6s }
+.rstat.busy #rfill { background: linear-gradient(90deg, var(--accent), #ffd9a8, var(--accent)); background-size: 200% 100%; animation: rmove 1.6s linear infinite }
+.rstat.idle #rfill { background: var(--good) }
+@keyframes rmove { to { background-position: -200% 0 } }
+/* 2026-12-06 user: two views - all options at once (desktop default) or one at a time with a side list (mobile default) */
+#viewbtn { position: fixed; top: 8px; right: 8px; z-index: 20; padding: 5px 10px; font-size: 12px; background: #222a35ee }
+#optnav { display: none }
+body.focus #grid { display: block } body.focus #grid .pl:not(.cur) { display: none }
+body.focus #optnav { display: grid; gap: 6px; align-content: start }
+#optnav button { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; text-align: left; padding: 7px 8px; border-left: 4px solid var(--c); font-size: 12px }
+#optnav button b { font: 900 18px var(--display); color: var(--c) } #optnav button span { color: var(--muted); line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
+#optnav button.cur { background: color-mix(in srgb, var(--c) 18%, #222a35); border-color: var(--c) }
+#optnav button.best { box-shadow: inset -6px 0 0 var(--good) } #optnav button.worst { box-shadow: inset -6px 0 0 var(--bad) }
+#optnav button.fine { box-shadow: inset -6px 0 0 #e0c04a } #optnav button.playing b::after { content: " ♪" }
+body.focus.mwide #card { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 150px }
+body.focus.mwide #card > #optnav { grid-column: 3 }
+/* phones in landscape: everything on one screen */
+@media (max-height: 560px) and (orientation: landscape) {
+  .wrap { padding: 4px 6px 20px; gap: 6px } header, .progress, .rstat, details { display: none }
+  .card { padding: 6px; gap: 6px } .ctx { font-size: 13px; gap: 6px } .mhl { font-size: 13px; font-weight: 600 } .mkind { font-size: 10px }
+  #mvid { max-height: 52vh } #mstrip canvas { height: 64px } #mstrip .leg { display: none }
+  .pl { padding: 6px; gap: 5px } .pl h2 { font-size: 16px } .mlabel { font-size: 12px; min-height: 0 } canvas.wave { height: 44px }
+  body.focus.mwide #card { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 110px }
+  #optnav button { padding: 5px 6px } #optnav button span { display: block; white-space: nowrap; text-overflow: ellipsis; font-size: 11px }
+  body.mwide #card > #mstrip { top: 0 }
+}
+@media (max-width: 900px) and (orientation: portrait) { body.focus.mwide #card { grid-template-columns: 1fr } body.focus.mwide #card > * { grid-column: 1 !important } body.focus #optnav { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)) } }
+
 </style>
 </head>
 <body>
 <canvas id="fx"></canvas>
+<button id="viewbtn"></button>
 <div class="toast" id="toast"></div>
 <div class="wrap">
   <div class="main">
     <header><h1>Join <span>Trainer</span></h1><div class="sub">Four ways the music could change at one moment. Pick the best and the worst. Mark any others that would still be fine in game.</div></header>
     <div class="progress"><div id="bar"></div></div>
+    <div class="rstat" id="rstat"><div class="rbar"><div id="rfill"></div></div><span id="rtext">checking the renderer…</span></div>
     <div class="card" id="card">
       <div class="stat" id="count"></div>
       <div class="ctx" id="ctx"></div>
@@ -131,8 +193,10 @@ label.chain { display: flex; gap: 6px; align-items: center; font-size: 13px; col
 </div>
 <audio id="au" preload="auto"></audio>
 <script>
+let Q_VT0 = 0;   // seconds into the source video where the moment clip starts
+
 const au = document.getElementById("au"), $ = id => document.getElementById(id);
-const L = ["A", "B", "C", "D"], PLAY = "qwer", BEST = "1234", WORST = "asdf";
+const L = ["A", "B", "C", "D", "E", "F"], PLAY = "qwer", BEST = "1234", WORST = "asdf";
 const RECIPE = { melfirst: "Melody first", rhyfirst: "Rhythm first", drumbridge: "Drum bridge", basscarry: "Bass carry", hookover: "Hook over", breakdown: "Breakdown bridge" };
 function recipeName(st) { if (st === "gen4_113442111001h31t0") return "Fallback AI blend (4 bars, fixed)"; const g = /^gen(\d+)_/.exec(st || ""); if (g) return `AI blend (${g[1]} bars)`; const m = /^(melfirst|rhyfirst|drumbridge|basscarry|hookover|breakdown)(4|8)(h?)$/.exec(st || "");
   return m ? `${RECIPE[m[1]]} (${m[2]} bars${m[3] ? ", hooks" : ""})` : null; }
@@ -146,7 +210,10 @@ const partsOf = r => { const steps = r.steps || [], one = steps.length < 2;
 
 // ── audio analysis ──
 let actx, an, freq;
+let UNLOCKED = !matchMedia("(pointer: coarse)").matches;
 function ensureAudio() {
+  UNLOCKED = true; document.body.classList.remove("needtap");
+  const v = document.getElementById("mvid"); if (v && v.paused) v.play().catch(() => {});   // inside the tap, so phones allow it
   if (actx) { actx.resume(); return; }
   try { actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }); /* the layers' own rate: the sound card's 384 kHz made them 8x bigger */ const src = actx.createMediaElementSource(au);
     an = actx.createAnalyser(); an.fftSize = 256; an.smoothingTimeConstant = 0.7; src.connect(an); an.connect(actx.destination); freq = new Uint8Array(an.frequencyBinCount);
@@ -160,6 +227,9 @@ function ensureAudio() {
 // lane. Dragging a lane changes what you hear at once - nothing is re-rendered. The vocal guard is the game's job;
 // a hook it would mute starts at zero here, and you can still raise it.
 let GUARD = false, SM = null, SP = null, SPT = 0, SPAUSE = null, VOL = 0.7; const SB = {};
+// 2026-12-03: simple blends ship as two tracks (old song's part, new song's part); their lanes span the stems window
+const laneWin = (q, k, dflt) => { const S = q && q.stems && q.stems[k];
+  return S && S.kind === "sides" ? [S.t0, S.t0 + S.dur] : (q.seams[k] && q.seams[k].length ? q.seams[k] : (dflt || [])); };
 const hasStems = (q, k) => !!(q && q.stems && q.stems[k] && q.stems[k].lanes);
 const stemUrl = (q, k, f) => { const c = q.clips[k]; return c.slice(0, c.lastIndexOf("/") + 1) + q.stems[k].dir + "/" + f; };
 const SKEEP = [];                       // options whose layers stay decoded (last 4 played): every set ever opened used to stay in memory
@@ -247,18 +317,45 @@ async function loadWave(url, tries = 0) {
   catch (e) { if (tries < 4) { await new Promise(r => setTimeout(r, 600 * (tries + 1))); return loadWave(url, tries + 1); } }
 }
 
+// 2026-12-05: is anything rendering? (moments.py writes ab/render_status.json)
+const fmtS = s => s >= 90 ? `${Math.round(s / 60)} min` : `${Math.max(5, Math.round(s / 5) * 5)} s`;
+async function renderStatus() {
+  const box = $("rstat"), txt = $("rtext"), fill = $("rfill");
+  try {
+    const s = await (await fetch("ab/render_status.json?" + Date.now())).json(), age = Date.now() / 1000 - s.updated;
+    const pct = s.total ? Math.min(100, 100 * s.done / s.total) : 0;
+    if (s.running && age < 900) {
+      box.className = "rstat busy"; fill.style.width = Math.max(4, pct) + "%";
+      txt.textContent = `Rendering: ${s.done} of ${s.total} new sets ready · ${s.step} · about ${fmtS(s.eta_s)} to go`;
+    } else if (s.running) {
+      box.className = "rstat"; fill.style.width = pct + "%";
+      txt.textContent = `Renderer hasn't reported for ${fmtS(age)} - it may have stopped (${s.done} of ${s.total} done)`;
+    } else {
+      box.className = "rstat idle"; fill.style.width = "100%";
+      txt.textContent = `Nothing rendering - last batch finished ${fmtS(age)} ago. When you run out, ask for more.`;
+    }
+  } catch (e) { box.className = "rstat"; txt.textContent = "No render info yet"; }
+}
+renderStatus(); setInterval(renderStatus, 5000);
+async function loadMoments() { try { const r = await fetch("ab/moments.json?" + Date.now()); return r.ok ? await r.json() : []; } catch (e) { return []; } }
+const doneIds = () => new Set(raw.filter(a => a.kind === "quad").map(a => a.quad.id).concat(raw.filter(a => a.kind === "moment").map(a => a.moment.id)));
+function interleave(qs, ms) {                          // 2026-12-01: a moment set after every two transition sets
+  const out = []; let a = 0, b = 0;
+  while (a < qs.length || b < ms.length) { if (b < ms.length && (out.length % 3 === 2 || a >= qs.length)) out.push(ms[b++]); else out.push(qs[a++]); }
+  return out;
+}
 async function load() {
   quads = await (await fetch("ab/quads.json?" + Date.now())).json();
   try { raw = await (await fetch("/ab_answers")).json(); } catch (e) { raw = []; }
-  const done = new Set(raw.filter(a => a.kind === "quad").map(a => a.quad.id));
-  quads = quads.filter(q => !done.has(q.id));
+  const done = doneIds();
+  quads = interleave(quads.filter(q => !done.has(q.id)), (await loadMoments()).filter(q => !done.has(q.id)));
   board(); show();
 }
 // 2026-11-25: sets render one at a time - pick up new ones as they land, no reload needed
 setInterval(async () => {
   try {
-    const all = await (await fetch("ab/quads.json?" + Date.now())).json();
-    const have = new Set(quads.map(q => q.id)), done = new Set(raw.filter(a => a.kind === "quad").map(a => a.quad.id));
+    const all = (await (await fetch("ab/quads.json?" + Date.now())).json()).concat(await loadMoments());
+    const have = new Set(quads.map(q => q.id)), done = doneIds();
     const add = all.filter(q => !have.has(q.id) && !done.has(q.id));
     if (!add.length) return;
     const atEnd = i >= quads.length;
@@ -275,7 +372,10 @@ function show() {
     confetti(innerWidth / 2, innerHeight / 3, ["#f0a54a", "#6aa9d6", "#c58be0", "#5fbf6a"], 160); return; }
   $("card").hidden = false; $("done").hidden = true;
   const q = quads[i];
-  st = { v: {}, hops: {}, wrong: {}, heard: new Set(), edits: {}, orig: {}, useOrig: {} }; stemStop(); SPAUSE = null;
+  st = { v: {}, hops: {}, wrong: {}, heard: new Set(), edits: {}, orig: {}, useOrig: {}, tags: {} }; stemStop(); SPAUSE = null;
+  const ms = $("mstrip"); if (ms) ms.hidden = q.kind !== "moment";
+  document.body.classList.toggle("mwide", q.kind === "moment");
+  if (q.kind === "moment") return showMoment(q);
   for (const kk in ED) delete ED[kk];
   $("count").textContent = `Set ${i + 1} of ${quads.length}${q.synthetic ? "  ·  made-up jump" : ""}`;
   $("ctx").innerHTML = ctxHtml(q.context);
@@ -290,7 +390,7 @@ function show() {
     if (hot.has(q.clips[k])) d.classList.add("conflicted");
     d.innerHTML = `<h2>${L[k]}${hot.has(q.clips[k]) ? ' <span class="cf">conflict</span>' : ""} <span class="eq">${"<i></i>".repeat(5)}</span><kbd>${PLAY[k].toUpperCase()}</kbd></h2>
       <canvas class="wave" id="cv${k}"></canvas><canvas class="lanes" id="ln${k}"></canvas><div class="row hops"></div><div class="row wrongs">Wrong music:</div>
-      <div class="verdict"><button class="bbest" title="I'd play this in the finished mod">✓ Good<kbd>${BEST[k]}</kbd></button><button class="bclose" title="Almost - the right idea, something's off (Tweak it to show what)">≈ Close<kbd>${FINE[k]}</kbd></button><button class="bfine" title="Can't tell - leave it out of training">?</button><button class="bworst" title="Not good enough for the finished mod">✕ Bad<kbd>${WORST[k].toUpperCase()}</kbd></button></div>
+      <div class="verdict"><button class="bbest" title="I'd play this in the finished mod">✓ Good<kbd>${BEST[k] || ""}</kbd></button><button class="bclose" title="Almost - the right idea, something's off (Tweak it to show what)">≈ Close<kbd>${FINE[k] || ""}</kbd></button><button class="bfine" title="Can't tell - leave it out of training">?</button><button class="bworst" title="Not good enough for the finished mod">✕ Bad<kbd>${(WORST[k] || "").toUpperCase()}</kbd></button></div>
       <div class="row"><button class="btw" title="Edit the lanes: drag points to change when and how loud each layer plays">✎ Tweak</button></div><div class="tw" hidden></div>`;
     d.addEventListener("click", e => { if (!e.target.closest("button") && e.target.tagName !== "CANVAS") play(k, null, true); });
     d.querySelector("canvas").addEventListener("click", e => { e.stopPropagation(); const rc = e.currentTarget.getBoundingClientRect(), wv = waves[q.clips[k]];
@@ -322,7 +422,103 @@ function show() {
   q.options.forEach((r, k) => drawLanes(k, q));
   refresh();
   chainFrom = $("chain").checked ? 0 : null;
-  play(0);
+  if (UNLOCKED) play(0); else { playing = 0; document.body.classList.add("needtap"); }   // phones block sound until a tap
+}
+// ── moment sets (2026-12-01): a real game moment, 2-4 ways the music could respond. Rate each against the moment.
+const MKIND = { lull: "Lull", rest_start: "Rest?", rest_end: "Coming back", approach: "Enemies coming", boss: "Boss", objective: "Objective", fight: "Fight starts", breakdown: "Song breaks down mid-fight", microlull: "Crowd cleared mid-fight", swing: "Crowd rises and falls", window: "30 s of gameplay" };
+// user 2026-12-01: more reasons, good ones as well as bad (good-reason buttons are green)
+// 2026-12-06 user: tags as opposites (bad | good), plus what it should have been - no more clicks than before.
+const PAIRS = [["late / missed the action", "hits with the action"], ["can't hear it react", "clearly reacts"],
+  ["overdone / gimmicky", "feels natural"], ["clunky transition", "seamless"], ["wrong energy", "right energy"],
+  ["wrong song", "great song for this"]];
+const SHOULD = ["breakdown", "build-up", "drop / peak", "calmer part", "silent", "new song", "keep as is"];
+const SCOL = { calm: "#7fd1c2", build: "#9fb0ff", fight: "#f0c060", horde: "#f08a4a", boss: "#ff5a6a" };
+const STORY = /^(vox_|conversations_|npc_|mission_giver)/;
+function showMoment(q) {
+  for (const kk in ED) delete ED[kk];
+  $("count").textContent = `Set ${i + 1} of ${quads.length}  ·  game moment`;
+  $("ctx").innerHTML = `<span class="mkind">${MKIND[q.moment_kind] || q.moment_kind}</span><span class="mhl">${q.headline}</span>`;
+  const cb = $("conflict"); if (cb) cb.hidden = true;
+  let ms = $("mstrip");
+  if (!ms) { ms = document.createElement("div"); ms.id = "mstrip"; $("ctx").after(ms); }
+  ms.hidden = false;
+  ms.innerHTML = `<canvas id="mcv"></canvas><div class="leg"><span><i style="background:#f0a54a"></i>enemies near (0-1)</span><span><i style="background:#e6ebf1"></i>enemies within 20 m</span><span><i style="background:#6aa9d6"></i>5 arriving soon</span><span><i style="background:#7fd18b"></i>kills (last 5 s)</span><span><i style="background:#e0606a"></i>game intensity</span><span><i style="background:#e8d36a"></i>director tension</span><span><i style="background:#c58be0"></i>story voice line</span><span><i style="background:#ffffff40"></i>music resting (mod)</span><span>top bars: game · music state</span></div>`;
+  Q_VT0 = q.video_t0 || 0;
+  if (q.video) ms.insertAdjacentHTML("afterbegin", `<video id="mvid" src="${q.video}" playsinline preload="auto" onloadedmetadata="this.currentTime=${q.video_t0 || 0}"></video><label class="chain"><input type="checkbox" id="gsnd" checked> game sound (from the recording) under the music</label>`);
+  if (!q._strip) fetch(q.strip + "?" + Date.now()).then(r => r.json()).then(s => { q._strip = s; }).catch(() => {});
+  const g = $("grid"); g.innerHTML = "";
+  q.clips.forEach((clip, k) => {
+    loadWave(clip);
+    const d = document.createElement("div"); d.className = "pl"; d.id = "pl" + k; d.style.setProperty("--c", `var(--c${k})`);
+    const df = q.diff && q.diff[k];             // 2026-12-05: how different from just keeping the song going
+    const dtxt = !q.diff ? "" : df == null ? `<span class="diffb same">the original</span>`
+      : `<span class="diffb ${df.pct < 5 ? "same" : ""}" title="share of the clip where it audibly differs from keeping the song going">${df.pct < 5 ? "sounds the same as keeping the song" : `differs ${Math.round(df.pct)}% of the clip`}</span>`;
+    d.innerHTML = `<h2>${L[k]} <span class="eq">${"<i></i>".repeat(5)}</span><kbd>${(PLAY[k] || "").toUpperCase()}</kbd><button class="pbtn">▶ play</button></h2>
+      <div class="mlabel">${q.options[k].label} ${dtxt}</div>
+      <canvas class="wave" id="cv${k}"></canvas>
+      <div class="verdict"><button class="bbest" title="Right for this moment">✓ Good<kbd>${BEST[k] || ""}</kbd></button><button class="bclose" title="The right idea, something's off">≈ Close<kbd>${FINE[k] || ""}</kbd></button><button class="bfine" title="Can't tell - leave it out">?</button><button class="bworst" title="Wrong for this moment">✕ Bad<kbd>${(WORST[k] || "").toUpperCase()}</kbd></button></div>
+      <div class="pairs"><span class="ph neg">✕ bad because</span><span class="ph pos">✓ good because</span>${PAIRS.map(([b, g2]) => `<span class="pair"><button class="neg" data-t="${b}" data-o="${g2}">${b}</button><button class="pos" data-t="${g2}" data-o="${b}">${g2}</button></span>`).join("")}</div>
+      <div class="tags should"><span class="shl">should be:</span>${SHOULD.map(t => `<button data-t="should: ${t}">${t}</button>`).join("")}</div>`;
+    d.addEventListener("click", e => { if (!e.target.closest("button") && e.target.tagName !== "CANVAS") play(k, null, true); });
+    d.querySelector("canvas").addEventListener("click", e => { e.stopPropagation(); const rc = e.currentTarget.getBoundingClientRect(), wv = waves[clip];
+      play(k, (e.clientX - rc.left) / rc.width * ((wv && wv.dur) || 30), true); });
+    d.querySelector(".bbest").onclick = e => { e.stopPropagation(); mark("good", k); };
+    d.querySelector(".bworst").onclick = e => { e.stopPropagation(); mark("bad", k); };
+    d.querySelector(".bfine").onclick = e => { e.stopPropagation(); mark("unsure", k); };
+    d.querySelector(".bclose").onclick = e => { e.stopPropagation(); mark("close", k); };
+    d.querySelector(".pbtn").onclick = e => { e.stopPropagation(); togglePlay(k); };
+    d.querySelectorAll(".pairs button, .should button").forEach(bt => bt.onclick = e => { e.stopPropagation(); const t = bt.dataset.t, a = st.tags[k] = st.tags[k] || [];
+      const at = a.indexOf(t); at < 0 ? a.push(t) : a.splice(at, 1); bt.classList.toggle("on", at < 0);
+      const drop = x => { const j = a.indexOf(x); if (j >= 0) a.splice(j, 1); d.querySelectorAll("button").forEach(o => { if (o.dataset.t === x) o.classList.remove("on"); }); };
+      if (at < 0 && bt.dataset.o) drop(bt.dataset.o);                          // a pair: picking one clears its opposite
+      if (at < 0 && t.startsWith("should: ")) SHOULD.forEach(x => { if ("should: " + x !== t) drop("should: " + x); }); });
+    g.appendChild(d);
+  });
+  refresh();
+  chainFrom = $("chain").checked ? 0 : null;
+  if (UNLOCKED) play(0); else { playing = 0; document.body.classList.add("needtap"); }   // phones block sound until a tap
+}
+// 2026-12-02: the moment's gameplay footage follows whichever option is playing
+(function vsync() {
+  const v = $("mvid"), box = $("mstrip");
+  if (v) {
+    const live = box && !box.hidden, playing = live && (SP ? true : !au.paused);
+    if (live) { const t = stemTime(); v.muted = !($("gsnd") && $("gsnd").checked); v.volume = Math.max(0, Math.min(1, .8 * (typeof VOL === "number" ? VOL : 1)));   // follows the volume slider
+      const o = Q_VT0 || 0; if (Math.abs(v.currentTime - o - t) > .25 && v.readyState > 0) v.currentTime = t + o; }   // 2026-12-05: original OBS file at a timecode (video_t0), no re-encode
+    if (playing && v.paused) v.play().catch(() => {});
+    if (!playing && !v.paused) v.pause();
+  }
+  requestAnimationFrame(vsync);
+})();
+function drawStrip(q) {
+  const cv = $("mcv"), s = q._strip; if (!cv || !s) return;
+  const r = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight; if (!W) return;
+  if (cv.width !== W * r) { cv.width = W * r; cv.height = H * r; }
+  const g = cv.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, W, H);
+  const X = t => t / s.dur * W, n = s.t.length;
+  const band = (arr, y, h) => { for (let j = 0; j < n; j++) { const c = SCOL[arr[j]]; if (!c) continue;
+      const x0 = X(s.t[j]), x1 = j + 1 < n ? X(s.t[j + 1]) : W; g.fillStyle = c; g.globalAlpha = .75; g.fillRect(x0, y, x1 - x0 + .5, h); } g.globalAlpha = 1; };
+  band(s.game, 0, 9); band(s.director, 11, 9);
+  g.fillStyle = "#cfd7e2"; g.font = "10px IBM Plex Mono, monospace"; g.fillText("game", 3, 8); g.fillText("music", 3, 19);
+  const top = 26, bot = H - 22, ch = bot - top;
+  for (let j = 0; j < n; j++) if (s.rest[j]) { const x0 = X(s.t[j]), x1 = j + 1 < n ? X(s.t[j + 1]) : W; g.fillStyle = "#ffffff14"; g.fillRect(x0, top, x1 - x0 + .5, ch); }
+  g.beginPath(); g.moveTo(0, bot); for (let j = 0; j < n; j++) g.lineTo(X(s.t[j]), bot - s.presence[j] * ch); g.lineTo(X(s.t[n - 1]), bot); g.closePath();
+  g.fillStyle = "#f0a54a55"; g.fill();
+  const line = (arr, f, col, dash) => { g.strokeStyle = col; g.setLineDash(dash || []); g.lineWidth = 1.5; g.beginPath();
+    for (let j = 0; j < n; j++) { const y = bot - Math.max(0, Math.min(1, f(arr[j]))) * ch; j ? g.lineTo(X(s.t[j]), y) : g.moveTo(X(s.t[j]), y); } g.stroke(); g.setLineDash([]); };
+  line(s.foe20, v => v / 30, "#e6ebf1"); if (s.kills) { line(s.kills, v => v / 30, "#7fd18b"); line(s.intensity, v => v / 50, "#e0606a"); line(s.tension, v => v, "#e8d36a", [2, 3]); } line(s.eta5, v => 1 - v / 30, "#6aa9d6", [4, 3]);
+  { const ends = [];                                     // 2026-12-06: stagger labels into rows so they never overlap
+    (s.marks || []).slice().sort((a, b) => a.t - b.t).forEach(m => { const x = X(m.t), w = g.measureText(m.what).width + 8;
+      let r = ends.findIndex(e => e <= x); if (r < 0) { r = ends.length; ends.push(0); } ends[r] = x + w;
+      if (r > 3) return;
+      g.fillStyle = "#ffffff70"; g.fillRect(x, top, 1, ch); g.fillStyle = "#000000a0"; g.fillRect(x + 2, top + 1 + r * 12, w - 4, 12);
+      g.fillStyle = "#cfd7e2"; g.fillText(m.what, x + 3, top + 10 + r * 12); }); }
+  (s.vo || []).forEach(v => { const story = STORY.test(v.category); g.fillStyle = story ? "#c58be0" : "#ffffff30";
+    g.fillRect(X(v.t), story ? bot + 2 : bot + 10, story ? 3 : 1, story ? 10 : 6);
+    if (story) { g.fillStyle = "#d9b2f0"; g.fillText(v.speaker.replace(/_[a-z]$/, ""), X(v.t) + 5, H - 3); } });
+  g.fillStyle = "#fff"; g.fillRect(X(s.moment) - 1, 0, 2, H); g.fillText("moment", X(s.moment) + 4, top + 22);
+  const pos = playing >= 0 && quads[i] === q ? stemTime() : -1;
+  if (pos >= 0) { g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue(`--c${playing}`).trim() || "#fff"; g.fillRect(X(pos) - 1, 0, 2, H); }
 }
 // what is playing when: one lane per layer (A = the song you're leaving, B = the one you're going to)
 function drawLanes(k, q) {
@@ -332,7 +528,7 @@ function drawLanes(k, q) {
   if (!plan || !plan.length) { cv.style.display = "none"; return; }
   const wv = waves[q.clips[k]], dur = wv && wv.dur;
   if (!dur) { setTimeout(() => drawLanes(k, q), 250); return; }
-  const sm = q.seams[k] || [], t0 = sm[0], t1 = sm[sm.length - 1];
+  const sm = laneWin(q, k), t0 = sm[0], t1 = sm[sm.length - 1];
   const RH = 15, dpr = devicePixelRatio || 1, W = cv.clientWidth || 300, H = plan.length * RH;
   cv.style.height = H + "px"; cv.width = W * dpr; cv.height = H * dpr;
   const c = cv.getContext("2d"); c.scale(dpr, dpr);
@@ -390,7 +586,7 @@ function tweakPanel(k) {
   hookCanvas(k); drawLanes(k, q);
 }
 function edGeom(k) {                     // pixel <-> (blend fraction, gain) for option k's lanes canvas
-  const q = quads[i], cv = $("ln" + k), wv = waves[q.clips[k]], dur = (wv && wv.dur) || 12, sm = q.seams[k] || [4, 8];
+  const q = quads[i], cv = $("ln" + k), wv = waves[q.clips[k]], dur = (wv && wv.dur) || 12, sm = laneWin(q, k, [4, 8]);
   const t0 = sm[0], t1 = sm[sm.length - 1], W = cv.clientWidth || 300;
   return { W, dur, t0, t1, px: x => (t0 + x * (t1 - t0)) / dur * W, fx: px => (px / W * dur - t0) / Math.max(1e-6, t1 - t0),
     py: (r, g) => r * ERH + ERH - 2 - g / GMAX * (ERH - 5), gy: (r, y) => (r * ERH + ERH - 2 - y) / (ERH - 5) * GMAX };
@@ -532,7 +728,7 @@ function tweakReset(k) {
   const d = $("pl" + k); d.classList.remove("tweaked"); d.querySelector(".tw").hidden = true; d.querySelector(".btw").classList.remove("on"); drawLanes(k, q);
 }
 function refresh() {
-  for (let k = 0; k < 4; k++) { const d = $("pl" + k); if (!d) continue;
+  for (let k = 0; k < 6; k++) { const d = $("pl" + k); if (!d) continue;
     d.classList.toggle("best", st.v[k] === "good"); d.classList.toggle("worst", st.v[k] === "bad"); d.classList.toggle("heard", st.heard.has(k));
     d.querySelector(".bfine").classList.toggle("on", st.v[k] === "unsure"); d.querySelector(".bclose").classList.toggle("on", st.v[k] === "close");
     d.classList.toggle("fine", st.v[k] === "close");
@@ -542,25 +738,28 @@ function refresh() {
 const FINE = ["5", "6", "7", "8"];
 // 2026-11-28: every option is judged on its own against the finished mod - Good / Bad / Unsure. No forced
 // best or worst: a "least bad" pick can no longer be taught as right. Close = almost (user: nothing is perfect yet).
-function ready() { return [0, 1, 2, 3].every(k => !$("pl" + k) || st.v[k]); }
+function ready() { return [0, 1, 2, 3, 4, 5].every(k => !$("pl" + k) || st.v[k]); }
 function mark(v, k) {
+  if (!$("pl" + k)) return;                       // a 3-option moment set has no D
   st.v[k] = st.v[k] === v ? undefined : v; refresh();
   if (st.v[k] === v && v !== "unsure") { const rc = $("pl" + k).getBoundingClientRect(); confetti(rc.x + rc.width / 2, rc.y + 20, [v === "good" ? "#5fbf6a" : "#e0605a"], v === "good" ? 20 : 10); }
 }
 function play(k, at, manual) {
-  const q = quads[i]; if (!q) return; ensureAudio();
+  const q = quads[i]; if (!q || k >= q.clips.length) return; ensureAudio();
   if (manual) chainFrom = null;                    // you took over: stop playing through the set
   playing = k;
   if (hasStems(q, k)) { stemPlay(k, at != null ? at : 0); }
   else { stemStop(); SPAUSE = null; const src = q.clips[k]; if (!au.src.endsWith(src)) au.src = src;
     au.currentTime = at != null ? at : 0; au.play().catch(() => {}); }
-  for (let j = 0; j < 4; j++) { const d = $("pl" + j); if (d) d.classList.toggle("playing", j === k); }
+  for (let j = 0; j < 6; j++) { const d = $("pl" + j); if (d) d.classList.toggle("playing", j === k); }
   document.documentElement.style.setProperty("--hue", `var(--c${k})`);
 }
 au.addEventListener("ended", () => onEnded());
 function onEnded() {
   if (playing >= 0 && st) { st.heard.add(playing); refresh(); }
-  if (chainFrom != null && playing < 3) play(playing + 1, null, false); else chainFrom = null;
+  const nOpt = quads[i] ? quads[i].clips.length : 4;
+  // 2026-12-07 user: one-at-a-time view never moves on by itself - leave time to rate
+  if (chainFrom != null && !focusMode && playing < nOpt - 1) play(playing + 1, null, false); else chainFrom = null;
 }
 
 // ── drawing ──
@@ -571,7 +770,7 @@ function draw() {
   } else level *= 0.92;
   document.documentElement.style.setProperty("--pulse", Math.max(0, (level - 0.35) * 1.6).toFixed(3));
   const q = quads[i];
-  if (q) for (let k = 0; k < 4; k++) {
+  if (q) for (let k = 0; k < 6; k++) {
     const c = $("cv" + k); if (!c) continue;
     const r = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
     if (c.width !== W * r) { c.width = W * r; c.height = H * r; }
@@ -582,11 +781,34 @@ function draw() {
       for (let j = 0; j < N; j++) { const h = Math.max(1, wv.peaks[j] * (H - 8)), near = playing === k && Math.abs(j / N - pos) < 0.012, b = near ? 1 + level * 0.5 : 1;
         g.fillStyle = j / N < pos ? col : "#ffffff30"; g.fillRect(j * bw, (H - h * b) / 2, Math.max(1, bw - 0.6), h * b); } }
     const steps = q.options[k].steps || [];
-    seams.forEach((s, j) => { const nat = (steps[j] || {}).style === "natural", x = s / dur * W;
+    if (q.kind === "moment") { const lab = (t, txt, c) => { const x = t / dur * W; g.fillStyle = c; g.fillRect(x - 1, 0, 2, H); g.fillStyle = "#cfd7e2"; g.font = "600 11px IBM Plex Sans"; g.fillText(txt, x + 4, 12); };
+      const bl = q.blends && q.blends[k];               // 2026-12-02: the blend's whole length, shaded
+      if (bl && bl[1] > bl[0]) { const x0 = bl[0] / dur * W, x1 = Math.min(W, bl[1] / dur * W);
+        g.fillStyle = "#f0a54a2e"; g.fillRect(x0, 0, x1 - x0, H); g.fillStyle = "#f0a54a"; g.fillRect(x0, H - 3, x1 - x0, 3);
+        g.fillStyle = "#ffd9a8"; g.font = "700 11px IBM Plex Sans"; g.fillText(`${bl[2] || "blend"} ${(bl[1] - bl[0]).toFixed(1)} s`, x0 + 4, H - 7); }
+      lab(10, q.moment_kind === "window" ? "reacts from here" : "moment", "#ffffff"); if (q.changes && q.changes[k] != null) lab(q.changes[k], "music moves", "#f0a54a");
+      // 2026-12-05: later changes in the same clip (the mod picking back up when the wave returns)
+      const ly = (q.layers && q.layers[k]) || [];
+      if (!ly.length) (q.seams[k] || []).forEach(s => { const ch = q.changes && q.changes[k]; if (s > 10.5 && (ch == null || Math.abs(s - ch) > 0.5)) lab(s, "music changes", "#7fd18b"); });
+      // 2026-12-05 user: show what the stems-follow / remix is doing - one coloured lane per element
+      const LC = { "drums + bass only": "#5b8def", "peak drums": "#e0604a", "hook": "#c58be0", "fill": "#f0d24a", "impact": "#ff7a45", "riser": "#4fd1c5", "blend": "#f0a54a", "big part": "#e0604a", "mid part": "#f0a54a", "sparse part": "#5b8def", "stutter + impact": "#ffffff", "echo out": "#4fd1c5", "build (bass cut + stutter)": "#ffffff", "fight part": "#e0604a", "calm part": "#7fd18b", "stop + slam": "#ff3b3b", "impact + stutter": "#ff7a45", "filter dip": "#4fd1c5", "impact + sweep": "#f0d24a", "muffled": "#9aa3ad", "tape stop": "#c58be0" }, names = [...new Set(ly.map(l => l.name))];
+      // 2026-12-06: unknown names fell back to "#9ad" and "#9ad" + "26" is not a colour - the canvas kept the last
+      // SOLID fill and painted the whole lane opaque. Always a 6-digit colour now (learned blends get their own).
+      const laneCol = nm => LC[nm] || (/^blend up/.test(nm) ? "#e0604a" : /^blend down/.test(nm) ? "#7fd18b" : "#99aadd");
+      ly.forEach(l => { const row = names.indexOf(l.name), y0 = H - 5 - row * 6, x0 = l.t0 / dur * W, x1 = Math.min(W, l.t1 / dur * W), c = laneCol(l.name);
+        g.fillStyle = c + "26"; g.fillRect(x0, 0, x1 - x0, H); g.fillStyle = c; g.fillRect(x0, y0, Math.max(2, x1 - x0), 4);
+        if (l.why) { g.font = "600 10px IBM Plex Sans"; g.fillText(l.why, x0 + 2, 40 + (row % 3) * 11); } });   // what in the game it answered
+      const dfc = q.diff && q.diff[k];
+      if (dfc && dfc.db) { g.strokeStyle = "#ffffffcc"; g.lineWidth = 1.5; g.beginPath();      // difference from "keep": top = as loud as the song
+        dfc.db.forEach((v, j) => { const x = (j + 0.5) * dfc.win / dur * W, yv = 4 + (1 - (Math.max(-40, v) + 40) / 40) * (H * 0.45); j ? g.lineTo(x, yv) : g.moveTo(x, yv); });
+        g.stroke(); }
+      names.forEach((nm, row) => { g.fillStyle = laneCol(nm); g.font = "700 10px IBM Plex Sans"; const tw = g.measureText(nm).width; g.fillText(nm, W - tw - 6, 26 + row * 12); }); }
+    else seams.forEach((s, j) => { const nat = (steps[j] || {}).style === "natural", x = s / dur * W;
       g.fillStyle = nat ? "#6aa9d6" : "#f0a54a"; g.fillRect(x - 1, 0, 2, H); g.fillStyle = "#cfd7e2"; g.font = "600 11px IBM Plex Sans";
       g.fillText(seams.length > 1 ? `${j + 1}${nat ? " drop" : ""}` : "change", x + 4, 12); });
     if (pos >= 0) { g.fillStyle = "#fff"; g.shadowColor = col; g.shadowBlur = 10; g.fillRect(pos * W - 1, 0, 2, H); g.shadowBlur = 0; }
   }
+  if (q && q.kind === "moment") drawStrip(q);
   fxStep(); requestAnimationFrame(draw);
 }
 const fx = $("fx"), fg = fx.getContext("2d"); let parts = [];
@@ -671,7 +893,9 @@ async function submit(all) {
   SUBMITTING = true;
   const n = q.clips.length, verdict = {};
   for (let k = 0; k < n; k++) verdict[k] = all ? all : st.v[k];
-  raw.push({ kind: "quad", quad: q, verdict, best: null, worst: null, all: null, hops: st.hops, wrong: st.wrong,
+  if (q.kind === "moment") { const { _strip, ...m } = q;
+    raw.push({ kind: "moment", moment: m, verdict, tags: st.tags, at: new Date().toISOString() }); }
+  else raw.push({ kind: "quad", quad: q, verdict, best: null, worst: null, all: null, hops: st.hops, wrong: st.wrong,
     edits: Object.keys(st.edits).length ? Object.fromEntries(Object.entries(st.edits).map(([k, e]) => [k, e.live ? { ...e, ratedOriginal: !!(st.useOrig && st.useOrig[k]) } : e])) : undefined, guard: GUARD, at: new Date().toISOString() });
   saveAnswers();
   session.n++;
@@ -709,6 +933,67 @@ document.addEventListener("keydown", e => {
   $("vol").addEventListener("input", e => set(+e.target.value)); set(v); }
 setInterval(stats, 15000);
 load(); draw();
+
+// ── 2026-12-06 mobile: a tap starts sound (phones block autoplay); play buttons; video + game timeline tappable ──
+function togglePlay(k) {
+  ensureAudio();
+  const on = playing === k && (SP || !au.paused);
+  if (on) { if (SP) { SPAUSE = { k: SP.k, t: stemTime() }; stemStop(); } else au.pause(); }
+  else if (SPAUSE && SPAUSE.k === k) { const t = SPAUSE.t; SPAUSE = null; stemPlay(k, t); }
+  else if (playing === k && !hasStems(quads[i], k) && au.src && au.currentTime > 0 && au.currentTime < (au.duration || 1e9) - 0.2) au.play().catch(() => {});
+  else play(k, null, true);
+}
+{ const b = document.createElement("button"); b.id = "tapgo"; b.textContent = "▶ Tap to play"; document.body.appendChild(b);
+  b.onclick = () => { ensureAudio(); play(focusMode ? CUR : Math.max(0, playing), null, true); }; }
+document.addEventListener("click", e => {
+  const cv = e.target.closest && e.target.closest("#mcv"), vid = e.target.closest && e.target.closest("#mvid");
+  if (!cv && !vid) return;
+  const k = playing >= 0 ? playing : (focusMode ? CUR : 0);
+  if (vid) { togglePlay(k); return; }
+  const rc = cv.getBoundingClientRect(), dur = (waves[quads[i] && quads[i].clips[k]] || {}).dur || 30;
+  play(k, Math.max(0, (e.clientX - rc.left) / rc.width * dur), true);
+});
+setInterval(() => document.querySelectorAll(".pl").forEach((d, j) => { const b = d.querySelector(".pbtn"); if (!b) return;
+  const on = playing === j && (SP || !au.paused); const t = on ? "❚❚ pause" : "▶ play"; if (b.textContent !== t) b.textContent = t; }), 250);
+
+// ── 2026-12-06 views: all options at once, or one at a time with a side list (swipe / tap to move) ──
+const VIEW_KEY = "ab_view";
+let focusMode = (localStorage.getItem(VIEW_KEY) || (matchMedia("(pointer: coarse)").matches || innerWidth < 900 ? "one" : "all")) === "one", CUR = 0;
+function navCards() { return [...document.querySelectorAll("#grid .pl")]; }
+function setCur(k) {
+  const cards = navCards(); if (!cards.length) return;
+  CUR = Math.max(0, Math.min(k, cards.length - 1));
+  cards.forEach((c, j) => c.classList.toggle("cur", j === CUR));
+  document.querySelectorAll("#optnav button").forEach((b, j) => b.classList.toggle("cur", j === CUR));
+}
+function applyView() {
+  document.body.classList.toggle("focus", focusMode);
+  $("viewbtn").textContent = focusMode ? "▦ show all options" : "▭ one at a time";
+  setCur(CUR);
+}
+$("viewbtn").onclick = () => { focusMode = !focusMode; localStorage.setItem(VIEW_KEY, focusMode ? "one" : "all"); applyView(); };
+function buildNav() {
+  let nv = $("optnav");
+  if (!nv) { nv = document.createElement("div"); nv.id = "optnav"; $("grid").after(nv); }
+  const cards = navCards();
+  nv.innerHTML = cards.map((c, j) => { const h = c.querySelector("h2"), lt = h ? h.firstChild.textContent.trim() : String.fromCharCode(65 + j);
+    const lb = ((c.querySelector(".mlabel") || {}).textContent || "").trim();
+    return `<button data-k="${j}" style="--c:var(--c${j})"><b>${lt}</b><span>${lb.replace(/</g, "&lt;")}</span></button>`; }).join("");
+  nv.querySelectorAll("button").forEach(b => b.onclick = () => { const k = +b.dataset.k; setCur(k); play(k, null, true); });
+  setCur(CUR < cards.length ? CUR : 0);
+}
+new MutationObserver(() => { CUR = 0; buildNav(); }).observe($("grid"), { childList: true });
+let _tx = null;
+$("grid").addEventListener("touchstart", e => { _tx = e.touches[0].clientX; }, { passive: true });
+$("grid").addEventListener("touchend", e => { if (!focusMode || _tx == null) return; const dx = e.changedTouches[0].clientX - _tx; _tx = null;
+  if (Math.abs(dx) > 60) { const k = CUR + (dx < 0 ? 1 : -1); if (k >= 0 && k < navCards().length) { setCur(k); play(k, null, true); } } });
+(function syncNav() {                                 // the list mirrors each card's rating; the view follows what's playing
+  const cards = navCards(), bs = document.querySelectorAll("#optnav button");
+  cards.forEach((c, j) => { const b = bs[j]; if (!b) return; ["best", "worst", "fine", "playing"].forEach(cl => b.classList.toggle(cl, c.classList.contains(cl))); });
+  if (focusMode && typeof playing === "number" && playing !== CUR && cards[playing] && cards[playing].classList.contains("playing")) setCur(playing);
+  requestAnimationFrame(syncNav);
+})();
+applyView();
 </script>
 </body>
 </html>

@@ -215,5 +215,49 @@ def start(url: str) -> bool:
     return True
 
 
+_hold = {"t": 0.0, "pids": set(), "on": False}
+
+
+def hold(in_mission: bool, now: float) -> None:
+    """User 2026-12-05: no background jobs while playing (a playlist ingest cost ~10 fps mid-mission).
+    From the app loop: suspend every running ingest (and its workers / downloads) while in a mission,
+    resume once out. Finds them by command line, so it also catches one started before an app restart.
+    Windows suspends stack, so each pid is suspended once and resumed once (tracked in pids)."""
+    if now - _hold["t"] < (10.0 if in_mission and _hold["pids"] else 2.0):
+        return
+    _hold["t"] = now
+    if not in_mission and not _hold["pids"]:
+        return
+    try:
+        import psutil
+    except ImportError:
+        return
+    if not in_mission:
+        for pid in _hold["pids"]:
+            try:
+                psutil.Process(pid).resume()
+            except (psutil.Error, OSError):
+                pass
+        _hold["pids"] = set()
+        print("♪ playlist processing resumed", flush=True)
+        return
+    procs = []
+    for p in psutil.process_iter(["cmdline"]):
+        try:
+            if "conductor.addlist" in (p.info["cmdline"] or []):
+                procs += [p] + p.children(recursive=True)
+        except (psutil.Error, OSError):
+            pass
+    new = [p for p in procs if p.pid not in _hold["pids"]]
+    for p in new:
+        try:
+            p.suspend()
+            _hold["pids"].add(p.pid)
+        except (psutil.Error, OSError):
+            pass
+    if new:
+        print(f"♪ playlist processing paused for the mission ({len(new)} processes)", flush=True)
+
+
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1]))

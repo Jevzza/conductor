@@ -23,6 +23,8 @@ class Intent:
     mode: str = "explore"         # explore | combat — which pool of song sections fits right now
     tier: int = 0                 # game intensity: 0 calm, 1 skirmish, 2 horde, 3 peak (boss/escape)
     building: bool = False        # enemies are closing in but the fight hasn't started: build-up time
+    eta: float = 99.0             # seconds until 5 enemies arrive (the game's estimate), 99 = none coming
+    crowd: float = -1.0           # enemies within 20 m, uncapped (-1 = unknown); sets how hard a fight's music hits
 
     def describe(self) -> str:
         flags = " URGENT" if self.urgent else ""
@@ -94,6 +96,8 @@ class GameState:
             return False
         if self.states.get(pc["group"]) in pc["values"]:
             return True
+        if any(self.params.get(n, 1e9) <= th for n, th in pc.get("params_below", {}).items()):
+            return True                          # e.g. eta_5: the next 5 enemies arrive within N s
         return any(self.params.get(n, 0) >= th for n, th in pc.get("params", {}).items())
 
     def _hot(self, big: bool = False) -> bool:
@@ -206,13 +210,21 @@ class GameState:
             fighting = False                     # the game still says "horde", but nothing is near me
             energy = min(energy, float(scene.get("base_energy", lo)) + 0.1)
         pc = self.profile.pre_combat
+        # 2026-12-03 (user, on video): the game's flag said "none" with the biggest crowd of the mission on the
+        # player. Enough enemies within 20 m IS a fight, whatever the game says.
+        cf = (pc or {}).get("crowd_fight")
+        v20 = self.params.get("foe_20")
+        if cf and isinstance(v20, (int, float)) and v20 >= cf:
+            fighting = True
         building = False
         if not fighting and pc and now is not None and self._pre_since is not None \
                 and now - self._pre_since < pc.get("window", 6) and self._pre_on():
             fighting = building = True           # the fight is about to start
         # Enemies still aggroed = the fight is pausing, not over: keep the hold refreshed.
-        sustained = self._combat_seen is not None and any(
+        ch = (pc or {}).get("crowd_hold")              # 2026-12-05: a fight isn't over while 5+ are still within 20 m
+        sustained = self._combat_seen is not None and (any(
             self.states.get(r["group"]) in r["values"] for r in self.profile.combat_sustain)
+            or bool(ch and isinstance(v20, (int, float)) and v20 >= ch))
         if (fighting or sustained) and now is not None:
             self._combat_seen = now
         held = (not fighting and now is not None and self._combat_seen is not None
@@ -244,6 +256,18 @@ class GameState:
                     tier = 1                     # a horde somewhere, but not on me
                 if self._hot(big=True):
                     tier = max(tier, 2)          # lots of enemies on me, whatever the game calls it
+            # 2026-12-05 ratings: boss music while the boss was still far off = "wrong moment". Horde music until
+            # it's within boss_near m (or boss_wait s pass, in case it never shows up in the readings).
+            if self.states.get("music_combat") == "boss" and pc and pc.get("boss_near") and now is not None:
+                if getattr(self, "_boss_since", None) is None:
+                    self._boss_since, self._boss_close = now, False
+                md = self.params.get("mon_dist")
+                if isinstance(md, (int, float)) and md <= pc["boss_near"]:
+                    self._boss_close = True
+                if tier >= 3 and not self._boss_close and now - self._boss_since < pc.get("boss_wait", 20):
+                    tier = 2
+            else:
+                self._boss_since = None
             if building:
                 tier = 1
             # the energy follows the tier we settled on, not the game's raw horde floor
@@ -284,4 +308,6 @@ class GameState:
             mode="combat" if combat else "explore",
             tier=tier,
             building=building,
+            eta=float(self.params.get("eta_5", 99.0) if isinstance(self.params.get("eta_5"), (int, float)) else 99.0),
+            crowd=float(self.params.get("foe_20", -1.0) if isinstance(self.params.get("foe_20"), (int, float)) else -1.0),
         )

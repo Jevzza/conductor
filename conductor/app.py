@@ -42,6 +42,17 @@ DUCK_CINEMATIC_DB = -16.0   # cutscenes: music almost out of the way
 PRESENCE_MIN_DB = -5.0      # level with nobody near
 PRESENCE_TONE = 0.7         # how much of the soft high-cut with nobody near (0 = none)
 PRESENCE_UP_S, PRESENCE_DOWN_S = 1.5, 6.0
+# 2026-12-02 user: the music covered the game's hit warnings. Fights: cut the warning band a little;
+# a special/monster showing up: duck and cut it hard for a few seconds (their spawn/attack cues).
+COMBAT_SCOOP = 0.45          # ~-5 dB at 2.7 kHz
+DANGER_DB, DANGER_SCOOP, DANGER_HOLD_S = -6.0, 0.7, 3.5
+# 2026-12-03 micro-lulls (user: "react to the micro moments" in a horde): you've just cut down the crowd around you
+# (within 20 m down to <= 30 % of its 10 s peak, peak >= 8, kills in the last 5 s) -> strip the song to drums + bass
+# at once; when the next wave closes in, the rest comes back over ~4 s. 40-70 of these an hour, median 10-12 s.
+LULL_PEAK, LULL_FRAC, LULL_FLOOR, LULL_KILLS = 15.0, 0.3, 3.0, 3.0   # peak 8 -> 15 (2026-12-05 ratings: 13->3 wrong)
+LULL_ETA = 5.0    # 2026-12-05: not when the next 5 are < 5 s out (21->6, wave 1 s later: "too calm")
+LULL_LEFT = 9.0                                                      # never a lull with 10+ still near (70->13 wrong)
+LULL_DUCK, LULL_IN_S, LULL_OUT_S, LULL_MIN_S, LULL_MAX_S = 0.15, 0.5, 4.0, 2.0, 25.0
 # 2026-12-01 user: "it's relentless". The game's own score is silent 54% of a mission (only hordes, bosses and
 # objective events have music; missions start silent ~86 s). Conductor rests too, less often: calm, nobody near.
 REST_AFTER_CALM_S = 40.0     # calm this long, nobody near -> the music fades out
@@ -277,6 +288,19 @@ def run(args) -> None:
     if args.background:
         os.makedirs(args.cache, exist_ok=True)
         sys.stdout = sys.stderr = _Log(os.path.join(args.cache, "conductor.log"))
+    # 2026-12-02: launched by the game, the app is in Darktide's process tree, so OBS's game-only audio
+    # capture (process tree) recorded the music too. Relaunch through a cmd that exits = no longer a child.
+    if args.background and cfg.get("obs_record") and not os.environ.get("CONDUCTOR_DETACHED"):
+        try:
+            import psutil
+            par = psutil.Process().parent()
+            if par and par.name().lower() == (cfg.get("game_process") or "Darktide.exe").lower():
+                subprocess.Popen(["cmd", "/c", "start", "", sys.executable, "-m", "conductor"] + sys.argv[1:],
+                                 env=dict(os.environ, CONDUCTOR_DETACHED="1"), creationflags=0x08000000)
+                print("Relaunching outside the game's process tree (OBS records game audio only).")
+                return
+        except Exception as e:
+            print("detach failed:", e)
     lock = _single_instance()
     if lock is None:
         print("Conductor is already running; exiting.")
@@ -451,12 +475,15 @@ def run(args) -> None:
             db = min(db, DUCK_VOICE_DB)
         if mix["cinematic"]:
             db = min(db, DUCK_CINEMATIC_DB)
+        danger = time.monotonic() < mix.get("danger_until", 0.0)
+        if danger:
+            db = min(db, DANGER_DB)
         p = mix["presence"]
         target = 10 ** ((db + PRESENCE_MIN_DB * (1 - p)) / 20)
         mix["open"] = target                      # the level without the rest (the player jumps to it on a switch)
         if resting:
             target = 0.0
-        flags = (mix["dialogue"], story, mix["voice"], mix["cinematic"], resting)
+        flags = (mix["dialogue"], story, mix["voice"], mix["cinematic"], resting, danger)
         if mix["flags"] is not None and flags[4] != mix["flags"][4]:
             secs = mix.get("rest_secs", REST_OUT_S)   # the rest starting / ending
         elif flags != mix["flags"]:               # a duck starting / ending: fast
@@ -469,6 +496,9 @@ def run(args) -> None:
             player.set_trim(target, secs)
         if hasattr(player, "set_tone"):
             player.set_tone(PRESENCE_TONE * max(0.0, 1 - p / 0.5), PRESENCE_UP_S if p > 0.5 else PRESENCE_DOWN_S)
+        if hasattr(player, "set_scoop"):
+            fight = state.states.get("music_combat") not in (None, "None") or p >= 0.75
+            player.set_scoop(DANGER_SCOOP if danger else COMBAT_SCOOP if fight else 0.0, 0.1 if danger else 1.5)
 
     import random as _random
     rest = {"mission": False, "until": 0.0, "wait": None, "last_end": -1e9, "since": 0.0}
@@ -478,6 +508,11 @@ def run(args) -> None:
         rest.update(until=now + max_s, wait=None, since=now)
         apply_mix()
         print(f"♪ rest: the music fades out ({why}; back on the next action, or within {max_s:.0f} s)", flush=True)
+
+    def _can_fight(t):
+        from .states import role_of
+        return t is None or (not getattr(t, "chill", False)
+                             and any(role_of(s) in ("skirmish", "horde", "peak") for s in t.segments))
 
     def rest_end(now, secs, why):
         mix["rest"], mix["rest_secs"] = False, secs
@@ -511,7 +546,10 @@ def run(args) -> None:
                 player.rest_release = (mix.get("open", 1.0), 0.05)
             elif event:
                 rest_end(now, 2.0, "objective event")
-            elif (st == "build" or p >= REST_BACK) and now - rest["since"] >= 8.0:   # no fade out-and-straight-back
+            elif ((st == "build" or p >= REST_BACK) and now - rest["since"] >= 8.0   # no fade out-and-straight-back
+                  and _can_fight(getattr(director, "track", None))):
+                # 2026-12-05 ratings: fading a soothing song back in as enemies arrive = "wrong song" every time.
+                # A song with no fight part stays silent until the fight's change brings a new song in.
                 rest_end(now, 3.0, "enemies closing in")
             elif now >= rest["until"]:
                 rest_end(now, 6.0, "long enough")
@@ -519,6 +557,41 @@ def run(args) -> None:
         if (st == "calm" and not event and now - getattr(director, "state_since", now) >= REST_AFTER_CALM_S
                 and p < REST_QUIET and now - rest["last_end"] >= REST_GAP_S):
             rest_start(now, _random.uniform(*REST_MAX_S), "calm, nobody near")
+
+    import collections as _col
+    lull = {"on": False, "since": 0.0, "peak": 0.0, "hist": _col.deque()}
+    from . import viz as viz_mod
+    vz, viz_prev = viz_mod.Viz(), {"d": False, "r": False, "s": None}
+
+    def lull_tick(now):
+        """Micro-lulls inside a fight: strip to drums + bass when you've cleared the crowd, build back as it returns."""
+        if not hasattr(player, "set_melody") or not cfg.get("micro_lulls", True):
+            return
+        g = state.params.get
+        f20 = g("foe_20")
+        if not isinstance(f20, (int, float)):
+            return
+        h = lull["hist"]
+        h.append((now, float(f20)))
+        while h and h[0][0] < now - 10.0:
+            h.popleft()
+        st = getattr(director, "state", None)
+        fighting = st in ("fight", "horde") and not mix.get("rest")
+        if not lull["on"]:
+            peak = max(v for _, v in h)
+            if (fighting and peak >= LULL_PEAK and f20 <= min(LULL_LEFT, max(LULL_FLOOR, LULL_FRAC * peak))
+                    and float(g("kills_5s", 0) or 0) >= LULL_KILLS and player.melody_ready()
+                    and float(g("eta_5", 99) or 99) > LULL_ETA):
+                lull.update(on=True, since=now, peak=peak)
+                player.set_melody(LULL_DUCK, LULL_IN_S)
+                print(f"♪ micro-lull: cleared {peak:.0f} -> {f20:.0f} enemies within 20 m: drums + bass only", flush=True)
+        else:
+            back = (f20 >= max(5.0, 0.5 * lull["peak"]) or float(g("eta_5", 99) or 99) <= 3.0
+                    or not fighting or now - lull["since"] >= LULL_MAX_S)
+            if back and (now - lull["since"] >= LULL_MIN_S or not fighting):
+                lull["on"] = False
+                player.set_melody(1.0, LULL_OUT_S if fighting else 1.0)
+                print(f"♪ micro-lull over after {now - lull['since']:.0f} s ({f20:.0f} enemies near): full song back", flush=True)
 
     def presence() -> float:
         """0 = no enemies anywhere near, 1 = in the thick of it (mission only; elsewhere 1 = untouched)."""
@@ -532,9 +605,24 @@ def run(args) -> None:
             p = max(p, 0.75)
         return p
 
+    obsrec = None
+    if cfg.get("obs_record"):
+        try:
+            from .obsrec import MissionRecorder
+            obsrec = MissionRecorder(cfg, RECORDINGS, cfg.get("game_process") or "Darktide.exe")
+            print("♪ obs: missions will be recorded", flush=True)
+        except Exception as e:
+            print("obs record off:", e)
     last_intent = None
     from .feed import Feed
     feed = Feed()
+
+    def _feed_to_viz(text):                    # decisions -> in-game list ("Song: X  (why)" / "→ part  (why)")
+        t = text[:-1] if "  (" in text and text.endswith(")") else text
+        t = t.replace("join: ", "").replace("  (", " · ")
+        t = ("NEW SONG: " + t[5:].strip()) if t.startswith("Song:") else ("JUMP " + t) if t.startswith("→") else t
+        vz.event(viz_mod.kind_of(text), t)
+    feed.on_say = _feed_to_viz
     stinger_cfg = {}
     try:
         stinger_cfg = json.load(open(os.path.join(args.cache, "stingers", "review.json"), encoding="utf-8"))
@@ -580,7 +668,8 @@ def run(args) -> None:
                         last_status = 0.0
                     level = (_taper(d.get("master", 100)) * _taper(d.get("music", 100))
                              * (d.get("level", 100) / 100))
-                    if d.get("enabled") is False:
+                    mix["disabled"] = d.get("enabled") is False   # 2026-12-07: mod off -> silent AND no directing
+                    if mix["disabled"]:
                         level = 0.0
                     if hasattr(player, "volume") and abs(getattr(player, "volume") - level) > 1e-3:
                         player.volume = level
@@ -593,6 +682,12 @@ def run(args) -> None:
                     if ev.kind == "state" and ev.data.get("group") == "player_state" and not catching_up:
                         _player_event(ev.data.get("value"), player, director, feed, stinger_cfg)
                     state.apply(ev, now)
+                    if ev.kind == "game" and ev.data.get("event") == "mission":
+                        mix["level_name"] = ev.data.get("name")
+                    if (ev.kind == "game" and ev.data.get("event") == "enemy_near" and not catching_up
+                            and ev.data.get("kind") in ("special", "monster") and (ev.data.get("dist") or 0) <= 60):
+                        mix["danger_until"] = time.monotonic() + DANGER_HOLD_S
+                        apply_mix()
             catching_up = False
             if now - last_index[0] > 30:          # folders pasted into data/playlists show up in the dropdown
                 last_index[0] = now
@@ -611,16 +706,51 @@ def run(args) -> None:
             p_now = presence()
             p_now = p_now if p_now > mix["presence"] else max(p_now, mix["presence"] - 0.01)   # ease down over ~10 s, not flicker
             story_end = mix["story_until"] and now >= mix["story_until"]
+            if mix.get("danger_until") and time.monotonic() >= mix["danger_until"]:
+                mix["danger_until"] = 0.0
+                apply_mix()
             if cine != mix["cinematic"] or abs(p_now - mix["presence"]) > 0.02 or story_end:
                 if story_end:
                     mix["story_until"] = 0.0
                 mix["cinematic"], mix["presence"] = cine, p_now
                 apply_mix()
             try:
+                lull_tick(now)
+            except Exception as e:
+                print("micro-lull failed:", e)
+            try:
                 rest_tick(now, mix["presence"])
             except Exception as e:
                 print("rest failed:", e)
                 mix["rest"] = False
+            try:                                   # 2026-12-05: in-game decision feed (viz.py -> HudElementConductorViz)
+                if viz_prev["d"] != lull["on"]:
+                    vz.event("remix" if lull["on"] else "back",
+                             "REMIX: drums + bass only (crowd cleared)" if lull["on"] else "REMIX OFF: full song back")
+                if viz_prev["r"] != bool(mix.get("rest")):
+                    vz.event("rest" if mix.get("rest") else "back",
+                             "SILENT: resting the music" if mix.get("rest") else "MUSIC BACK IN")
+                st_ = getattr(director, "state", None)
+                if st_ != viz_prev["s"] and st_ == "boss":
+                    vz.event("boss", "MOMENT: boss")
+                viz_prev.update(d=lull["on"], r=bool(mix.get("rest")), s=st_)
+                vz.write()
+            except Exception as e:
+                if not viz_prev.get("err"):
+                    print("visualiser failed:", e); viz_prev["err"] = True
+            try:                                   # no background ingest while in a mission (fps)
+                from . import addlist as _al
+                _al.hold(state.states.get("music_game_state") in ("mission", "cinematic")
+                         and mix.get("level_name") != "hub_ship", now)
+            except Exception as e:
+                print("ingest hold failed:", e)
+            if obsrec is not None:
+                try:
+                    obsrec.tick(now, state.states.get("music_game_state"), "hub" if mix.get("level_name") == "hub_ship" else None,
+                                last_game_t)
+                except Exception as e:
+                    print("obs record failed:", e)
+                    obsrec = None
 
             if now - last_status >= 2.0:
                 _write_status(player.now_playing(), ratings)
@@ -637,6 +767,9 @@ def run(args) -> None:
                     print("Game closed; exiting.")
                     break
 
+            if mix.get("disabled"):                 # 2026-12-07 user: disabled in mod options but still "changing" in chat
+                time.sleep(0.1)
+                continue
             intent = state.intent(now)
             if intent != last_intent and intent is not None:
                 last_intent = intent
@@ -660,6 +793,11 @@ def run(args) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if obsrec is not None:
+            try:
+                obsrec.close()
+            except Exception:
+                pass
         player.close()
         if livecritic is not None:
             livecritic.close()

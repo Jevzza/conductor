@@ -561,6 +561,9 @@ for _r in RECIPES:
         for _h in ("", "h"):
             LEAD_STYLES[f"{_r}{_L}{_h}"] = _L
 RECIPE_STYLES = tuple(f"{r}{L}{h}" for r in RECIPES for L in (4, 8) for h in ("", "h"))
+# 2026-12-03: "breakdown" and "hookover" were added to RECIPES after LAYER_STYLES was written, so they never took the
+# layered path - they rendered as the 1-bar drum fill (the lead-in branch's fallback). Every recipe is a layered blend.
+LAYER_STYLES = LAYER_STYLES + tuple(x for x in RECIPE_STYLES if x not in LAYER_STYLES)
 RECIPE_NAMES = {"melfirst": "Melody first", "rhyfirst": "Rhythm first", "drumbridge": "Drum bridge",
                 "basscarry": "Bass carry", "hookover": "Hook over"}
 
@@ -1046,7 +1049,7 @@ def _write_stems(st: dict, clip: np.ndarray, z: float, out_mp3: str) -> dict:
     with ThreadPoolExecutor(4) as ex:
         list(ex.map(lambda j: _ogg(*j), jobs))
     return {"code": CODE, "dir": os.path.basename(d), "t0": round(s0 / SR, 5), "dur": round(M / SR, 5), "xmap": st["xmap"],
-            "lanes": [dict(ln, file=files[ln["lane"]]) for ln in st["lanes"]]}
+            "lanes": [dict(ln, file=files[ln["lane"]]) for ln in st["lanes"]], "kind": st.get("kind", "layers")}
 
 
 def _hook_level(h: np.ndarray, under: np.ndarray, rel_db: float = -6.0) -> np.ndarray:
@@ -1904,45 +1907,73 @@ def render_audio(lib_by, route) -> tuple[np.ndarray, list[float]]:
         STRETCH = keep
 
 
+_WASH_REF = None
+_ZERO = None             # "A" / "B": render with that side's audio silent (splitting a simple blend into its two songs)
+
+
+def _aud(track, side: str):
+    y = _audio(track)
+    return np.zeros_like(y) if _ZERO == side else y
+
+
+def _split_sides(lib_by, route, clip: np.ndarray, z: float):
+    """2026-12-03 (user: one system for every option): a simple (non-layered) blend split into the old song's part
+    and the new song's part, each with its effect and fade baked in, so the trainer mixes them live like the
+    layered ones - a lane dragged up is that song louder, nothing re-rendered. Every simple style is linear in
+    each song, so A-only + B-only must give back the clip; if not (a style that reads levels), it stays baked."""
+    global _ZERO, LAST_PLAN
+    r = as_route(route)
+    st = r["steps"][0]["style"]           # later steps (e.g. into the drop) are all the new music: side B
+    if st in LAYER_STYLES or st in LEAD_STYLES or st in ("natural", "cut", "auto"):
+        return None
+    parts = {}
+    for side in ("A", "B"):
+        _ZERO = "B" if side == "A" else "A"
+        try:
+            y, _ = _render_core(lib_by, r)
+        finally:
+            _ZERO = None
+        parts[side] = y[:len(clip)] / z
+        if len(parts[side]) < len(clip):
+            parts[side] = np.vstack([parts[side], np.zeros((len(clip) - len(parts[side]), 2), np.float32)])
+    err = float(np.max(np.abs(parts["A"] + parts["B"] - clip)))
+    if err > 0.02:
+        print(f"   {st}: not splittable (off by {err:.3f}) - stays one file", flush=True)
+        return None
+    on = lambda y: np.flatnonzero(np.sqrt(np.mean(y.reshape(-1, 441, 2) ** 2, axis=(1, 2))) > 10 ** (-60 / 20)) * 441 \
+        if len(y) >= 441 else np.zeros(0, int)
+    n = (len(clip) // 441) * 441
+    a_on, b_on = on(parts["A"][:n]), on(parts["B"][:n])
+    if not len(a_on) or not len(b_on):
+        return None
+    pad = int(0.25 * SR)
+    s0 = max(0, int(b_on[0]) - pad)                      # from where the new song is first heard...
+    s1 = min(len(clip), int(a_on[-1]) + 441 + pad)      # ...to where the old one is last heard
+    if s1 - s0 < int(0.5 * SR):
+        s1 = min(len(clip), s0 + int(0.5 * SR))
+    M = s1 - s0
+    ref_db = 20 * np.log10(np.sqrt(np.mean(clip ** 2)) + 1e-9)
+    audio = {"A song": parts["A"][s0:s1] * z, "B song": parts["B"][s0:s1] * z}   # _write_stems divides by z
+    lanes = [{"lane": k, "pts": [[0.0, 1.0], [1.0, 1.0]], "scale": 1.0, "cap": None, "mult": None, "mute": False}
+             for k in audio]
+    LAST_PLAN = [{"lane": k, "pts": [[0.0, 1.0], [1.0, 1.0]], "wave": _wave(v / z, ref_db)} for k, v in audio.items()]
+    return {"s0": int(s0), "M": int(M), "audio": audio, "lanes": lanes, "kind": "sides",
+            "xmap": [round(float(v), 5) for v in np.linspace(0, 1, 400)]}
+
+
 def _render(lib_by, route, out_mp3: str | None):
     r = as_route(route)
-    A = lib_by[r["a"]]
-    cur, t_old = A, r["t_out"]
-    out, seams = [_take(_audio(A), t_old - PRE, PRE)], []
-    steps = r["steps"]
-    wash = None
-    for k, s in enumerate(steps):
-        T = lib_by[s["b"]]
-        style = s["style"] if s["style"] != "auto" else _auto(cur, t_old, T, s["t_in"])
-        register_gen(style)
-        if k + 1 < len(steps):
-            dur = (s["until"] - s["t_in"]) if s.get("until") else _bars_len(T, s["t_in"], s["bars"] or 2)
-        else:
-            dur = POST
-        if style in LEAD_STYLES:
-            dur += _bars_len(T, s["t_in"], LEAD_STYLES[style])      # the announcing, then POST after landing
-        riser = _builds_into(T, T.segment_at(s["t_in"] + 0.05)) if style == "riser" else None
-        if style == "natural":                      # continuous audio: extend the previous piece
-            nxt = _take(_audio(T), s["t_in"], dur)
-            if wash is not None:                    # the old song's reverb tail over the drop
-                w = wash[:len(nxt)]
-                nxt[:len(w)] += w
-                wash = None
-            out[-1] = np.vstack([out[-1], nxt])
-            seams.append(sum(len(p) for p in out) / SR - dur)
-        else:
-            tail = _join(out, seams, _audio(cur), t_old, _audio(T), s["t_in"], dur, style, cur, T, riser)
-            sp = _speed(cur, t_old, T, s["t_in"])
-            if style == "djverb":
-                wash = _reverb_wash(_audio(cur), t_old + dur * sp, out[-1])
-            elif style == "djblend":
-                wash = tail                         # the old song's top end, carrying on past the drop
-        cur, t_old = T, s["t_in"] + dur
-    clip = np.vstack(out)
+    clip, seams = _render_core(lib_by, r)
     z = max(1.0, float(np.abs(clip).max()) / 0.95)
     clip /= z
     global LAST_STEMS, _STEM_RAW
     LAST_STEMS = None
+    if STEMS_OUT and out_mp3 is not None and _STEM_RAW is None:
+        try:
+            _STEM_RAW = _split_sides(lib_by, route, clip, z)
+        except Exception as e:
+            print("   split not made:", repr(e)[:160], flush=True)
+            _STEM_RAW = None
     if STEMS_OUT and out_mp3 is not None and _STEM_RAW is not None:
         try:
             LAST_STEMS = _write_stems(_STEM_RAW, clip, z, out_mp3)
@@ -1959,3 +1990,43 @@ def _render(lib_by, route, out_mp3: str | None):
     subprocess.run(["ffmpeg", "-v", "error", "-i", wav, "-b:a", "160k", "-y", out_mp3], check=True)
     os.remove(wav)
     return [round(x, 2) for x in seams]
+
+
+def _render_core(lib_by, r):
+    global _WASH_REF
+    A = lib_by[r["a"]]
+    cur, t_old = A, r["t_out"]
+    out, seams = [_take(_aud(A, "A"), t_old - PRE, PRE)], []
+    steps = r["steps"]
+    wash = None
+    for k, s in enumerate(steps):
+        T = lib_by[s["b"]]
+        style = s["style"] if s["style"] != "auto" else _auto(cur, t_old, T, s["t_in"])
+        register_gen(style)
+        if k + 1 < len(steps):
+            dur = (s["until"] - s["t_in"]) if s.get("until") else _bars_len(T, s["t_in"], s["bars"] or 2)
+        else:
+            dur = POST
+        if style in LEAD_STYLES:
+            dur += _bars_len(T, s["t_in"], LEAD_STYLES[style])      # the announcing, then POST after landing
+        riser = _builds_into(T, T.segment_at(s["t_in"] + 0.05)) if style == "riser" else None
+        if style == "natural":                      # continuous audio: extend the previous piece
+            nxt = _take(_aud(T, "B"), s["t_in"], dur)
+            if wash is not None:                    # the old song's reverb tail over the drop
+                w = wash[:len(nxt)]
+                nxt[:len(w)] += w
+                wash = None
+            out[-1] = np.vstack([out[-1], nxt])
+            seams.append(sum(len(p) for p in out) / SR - dur)
+        else:
+            tail = _join(out, seams, _aud(cur, "A" if k == 0 else "B"), t_old, _aud(T, "B"), s["t_in"], dur, style, cur, T, riser)
+            sp = _speed(cur, t_old, T, s["t_in"])
+            if style == "djverb":
+                if _ZERO is None:
+                    _WASH_REF = out[-1].copy()          # the wash's level follows the full mix, also in the split renders
+                wash = _reverb_wash(_aud(cur, "A" if k == 0 else "B"), t_old + dur * sp,
+                                    out[-1] if _ZERO is None or _WASH_REF is None else _WASH_REF)
+            elif style == "djblend":
+                wash = tail                         # the old song's top end, carrying on past the drop
+        cur, t_old = T, s["t_in"] + dur
+    return np.vstack(out), seams

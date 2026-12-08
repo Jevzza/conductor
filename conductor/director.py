@@ -800,7 +800,7 @@ class Director:
 
     def _sounds_alike(self, track: Track, seg: Segment) -> bool:
         """A song change mid-mission only to something that sounds like where we are and shares
-        the tempo ("completely different songs… are shit")."""
+        the tempo ("completely different songs… don't work")."""
         if self.track is None:
             return True
         if not self.tempo_ok(self.track, track):

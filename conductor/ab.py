@@ -379,6 +379,8 @@ def _answers() -> list[dict]:
     regraded = {a["quad"]["repeat_of"] for a in raw if a.get("kind") == "quad" and a["quad"].get("regrade")
                 and a.get("verdict") is not None and _rank(a) is not None}
     for a in raw:
+        if a.get("kind") == "moment":           # 2026-12-01: "does this response fit this game moment" - not a blend rating
+            continue
         if a.get("kind") != "quad":
             out.append(a)
             continue
@@ -1190,6 +1192,32 @@ def add_repeats(quads: list, k: int, rng=None) -> list:
     return out
 
 
+def moment_ratings() -> list[dict]:
+    """2026-12-01: the trainer's moment sets (conductor/moments.py) - one row per rated option: what the game was doing
+    (the set's state + telemetry strip), the response that was played, and your verdict / tags. For a future "what to
+    do here" model; never part of the blend taste model (_answers skips them)."""
+    raw = json.load(open(os.path.join(AB, "answers.json"), encoding="utf-8"))
+    rev = os.path.join(HERE, "review")
+    out = []
+    for a in raw:
+        if a.get("kind") != "moment":
+            continue
+        m = a.get("moment") or {}
+        strip = None
+        try:
+            strip = json.load(open(os.path.join(rev, m["strip"]), encoding="utf-8"))
+        except Exception:
+            pass
+        for k, o in enumerate(m.get("options") or []):
+            v = (a.get("verdict") or {}).get(str(k), (a.get("verdict") or {}).get(k))
+            if v is None:
+                continue
+            out.append({"moment": m.get("id"), "kind": m.get("moment_kind"), "headline": m.get("headline"),
+                        "state": m.get("state"), "option": k, "label": o.get("label"), "change": (m.get("changes") or [None] * 9)[k],
+                        "verdict": v, "tags": (a.get("tags") or {}).get(str(k), []), "strip": strip, "at": a.get("at")})
+    return out
+
+
 def with_stems(by, q: dict) -> dict:
     """2026-11-29: render each layered
     option once more with every layer written unbaked beside its clip (<clip>_st/). The trainer page mixes those
@@ -1198,12 +1226,15 @@ def with_stems(by, q: dict) -> dict:
     from . import routes
     rev = os.path.join(HERE, "review")
     q = dict(q, clips=list(q["clips"]), seams=list(q["seams"]),
-             plans=list(q.get("plans") or [None] * len(q["options"])), stems=[None] * len(q["options"]))
+             plans=list(q.get("plans") or [None] * len(q["options"])),
+             stems=list(q.get("stems") or [None] * len(q["options"])))       # options that already have their tracks keep them
     for k, o in enumerate(q["options"]):
         st = (o.get("steps") or [{}])[0].get("style", "")
         routes.register_gen(st)
-        if st not in routes.LAYER_STYLES:
+        if q["stems"][k] is not None:
             continue
+        # 2026-12-03 (user: one system): every option ships its tracks unbaked - layered ones as layers, simple
+        # blends as the old song's part + the new song's part (routes._split_sides)
         r = copy.deepcopy(o)
         if q.get("stretch"):
             r["stretch"] = q["stretch"]

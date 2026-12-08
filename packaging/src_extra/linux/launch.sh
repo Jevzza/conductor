@@ -43,7 +43,7 @@ export CONDUCTOR_HOME="$DATA" PYTHONPATH="$MOD/app" PYTHONIOENCODING=utf-8
 
 # Skip Fatshark's launcher: start the game exactly as the launcher does. With mods enabled the launcher
 # keeps its own (empty) window open and gamescope / Steam Big Picture shows that instead of the game -
-# a black screen while the game runs behind it (lounge-pc, 2026-11-24). CONDUCTOR_KEEP_LAUNCHER=1 opts out.
+# a black screen while the game runs behind it (tested on a Linux machine, 2026-11-24). CONDUCTOR_KEEP_LAUNCHER=1 opts out.
 GAME="$(dirname "$(dirname "$MOD")")"
 if [ "${CONDUCTOR_KEEP_LAUNCHER:-0}" != "1" ] && [ -f "$GAME/binaries/Darktide.exe" ]; then
     args=()

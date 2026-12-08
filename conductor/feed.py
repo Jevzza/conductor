@@ -95,6 +95,11 @@ class Feed:
         self.id += 1
         self.lines = (self.lines + [f"{self.id}|{text}"])[-30:]
         print("•", text)
+        if getattr(self, "on_say", None):           # 2026-12-05: in-game decision feed (viz.py)
+            try:
+                self.on_say(text)
+            except Exception:
+                pass
         try:
             tmp = FEED_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -131,6 +136,8 @@ class Feed:
         r = getattr(cue, "route", None)
         if r:                                        # the learned join (policy.json)
             why = (why + " · " if why else "") + "join: " + join_name(r["style"])
+            if r.get("layered"):
+                why += " (layered)"
         if why.startswith("fight started") and (self._phase or "").startswith("Fight"):
             why = why.replace("fight started", "following the fight", 1)   # already fighting
         if cue.track.title != self._song:

@@ -226,6 +226,20 @@ class H(SimpleHTTPRequestHandler):
             return
         if self.path.split("?")[0] == "/video":
             return self._send_file(VIDEO, "video/mp4")
+        if self.path.split("?")[0] == "/src_video":     # 2026-12-05: moment sets play the original OBS file at a timecode
+            from urllib.parse import parse_qs, urlparse
+            want = (parse_qs(urlparse(self.path).query).get("f") or [""])[0]
+            try:
+                vids = json.load(open(os.path.join(ROOT, "ab", "videos.json"), encoding="utf-8"))
+                ok = {e["video"] for k, v in vids.items() if not k.startswith("_") for e in v}
+                for line in open(os.path.join(HERE, "recordings", "obs.jsonl"), encoding="utf-8"):
+                    ok.add(json.loads(line).get("file"))
+            except (OSError, ValueError):
+                ok = set()
+            if want in ok and os.path.isfile(want):
+                return self._send_file(want, "video/mp4")
+            self.send_error(404)
+            return
         if self.path.split("?")[0] in FILES:
             f = FILES[self.path.split("?")[0]]
             body = open(f, "rb").read() if os.path.exists(f) else b"[]"

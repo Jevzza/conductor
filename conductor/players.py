@@ -74,6 +74,9 @@ class _Deck:
         self.step = 1.0 / max(1, fade_frames)
         self.rhythm = None       # drums+bass stem aligned with data (vertical layering), if analysed
         self.layer = 1.0         # current drums+bass level
+        self.mel = 1.0           # 2026-12-03 micro-lulls: level of everything that ISN'T drums+bass (1 = the full song)
+        self.mel_target, self.mel_frames = 1.0, 22050.0
+        self.built = False       # data is a built join, not the track itself: stems don't line up -> no stem tricks
         self.tail = False        # outgoing "tail": bass/kick removed so it can't clash with the new beat
         self.tail_k = 0.0
         self._hp = None
@@ -118,6 +121,18 @@ class _Deck:
             if len(r) < frames:
                 r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
             chunk = chunk - (1.0 - g) * r
+        mt = self.mel_target
+        if self.built and self.pos >= getattr(self, "built_end", 1 << 62):
+            self.built = False                          # past the built blend: the song's own audio, stems line up
+        if self.rhythm is not None and not self.built and (self.mel != mt or self.mel < 1.0):
+            step = frames / max(1.0, self.mel_frames)
+            new = min(mt, self.mel + step) if mt > self.mel else max(mt, self.mel - step)
+            g = np.linspace(self.mel, new, frames, dtype=np.float32)[:, None]
+            self.mel = new
+            r = self.rhythm[self.pos - frames:self.pos]
+            if len(r) < frames:
+                r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
+            chunk = r + g * (chunk - r)                 # drums + bass carry on, the rest is ducked
         direction = 1.0 if self.target > self.gain else -1.0
         ramp = self.gain + direction * self.step * np.arange(1, frames + 1, dtype=np.float32)
         ramp = np.clip(ramp, min(self.gain, self.target), max(self.gain, self.target))
@@ -142,15 +157,91 @@ class _Deck:
         return (self.target == 0.0 and self.gain <= 0.0) or self.pos >= len(self.data)
 
 
+def _jd(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return str(o)
+
+
+def cue_json(cue) -> dict:
+    d = {k: getattr(cue, k, None) for k in ("start", "fade", "delay", "reason", "action", "loop", "at", "curve", "style",
+                                            "fade_in", "ring", "layer", "bridge", "sync", "route")}
+    d["track"] = getattr(cue.track, "path", None) if cue.track is not None else None
+    return d
+
+
+class ActionLog:
+    """2026-12-08 (user: "reconstruct the audio from the logs" - no recording). Every input to the live player,
+    stamped with the output sample it takes effect at, plus each audio block's size and RMS - a fingerprint, not
+    audio - so conductor/reconstruct.py can rebuild the session offline and prove it matches what was heard.
+    cache/live/sessions/<stamp>.actions.jsonl + <stamp>.blocks.bin (uint32 frames, float32 rms per block)."""
+
+    def __init__(self):
+        import collections
+        import os
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        d = os.path.join(here, "cache", "live", "sessions")
+        os.makedirs(d, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+        self.path = os.path.join(d, stamp + ".actions.jsonl")
+        self.bpath = os.path.join(d, stamp + ".blocks.bin")
+        self.q = collections.deque()
+        self.b = collections.deque()
+        threading.Thread(target=self._writer, daemon=True).start()
+
+    def add(self, rec: dict) -> None:            # deque.append: safe from any thread, the audio callback included
+        self.q.append(rec)
+
+    def block(self, n: int, rms: float) -> None:
+        self.b.append((n, rms))
+
+    def flush(self) -> None:
+        import json
+        recs = []
+        while self.q:
+            recs.append(self.q.popleft())
+        if recs:
+            with open(self.path, "a", encoding="utf-8") as f:
+                for r in recs:
+                    f.write(json.dumps(r, default=_jd) + "\n")
+        bl = []
+        while self.b:
+            bl.append(self.b.popleft())
+        if bl:
+            a = np.zeros(len(bl), dtype=[("n", "<u4"), ("rms", "<f4")])
+            a["n"], a["rms"] = [x[0] for x in bl], [x[1] for x in bl]
+            with open(self.bpath, "ab") as f:
+                f.write(a.tobytes())
+
+    def _writer(self):
+        while True:
+            time.sleep(1.0)
+            try:
+                self.flush()
+            except Exception as e:
+                print("action log write failed:", e, flush=True)
+
+
 class LocalPlayer(Player):
     SR = 44100
 
-    def __init__(self, volume: float = 0.8, cache_size: int = 8):
-        import sounddevice as sd
-        self.volume = volume
+    def __init__(self, volume: float = 0.8, cache_size: int = 8, stream: bool = True, log: bool = True):
+        """stream=False: no sound card (conductor/reconstruct.py drives _block() itself)."""
+        self._frames = 0                   # output samples rendered so far: the clock every logged action is stamped with
+        self._act_log = None
+        if log:
+            try:
+                self._act_log = ActionLog()
+            except Exception as e:
+                print("action log unavailable:", e, flush=True)
+        self._lock = threading.RLock()     # RLock: logged setters may be called while the lock is already held
+        self._volume = volume
+        self._act("init", volume=volume, sr=self.SR, cache_size=cache_size)
         self._decks: list[_Deck] = []
         self._current: _Deck | None = None
-        self._lock = threading.Lock()
+        self._rest_release = None
         self._cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._cache_size = cache_size
         self._timers: list[threading.Timer] = []
@@ -161,11 +252,43 @@ class LocalPlayer(Player):
         self.trim_time = 0.2          # seconds for a full 0→1 move at the current ramp
         # 2026-11-21: stutters (a few ms repeating) while joins were being built = the audio callback
         # missing its deadline (GIL held by the join/decoding threads). Bigger buffer + faster GIL handoff.
-        import sys as _sys
-        _sys.setswitchinterval(0.001)
-        self._stream = sd.OutputStream(samplerate=self.SR, channels=2, dtype="float32",
-                                       callback=self._callback, blocksize=2048, latency="high")
-        self._stream.start()
+        self._stream = None
+        if stream:
+            import sounddevice as sd
+            import sys as _sys
+            _sys.setswitchinterval(0.001)
+            self._stream = sd.OutputStream(samplerate=self.SR, channels=2, dtype="float32",
+                                           callback=self._callback, blocksize=2048, latency="high")
+            self._stream.start()
+
+    # ── action log (see ActionLog) ──
+    def _act(self, op: str, **kw) -> None:
+        lg = self._act_log
+        if lg is not None:
+            try:
+                lg.add({"f": self._frames, "wall": round(time.time(), 3), "op": op, **kw})
+            except Exception:
+                pass
+
+    @property
+    def volume(self) -> float:
+        return self._volume
+
+    @volume.setter
+    def volume(self, v: float) -> None:
+        with self._lock:
+            self._volume = v
+            self._act("volume", value=v)
+
+    @property
+    def rest_release(self):
+        return self._rest_release
+
+    @rest_release.setter
+    def rest_release(self, v) -> None:
+        with self._lock:
+            self._rest_release = v
+            self._act("rest_release", value=v)
 
     def _decode(self, path: str) -> np.ndarray:
         from . import routes                       # 2026-11-29: one shared decoded copy (see routes.decoded)
@@ -223,6 +346,7 @@ class LocalPlayer(Player):
         a, b = cur.loop
         twin = _Deck(cur.data, a - cur.loop_xf, cur.loop_xf, cur.track, curve="linear")
         twin.rhythm, twin.layer = cur.rhythm, cur.layer
+        twin.mel, twin.mel_target, twin.mel_frames, twin.built = cur.mel, cur.mel_target, cur.mel_frames, cur.built
         twin.layer_target, twin.layer_frames = getattr(cur, "layer_target", 1.0), getattr(cur, "layer_frames", 44100.0)
         twin.loop, twin.loop_xf = cur.loop, cur.loop_xf
         cur.curve = "linear"
@@ -236,6 +360,11 @@ class LocalPlayer(Player):
 
     def set_tone(self, wet: float, seconds: float) -> None:
         """2026-12-01: soft high-cut on the whole mix (0 = off .. 1 = fully filtered), eased over `seconds`."""
+        with self._lock:
+            self._act("tone", wet=wet, seconds=seconds)
+            self._set_tone(wet, seconds)
+
+    def _set_tone(self, wet: float, seconds: float) -> None:
         if not hasattr(self, "_tone_ba"):          # set up here, never inside the audio callback
             from scipy.signal import butter, lfilter
             self._lfilter = lfilter
@@ -262,10 +391,45 @@ class LocalPlayer(Player):
         w = np.linspace(t0, t1, len(block), dtype=np.float32)[:, None]
         return block + w * (lp.astype(np.float32) - block)
 
+    def set_scoop(self, depth: float, seconds: float) -> None:
+        """2026-12-02: cut the 1.5-5 kHz band (where the game's warning cues sit) by `depth` (0..0.9;
+        0.5 = -6 dB at the centre), eased over `seconds`, so hit warnings aren't masked by the music."""
+        with self._lock:
+            self._act("scoop", depth=depth, seconds=seconds)
+            self._set_scoop(depth, seconds)
+
+    def _set_scoop(self, depth: float, seconds: float) -> None:
+        if not hasattr(self, "_scoop_ba"):
+            from scipy.signal import butter, lfilter
+            self._lfilter = lfilter
+            self._scoop_zi = np.zeros((4, 2))
+            self.scoop = 0.0
+            self._scoop_ba = butter(2, [1500 / (self.SR / 2), 5000 / (self.SR / 2)], "band")
+        self.scoop_target = max(0.0, min(0.9, depth))
+        self.scoop_time = max(0.05, seconds)
+
+    def _apply_scoop(self, block: np.ndarray) -> np.ndarray:
+        if not hasattr(self, "_scoop_ba"):
+            return block
+        b, a = self._scoop_ba
+        bp = np.empty_like(block)
+        for c in range(2):
+            bp[:, c], self._scoop_zi[:, c] = self._lfilter(b, a, block[:, c], zi=self._scoop_zi[:, c])
+        t0, tgt = self.scoop, getattr(self, "scoop_target", 0.0)
+        step = len(block) / (getattr(self, "scoop_time", 1.0) * self.SR)
+        t1 = min(tgt, t0 + step) if tgt > t0 else max(tgt, t0 - step)
+        self.scoop = t1
+        if t0 < 1e-3 and t1 < 1e-3:
+            return block
+        w = np.linspace(t0, t1, len(block), dtype=np.float32)[:, None]
+        return block - w * bp.astype(np.float32)
+
     def set_trim(self, target: float, seconds: float) -> None:
         """Smoothly move the mix gain (ducking, background mute) to `target` over ~`seconds`."""
-        self.trim_target = max(0.0, min(1.0, target))
-        self.trim_time = max(0.01, seconds)
+        with self._lock:
+            self._act("trim", target=target, seconds=seconds)
+            self.trim_target = max(0.0, min(1.0, target))
+            self.trim_time = max(0.01, seconds)
 
     # ── stingers: one-shots over the music (game events), with the music ducked underneath ──
     def stinger(self, path: str, duck: float = 0.9, gain: float = 1.0) -> bool:
@@ -278,6 +442,7 @@ class LocalPlayer(Player):
         if sr != self.SR or data.shape[1] < 2:
             data = np.repeat(data[:, :1], 2, axis=1) if data.shape[1] < 2 else data
         with self._lock:
+            self._act("stinger", path=path, duck=duck, gain=gain)
             wait = 0
             cur = self._current
             if cur is not None and cur.track is not None:      # land on the music's next beat
@@ -313,16 +478,23 @@ class LocalPlayer(Player):
     def _callback(self, outdata, frames, _time, _status):
         _c0 = time.perf_counter()
         with self._lock:
-            mix = self._render(frames)
-            mix = self._mix_oneshots(frames, mix)
-            try:
-                mix = self._apply_tone(mix)
-            except Exception:
-                pass
-        _ms =(time.perf_counter() - _c0) * 1000
+            out = self._block(frames)
+        _ms = (time.perf_counter() - _c0) * 1000
         if _ms > 0.5 * frames / self.SR * 1000 or _status:       # 2026-11-29: a block late enough to be heard
-            st = getattr(self, "_stalls", [0, 0.0])
-            self._stalls = [st[0] + 1, max(st[1], _ms)]
+            st = getattr(self, "_stalls", [0, 0.0, 0])
+            self._stalls = [st[0] + 1, max(st[1], _ms), st[2] + (1 if _status else 0)]   # [2]: real underflows (heard)
+        outdata[:] = out
+
+    def _block(self, frames: int) -> np.ndarray:
+        """One block of the final output (lock held). Everything that shapes the sound happens here, in one place,
+        so the offline rebuild (reconstruct.py) runs exactly this code on exactly the logged actions."""
+        mix = self._render(frames)
+        mix = self._mix_oneshots(frames, mix)
+        try:
+            mix = self._apply_tone(mix)
+            mix = self._apply_scoop(mix)
+        except Exception:
+            pass
         step = frames / (self.trim_time * self.SR)
         start = self.trim
         if self.trim_target > start:
@@ -331,7 +503,19 @@ class LocalPlayer(Player):
             end = max(self.trim_target, start - step)
         self.trim = end
         ramp = np.linspace(start, end, frames, dtype=np.float32)[:, None]
-        np.clip(self.limit(mix * ramp * self.volume), -1.0, 1.0, out=outdata)
+        out = np.clip(self.limit(mix * ramp * self._volume), -1.0, 1.0).astype(np.float32)
+        r = float(np.sqrt(np.mean(np.square(out)))) if frames else 0.0
+        if r > getattr(self, "_vu", 0.0):          # 2026-12-05: what's actually heard, for the in-game visualiser
+            self._vu = r
+        self._frames += frames
+        if self._act_log is not None:
+            self._act_log.block(frames, r)
+        return out
+
+    def vu(self) -> float:
+        """Loudest block RMS of the output since the last call (0-1)."""
+        r, self._vu = getattr(self, "_vu", 0.0), 0.0
+        return r
 
     def limit(self, block: np.ndarray, ceiling: float = 0.89) -> np.ndarray:
         """Smooth peak limiter (instead of hard clipping): overlapping parts and layered hits are
@@ -347,6 +531,7 @@ class LocalPlayer(Player):
     def set_loop(self, loop: tuple[float, float] | None, xfade: float = 0.25) -> None:
         """Hold the current deck in a loop region (seconds), or release it (None)."""
         with self._lock:
+            self._act("loop", loop=loop, xfade=xfade)
             cur = self._current
             if cur is None:
                 return
@@ -401,8 +586,22 @@ class LocalPlayer(Player):
         self._cache[key] = r
         return r
 
+    def set_melody(self, level: float, seconds: float = 0.5) -> None:
+        """2026-12-03 (user: react to the micro moments in a horde): duck everything but drums + bass to `level`
+        over `seconds` (1.0 = the full song back). Live, on the current song; needs its rhythm stem."""
+        with self._lock:
+            self._act("melody", level=level, seconds=seconds)
+            self._mel_target = level
+            for d in self._decks:
+                d.mel_target, d.mel_frames = level, max(1.0, seconds * self.SR)
+
+    def melody_ready(self) -> bool:
+        d = getattr(self, "_current", None)
+        return d is not None and d.rhythm is not None and not d.built
+
     def set_layer(self, level: float, seconds: float = 0.6) -> None:
         with self._lock:
+            self._act("layer", level=level, seconds=seconds)
             for d in self._decks:
                 d.layer_target, d.layer_frames = level, max(1.0, seconds * self.SR)
             self._layer_target = level
@@ -410,15 +609,18 @@ class LocalPlayer(Player):
     def _start_now(self, cue: Cue, data, pre: int = 0):
         """Called with the lock held, exactly on the trigger sample (`pre` frames before the beat)."""
         self.switches = getattr(self, "switches", 0) + 1
-        rr = getattr(self, "rest_release", None)
+        rr = self._rest_release
         if rr is not None:                  # 2026-12-01: coming out of a rest - in exactly with the new part
-            self.rest_release = None
+            self._rest_release = None
             self.trim_target, self.trim_time = rr
         if pre == -1:                       # learned join: the built audio already holds the old song
             new, s0 = data
             deck = _Deck(new, s0, 1, cue.track, curve="linear")
             deck.gain = deck.target = 1.0
             deck.rhythm = self._rhythm_for(cue.track, load=False)
+            deck.built = True
+            deck.built_end = int(getattr(self, "_built_end", s0 + 20 * self.SR))   # after the blend: the song itself again
+            deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
             for d in self._decks:
                 d.curve = "linear"
                 d.fade_out(int(0.004 * self.SR))      # it continues inside the built audio
@@ -429,6 +631,7 @@ class LocalPlayer(Player):
         if style == "sequence":
             deck = _Deck(data, int(cue.start * self.SR), int(0.02 * self.SR), cue.track, curve="power")
             deck.rhythm = self._rhythm_for(cue.track, load=False)
+            deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
             self._decks.append(deck)
             self._current = deck
             return
@@ -440,6 +643,7 @@ class LocalPlayer(Player):
         deck = _Deck(data, start - pre, pre if style in ("seam", "blend", "punch") else fade,
                      cue.track, curve=curve)
         deck.rhythm = self._rhythm_for(cue.track, load=False)
+        deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
         for d in self._decks:
             if style == "punch" and d is self._current:
                 d.curve = "power" if getattr(cue, "ring", False) else "tail"
@@ -457,7 +661,7 @@ class LocalPlayer(Player):
         self._decks.append(deck)
         self._current = deck
 
-    def _route_data(self, cue: Cue, data: np.ndarray):
+    def _route_data(self, cue: Cue, data: np.ndarray, stretch=None, force: bool = False):
         """Build the learned transition (exactly what the A/B clips render: routes._join) into a
         copy of the new song, so track time stays true. Returns (data, frame to start) or None."""
         r = getattr(cue, "route", None)
@@ -468,10 +672,11 @@ class LocalPlayer(Player):
             from . import routes, policy
             pol = policy.current() or {}
             from . import playlists as _pls                          # config "stretch" (e.g. "glide") wins over
-            routes.STRETCH = _pls._load().get("stretch") or pol.get("stretch", routes.STRETCH)   # your ratings' pick
+            routes.STRETCH = stretch or _pls._load().get("stretch") or pol.get("stretch", routes.STRETCH)   # your ratings' pick
+            self._last_stretch = routes.STRETCH
             SR = self.SR
             at, t_new = float(cue.at), float(cue.start)
-            if cur.loop is not None or at * SR <= cur.pos + 0.05 * SR:
+            if not force and (cur.loop is not None or at * SR <= cur.pos + 0.05 * SR):
                 return None
             pre = cur.data[max(0, int((at - 2.0) * SR)):int(at * SR)].copy()
             out, seams = [pre], []
@@ -494,6 +699,7 @@ class LocalPlayer(Player):
                 e = s0 + n
                 m = min(len(wash), len(new) - e)
                 new[e:e + m] += wash[:m]
+            self._built_end = s0 + n + (len(wash) if wash is not None else 0) + int(0.5 * SR)
             return new, s0
         except Exception as e:
             print("route build failed, using", r.get("fallback"), ":", e)
@@ -543,6 +749,15 @@ class LocalPlayer(Player):
                 built = self._route_data(cue, data)
                 t2 = _t.time()
         with self._lock:
+            self._commit(cue, data, built, t0, t1, t2, r_)
+
+    def _commit(self, cue: Cue, data, built, t0=0.0, t1=0.0, t2=0.0, r_=None):
+        """The switch decision, taken under the lock with whatever the build produced. Logged with the FINAL cue
+        (after any late moves), so the offline rebuild replays this same code at the same sample."""
+        r_ = r_ if r_ is not None else (getattr(cue, "route", None) or {})
+        from . import routes as _routes
+        self._act("commit", cue=cue_json(cue), built=built is not None, stretch=getattr(self, "_last_stretch", None))
+        if True:
             spare = ((int(cue.at * self.SR) - self._current.pos) / self.SR
                      if self._current is not None and cue.at is not None else None)
             if built is not None and self._current is not None and cue.at is not None                     and int(cue.at * self.SR) > self._current.pos and self._current.loop is None:
@@ -551,9 +766,9 @@ class LocalPlayer(Player):
                 if r_.get("layered"):
                     _routes.BUILD_TIMES.append(t2 - t1)
                     del _routes.BUILD_TIMES[:-24]
-                st, self._stalls = getattr(self, "_stalls", [0, 0.0]), [0, 0.0]
+                st, self._stalls = getattr(self, "_stalls", [0, 0.0, 0]), [0, 0.0, 0]
                 print(f"[join] {__import__('conductor.feed',fromlist=['x']).join_name(cue.route['style'])} built (decode {t1 - t0:.2f}s + build {t2 - t1:.2f}s, "
-                      f"{spare:.2f}s to spare)" + (f"  ! {st[0]} audio stall(s) since the last join, worst {st[1]:.0f} ms" if st[0] else ""), flush=True)
+                      f"{spare:.2f}s to spare)" + (f"  ! {st[0]} audio stall(s) since the last join, worst {st[1]:.0f} ms, {st[2] if len(st) > 2 else '?'} heard as dropouts" if st[0] else ""), flush=True)
                 return
             if getattr(cue, "route", None):
                 why = ("build failed" if built is None and (spare is None or spare > 0) else

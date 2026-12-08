@@ -96,8 +96,15 @@ def score(A, t_out: float, B, t_in: float) -> float | None:
             return None
         _MODEL = pickle.load(open(MODEL_PATH, "rb"))
         joins.MODEL_FEATURES = _MODEL["features"]
-    f = joins.features(A, t_out, B, t_in)
-    return float(_MODEL["model"].predict_proba(joins.vector(f)[None, :])[0, 1])
+    # 2026-12-06: memoised - replays ask for the same joins thousands of times (renders took ~15 min a set)
+    key = (A.title, round(t_out, 2), B.title, round(t_in, 2))
+    if key not in _SCORES:
+        f = joins.features(A, t_out, B, t_in)
+        _SCORES[key] = float(_MODEL["model"].predict_proba(joins.vector(f)[None, :])[0, 1])
+    return _SCORES[key]
+
+
+_SCORES: dict = {}
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "train":

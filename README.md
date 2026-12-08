@@ -29,11 +29,13 @@ There's also a **standalone mode** that needs no game. You get a web page with C
   - cuts, crossfades and DJ-style blends;
   - multi-bar **layered blends** that hand drums, bass and melody across separately, beat-locked;
   - a vocal guard (`conductor/vocals.py`), so two singers never overlap and lyrics are never chopped mid-phrase.
-- **Learning** comes from your ratings:
-  - the A/B trainer page (`review/ab.html`) plays you four versions of a change and asks which works best;
-  - `conductor/ab.py`, `critic.py`, `joinmodel.py` and `policy.py` train a taste model and an audio critic on those answers.
-
-  The game bridge also sends in-game thumbs up / down and "transition good / bad".
+- **Learning** is moving to self-trained neural networks. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the plan and current results.
+  - **What runs live today:** the taste model (`conductor/ab.py`), trained on your trainer ratings from `review/ab.html`.
+  - **In progress:**
+    - SeamNet, which hears whether a join is seamless (`conductor/nn/seam*.py`);
+    - JudgeNet, which judges whether a move suited the moment (`conductor/nn/decisions.py`);
+    - a self-play loop over recorded missions, in which the real player engine renders candidate moves offline (`conductor/reconstruct.py`) and the judges score them.
+  - **Action log:** the live player logs every input it gets, stamped to the audio sample, so any session can be rebuilt bit-exact from the logs. Nothing is recorded.
 
 Nothing in the core is Darktide-specific. A game plugs in with a bridge that writes JSON lines, plus a profile (`profiles/darktide.json`) that maps the game's states to musical intent.
 
@@ -74,9 +76,11 @@ Data lives next to the code when run from source: `config.json`, `cache/` and `r
 
 ```
 python -m conductor.review_server m0 "" 8768            # serves review/ ; the trainer is /ab.html
-python -m conductor.ab quads 10 "<playlist name>"       # render 10 new four-way sets to rate
-python -m conductor.ab nightly 30                       # learn from your answers, retrain, render the next sets
+python -m conductor.moments make 10 "<playlist name>"   # render rated-moment sets from recorded missions
+python -m conductor.nn.decisions build && python -m conductor.nn.decisions cv   # judge network, cross-validated
 ```
+
+The neural-network commands are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#commands).
 
 `config.json` can set `train_music` (the folder the trainer draws songs from) and `train_folders` (the folders the critic learns from). Both default to your playlists.
 
@@ -90,7 +94,9 @@ See [packaging/README-build.md](packaging/README-build.md). Running `python pack
 
 | Path | What |
 |---|---|
-| `conductor/` | the app: ingest, library, state director, routes and joins, players, trainer back end, standalone |
+| `conductor/` | the app: ingest, library, state director, routes and joins, players (with the action log), trainer back end, standalone |
+| `conductor/nn/` | neural networks: SeamNet, JudgeNet, reward checks, comparison against the deployed model |
+| `docs/` | architecture and plan |
 | `mod/` | the Darktide mod (Lua, for the Darktide Mod Framework) |
 | `profiles/` | game profiles: game music states mapped to intent |
 | `review/` | trainer and review pages (served by `conductor.review_server`) |

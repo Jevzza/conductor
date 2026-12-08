@@ -92,6 +92,12 @@ local loc = {
 	thumbs_down_desc = {
 		en = "This song doesn't fit: skip it now and never play it again. Undo with `python -m conductor ratings --clear <title>`.",
 	},
+	visualiser = {
+		en = "Show the music visualiser",
+	},
+	visualiser_desc = {
+		en = "A strip under the kill feed: the last 30 s of music moving right to left, coloured by what the Conductor decides (song changes, layered blends, drums + bass only, resting).",
+	},
 	echo_states = {
 		en = "Show music changes in chat",
 	},

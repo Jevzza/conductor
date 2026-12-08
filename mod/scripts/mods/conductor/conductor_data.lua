@@ -162,6 +162,12 @@ return {
 				default_value   = {},
 			},
 			{
+				setting_id    = "visualiser",
+				tooltip       = "visualiser_desc",
+				type          = "checkbox",
+				default_value = true,
+			},
+			{
 				setting_id    = "echo_states",
 				tooltip       = "echo_states_desc",
 				type          = "checkbox",
