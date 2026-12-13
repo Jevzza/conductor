@@ -215,6 +215,7 @@ def build_mod():
     os.makedirs(rt, exist_ok=True)
     for f in ("requirements.lock", "requirements.top.txt"):
         shutil.copy2(os.path.join(PACK, "runtime", f), rt)
+    shutil.copy2(os.path.join(EXTRA, "sitecustomize.py"), os.path.join(rt, "python"))     # never the player's own packages
 
 
 STANDALONE_CMD = r"""@echo off

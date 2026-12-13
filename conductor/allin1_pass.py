@@ -29,11 +29,13 @@ def main(folder: str) -> None:
     if not files:
         return                                  # nothing new: skip importing / loading All-In-One
     import allin1
+    import torch
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
     for i, p in enumerate(files, 1):
         t = time.time()
         try:
             allin1.analyze(p, out_dir=os.path.join(BASE, "json"), demix_dir=os.path.join(BASE, "demix"),
-                           spec_dir=os.path.join(BASE, "spec"), device="cuda", multiprocess=False,
+                           spec_dir=os.path.join(BASE, "spec"), device=dev, multiprocess=False,
                            keep_byproducts=True)          # stems_pass reuses the stems, then deletes them
             print(f"[{i}/{len(files)}] {time.time() - t:5.1f}s {os.path.basename(p)}", flush=True)
         except Exception as e:

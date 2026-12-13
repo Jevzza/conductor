@@ -75,7 +75,8 @@ def torch_flavour() -> str:
 
 def _lock_hash() -> str:
     h = hashlib.md5(open(LOCK_FILE, "rb").read()).hexdigest() if LOCK_FILE and os.path.exists(LOCK_FILE) else ""
-    return h + ("|" + torch_flavour() if LINUX and h else "")
+    # "own": before 0.5.1 packages could come from the player's own Python: one more pass puts them in ours
+    return h + ("|" + torch_flavour() if LINUX and h else "|own" if h else "")
 
 
 def _installed() -> bool:

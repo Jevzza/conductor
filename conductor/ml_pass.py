@@ -39,8 +39,9 @@ def main(folder: str, force: bool = False) -> None:
     files = scan(folder)
     if not force and all(os.path.exists(ml_path(p)) for p in files):
         return                                  # every song already done: don't load the models at all
-    a2b = Audio2Beats(checkpoint_path="final0", device="cuda", dbn=False)
-    model = get_model("htdemucs").cuda().eval()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"      # AMD on Windows, no card: slow, but it works
+    a2b = Audio2Beats(checkpoint_path="final0", device=dev, dbn=False)
+    model = get_model("htdemucs").to(dev).eval()
     sr = model.samplerate
     for i, path in enumerate(files, 1):
         out = ml_path(path)
@@ -52,11 +53,11 @@ def main(folder: str, force: bool = False) -> None:
         if y.shape[0] == 1:
             y = np.vstack([y, y])
         beats, downs = a2b(y.T.copy(), sr)
-        wav = torch.tensor(y[:2], dtype=torch.float32)[None].cuda()
+        wav = torch.tensor(y[:2], dtype=torch.float32)[None].to(dev)
         ref = wav.mean(1)
         mu, sd = ref.mean(), ref.std()
         with torch.no_grad():
-            stems = apply_model(model, (wav - mu) / sd, device="cuda", split=True, overlap=0.25)[0]
+            stems = apply_model(model, (wav - mu) / sd, device=dev, split=True, overlap=0.25)[0]
         stems = stems * sd + mu
         try:                                    # share the split with All-In-One + stems_pass (one Demucs run)
             import soundfile as sf
@@ -85,7 +86,8 @@ def main(folder: str, force: bool = False) -> None:
             json.dump(data, f)
         print(f"[{i}/{len(files)}] {time.time() - t0:4.1f}s  {os.path.basename(path)}", flush=True)
         del wav, stems
-        torch.cuda.empty_cache()
+        if dev == "cuda":
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,8 @@ ADD MUSIC
 REQUIREMENTS
   - Windows 10/11, 64-bit
   - NVIDIA GPU (GTX 16 series, RTX 20 series or newer) to process new songs in reasonable time.
+    AMD works too: on Windows songs are processed on the CPU (several minutes each), on Linux an
+    RX 7000/9000 does it. The neural net needs NVIDIA.
     Playing songs that are already processed works on any PC.
   - For the neural net that chooses the music in missions: such a card with 8 GB or more. It switches
     itself on; on any other PC the rule-based director plays.
@@ -45,6 +47,8 @@ LINUX (Steam + Proton)
        "<your Darktide folder>/mods/conductor/linux/launch.sh" %command%
      e.g. "/home/you/.local/share/Steam/steamapps/common/Warhammer 40,000 DARKTIDE/mods/conductor/linux/launch.sh" %command%
      (after the first launch, mods/conductor/linux/steam_launch_option.txt holds the exact line)
+     Already have launch options? Keep them first and put Conductor's part AT THE END, not at the start:
+       <your options> "<path>/launch.sh" %command%
   5. Start the game. The first start downloads Python + PyTorch for your graphics card:
      NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm) ~4 GB, otherwise CPU-only ~1 GB.
   The launch script starts Darktide directly (skipping Fatshark's launcher): with mods on, the

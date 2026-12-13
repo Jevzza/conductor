@@ -13,6 +13,8 @@ It comes in two forms, from the same folder:
 
 - Windows 10 or 11, 64-bit.
 - An NVIDIA GPU (GeForce GTX 16 series, RTX 20 series or newer) to get new songs ready in reasonable time. Playing songs that are already processed works on any PC.
+  - **AMD on Windows:** Conductor works, but new songs are processed on the CPU, several minutes each, and the neural net stays off.
+  - **AMD on Linux:** Radeon RX 7000 / 9000 cards process songs on the card. The neural net stays off.
 - For Conductor's neural net: one of those cards with **8 GB of memory or more**. See [The neural net](#the-neural-net). Without it everything still works, with the simpler rule-based director choosing the music.
 - About 6 GB of free disk space, plus about 10 MB per song.
 - An internet connection for the first start and for adding playlists.
@@ -141,4 +143,4 @@ Delete `mods\conductor` and remove `conductor` from `mod_load_order.txt`.
 
 ### Linux (Steam + Proton)
 
-The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. Standalone is Windows-only for now.
+The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. If you already have launch options, keep them first and put Conductor's part **at the end**: `<your options> "<path>/launch.sh" %command%`. Standalone is Windows-only for now.

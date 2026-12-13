@@ -23,6 +23,12 @@ OUT = os.path.join(HERE, "cache", "stems")
 SR = 44100
 
 
+def _dev() -> str:
+    """The card when there is one PyTorch can use; else the CPU (AMD on Windows, no card): slow, but it works."""
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def _rms_db(x: np.ndarray, hop: int) -> np.ndarray:
     n = len(x) // hop
     fr = x[: n * hop].reshape(n, hop)
@@ -153,16 +159,16 @@ def main(folder: str) -> None:
             stems = {n: sf.read(os.path.join(dd, n + ".wav"), dtype="float32")[0] for n in names}   # split once, in ml_pass
         else:
             if model is None:
-                model = get_model("htdemucs").cuda().eval()
+                model = get_model("htdemucs").to(_dev()).eval()
             y, _ = librosa.load(path, sr=SR, mono=False)
             y = np.atleast_2d(y)
             if y.shape[0] == 1:
                 y = np.vstack([y, y])
-            wav = torch.tensor(y[:2], dtype=torch.float32)[None].cuda()
+            wav = torch.tensor(y[:2], dtype=torch.float32)[None].to(_dev())
             ref = wav.mean(1)
             mu, sd = ref.mean(), ref.std()
             with torch.no_grad():
-                st = apply_model(model, (wav - mu) / sd, device="cuda", split=True, overlap=0.25)[0]
+                st = apply_model(model, (wav - mu) / sd, device=_dev(), split=True, overlap=0.25)[0]
             st = (st * sd + mu).cpu().numpy()
             stems = {name: st[k].T for k, name in enumerate(model.sources)}      # (n, 2) each
         rhythm = stems["drums"] + stems["bass"]
@@ -190,7 +196,7 @@ def backfill_drums(paths: list[str]) -> None:
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
     from .analysis import cache_key
-    model = get_model("htdemucs").cuda().eval()
+    model = get_model("htdemucs").to(_dev()).eval()
     todo = [p for p in paths if not os.path.exists(os.path.join(OUT, cache_key(p) + "_drums.flac"))]
     t00 = time.time()
     for i, path in enumerate(todo, 1):
@@ -199,11 +205,11 @@ def backfill_drums(paths: list[str]) -> None:
         y = np.atleast_2d(y)
         if y.shape[0] == 1:
             y = np.vstack([y, y])
-        wav = torch.tensor(y[:2], dtype=torch.float32)[None].cuda()
+        wav = torch.tensor(y[:2], dtype=torch.float32)[None].to(_dev())
         ref = wav.mean(1)
         mu, sd = ref.mean(), ref.std()
         with torch.no_grad():
-            st = apply_model(model, (wav - mu) / sd, device="cuda", split=True, overlap=0.25)[0]
+            st = apply_model(model, (wav - mu) / sd, device=_dev(), split=True, overlap=0.25)[0]
         st = (st * sd + mu).cpu().numpy()
         drums = st[model.sources.index("drums")].T
         _flac(os.path.join(OUT, cache_key(path) + "_drums.flac"), drums)
