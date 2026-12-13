@@ -19,8 +19,7 @@ import os
 import subprocess
 import sys
 import time
-from multiprocessing import get_context
-Pool = get_context("spawn").Pool   # 2026-11-24: fork hung on Linux (threads + fork)
+from . import jitcache              # worker processes (spawned: fork hung on Linux)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENV_PY = os.path.join(HERE, ".venv-ml", "Scripts", "python.exe")
@@ -104,21 +103,19 @@ def ingest(folder: str, spotify: str | None = None, name: str | None = None, pro
         _log(f"{len(files)} songs in {folder}")
         register(name or os.path.basename(os.path.normpath(folder)), folder)
         _log("step 1/4: analysis")
-        with Pool(procs) as pool:
-            for i, r in enumerate(pool.imap_unordered(_analyze, files), 1):
-                prog("analysis", i, len(files), f"analysing {i}/{len(files)}")
-                if r != "ok":
-                    _log(r)
+        for i, r in enumerate(jitcache.each(_analyze, files, procs), 1):
+            prog("analysis", i, len(files), f"analysing {i}/{len(files)}")
+            if r != "ok":
+                _log(r)
         for i, (step, mod) in enumerate((("2/4: beats + stems (GPU)", "conductor.ml_pass"), ("3/4: sections (GPU)", "conductor.allin1_pass"))):
             _log("step " + step)
             lab = ("beats + stems (GPU)", "song sections (GPU)")[i]
             _gpu_pass(mod, folder, lab, len(files), lambda f, text, i=i: prog("gpu", i + f, 3, text))
         _log("step 4/4: merge + loops/hits/jump points + sound fingerprints")
-        with Pool(procs) as pool:
-            for i, r in enumerate(pool.imap_unordered(_analyze, files), 1):
-                prog("merge", i, 2 * len(files), f"jump points {i}/{len(files)}")
-                if r != "ok":
-                    _log(r)
+        for i, r in enumerate(jitcache.each(_analyze, files, procs), 1):
+            prog("merge", i, 2 * len(files), f"jump points {i}/{len(files)}")
+            if r != "ok":
+                _log(r)
         from .sound_pass import main as sound_main
         sound_main([folder])
         _log("stems + call-outs (GPU)")

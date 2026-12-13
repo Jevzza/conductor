@@ -240,9 +240,9 @@ def prep(folder: str) -> dict:
                 and not os.path.exists(os.path.join(hooks.CACHE, j["key"] + ".json"))]
         pool, wait = None, {}
         if find:
-            from multiprocessing import get_context
-            pool = get_context("spawn").Pool(min(HOOK_PROCS, len(find)))
-            wait = {key: pool.apply_async(_find_hooks, (tracks[key],)) for key in find}
+            from .. import jitcache
+            pool = jitcache.pool(min(HOOK_PROCS, len(find)))
+            wait = {key: pool.submit(_find_hooks, tracks[key]) for key in find}
         mel, ev = seam._melspec(), {}
         os.makedirs(MEL_DIR, exist_ok=True)
         try:
@@ -256,7 +256,7 @@ def prep(folder: str) -> dict:
                             raise ValueError("not in the library")
                         if key in wait:
                             try:
-                                wait[key].get(timeout=600)
+                                wait[key].result(timeout=600)
                             except Exception as e:          # no hooks: the net's blends do without
                                 print(f"hooks: {j['title']}: {e!r}"[:200], file=sys.stderr, flush=True)
                         st = struct_entry(tracks[key], key)
@@ -282,7 +282,7 @@ def prep(folder: str) -> dict:
                     ev = {}
         finally:
             if pool is not None:
-                pool.terminate()
+                pool.shutdown(wait=False, cancel_futures=True)
             if ev:
                 merge(SE.OUT, ev)
             if changed:

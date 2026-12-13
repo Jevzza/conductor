@@ -11,8 +11,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from multiprocessing import get_context
-Pool = get_context("spawn").Pool   # 2026-11-24: fork hung on Linux (threads + fork)
 
 import numpy as np
 
@@ -73,8 +71,8 @@ def work(path: str) -> str:
 def main(folders: list[str]) -> None:
     from .library import scan
     files = [p for fo in folders for p in scan(fo)]
-    with Pool(10) as pool:
-        res = list(pool.imap_unordered(work, files))
+    from . import jitcache
+    res = list(jitcache.each(work, files, 10))
     print(len(res), "songs;", [r for r in res if r != "ok"][:5])
 
 

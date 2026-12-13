@@ -34,6 +34,7 @@ def _env() -> None:
     os.environ.setdefault("CONDUCTOR_HOME", HOME)
     os.environ.setdefault("HF_HOME", os.path.join(HOME, "hf"))
     os.environ.setdefault("TORCH_HOME", os.path.join(HOME, "torch"))
+    os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(HOME, "cache", "numba_app"))   # see jitcache.py
     os.environ["PYTHONIOENCODING"] = "utf-8"
     if RUNTIME and LINUX:
         os.environ["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), os.environ.get("PATH", "")])

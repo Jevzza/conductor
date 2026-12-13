@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from multiprocessing import get_context
 
 import numpy as np
 
@@ -163,12 +162,12 @@ def calm_lean(path: str) -> bool | None:
 def main(folders: list[str], procs: int = 6) -> None:
     from .library import scan
     files = [p for fo in folders for p in scan(fo)]
-    with get_context("spawn").Pool(procs) as pool:
-        res = []
-        for i, r in enumerate(pool.imap_unordered(work, files), 1):
-            res.append(r)
-            if i % 25 == 0 or i == len(files):
-                print(f"style {i}/{len(files)}", flush=True)
+    from . import jitcache
+    res = []
+    for i, r in enumerate(jitcache.each(work, files, procs), 1):
+        res.append(r)
+        if i % 25 == 0 or i == len(files):
+            print(f"style {i}/{len(files)}", flush=True)
     print(sum(r == "ok" for r in res), "new;", [r for r in res if r.startswith("FAIL")][:5])
 
 

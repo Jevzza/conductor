@@ -158,12 +158,10 @@ def _warm_one(args) -> str:
 def warm(library, cache_dir: str, procs: int = 8, progress=lambda i, n: None) -> None:
     """Fill the tempo cache for a whole library in parallel (ingest does this, so the app's
     playlist switch never computes it - 40 songs took 98 s serially on the app's main loop)."""
-    from multiprocessing import get_context
-    Pool = get_context("spawn").Pool   # 2026-11-24: fork hung on Linux (threads + fork)
+    from . import jitcache
     todo = [t for t in library.tracks]
-    with Pool(procs) as pool:
-        for i, _ in enumerate(pool.imap_unordered(_warm_one, [(t, cache_dir) for t in todo]), 1):
-            progress(i, len(todo))
+    for i, _ in enumerate(jitcache.each(_warm_one, [(t, cache_dir) for t in todo], procs), 1):
+        progress(i, len(todo))
 
 
 def period_at(track, t: float) -> float:
