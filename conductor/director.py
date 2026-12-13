@@ -384,7 +384,9 @@ class Director:
             back = self._best(intent, 0, only=self.track, need_mode=intent.mode)
             if back:
                 return self._commit(self.track, back[1].start, t.energy_fade, 0.0, "song-end:jump", now)
-        if position >= self.track.duration - t.end_margin:
+        # menus / hub: early enough for a whole 8-bar blend (StateDirector sets calm_end_margin)
+        margin = t.end_margin if intent.dynamic else max(t.end_margin, getattr(self, "calm_end_margin", 0.0))
+        if position >= self.track.duration - margin:
             hit = self._best(intent, 0, exclude=self.track)
             if hit:
                 return self._commit(hit[0], hit[1].start if intent.dynamic else 0.0, t.end_margin - 1, 0.0,

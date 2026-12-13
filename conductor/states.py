@@ -284,7 +284,12 @@ class StateDirector:
         if st is None or L.track is None or position is None:
             self.state = None
             self._roster_maybe(intent, now)
-            return L.tick(intent, now, position)
+            if now < getattr(self, "_calm_until", -1e9) and not L._skip_requested:
+                return None                        # a long blend on a menu / loading screen plays out first
+            old = L.track
+            L.calm_end_margin = self.CALM_END_MARGIN
+            cue = L.tick(intent, now, position)
+            return self._long_blend(cue, old, position, now, intent)
         L._now, L._position, L._intent = now, position, intent
         self._feel_crowd(intent, now)
         if st in ("fight", "horde", "boss"):
@@ -303,7 +308,8 @@ class StateDirector:
             self._fought = False
             keep = self._serves(L.track, st) and not self._skip_was      # user 2026-11-22: lobby song carries into the mission
             song = L.track if keep else self._choose_song(st, exclude=L.track)
-            return self._enter(st, intent, now, position, force_song=song, why="st:mission")
+            old = L.track
+            return self._drop_in(self._enter(st, intent, now, position, force_song=song, why="st:mission"), old, st, position, now, intent)
         L.scene, L.family = intent.scene, intent.family
         # a fight starting doesn't wait for a calm part to play out, nor for the rest of a long blend INTO calm (7 of the 16
         # real fight reactions in the replay were stuck behind one, ~10 s): it cuts in on a bar once the blend is heard
@@ -312,7 +318,8 @@ class StateDirector:
             if not (st == "horde" and now >= getattr(self, "_hold_strong_until", 0.0)):
                 return None                # the part we just went to gets to play (a breakdown plays out)
         if self.state is None:
-            return self._enter(st, intent, now, position, why="st:mission")
+            old = L.track
+            return self._drop_in(self._enter(st, intent, now, position, why="st:mission"), old, st, position, now, intent)
         if st != self.state:
             if self._cand is None or self._cand[0] != st:
                 self._cand = (st, now)
@@ -1029,6 +1036,69 @@ class StateDirector:
         print(f"    ▶ LAYERED {join_name(style)}: starts on the bar at {at:.1f}s, lands {B.title[:30]} @{t_land:.0f}s "
               f"{blend:.1f}s later", flush=True)
         return B, float(t_in), float(at), route, None
+
+    # 2026-12-12 (user: "changing menu or level screens we don't do a long blend"): the hub, menus and loading screens
+    # kept the first director's 2 s fades, one-beat fades and punches. Its choice of song stays; HOW it gets there is
+    # now the mission's own layered blend.
+    CALM_END_MARGIN = 28.0             # start leaving a song this long before it ends: lead-in + 8 bars
+    CALM_FADE = 8.0                    # nothing better possible: a plain fade, but a long one
+
+    def _drop_in(self, cue, old, st, pos, now, intent):
+        """Loading screen -> mission with nobody around: the same long blend (it got 1-4 s joins)."""
+        r = (cue.route or {}) if cue is not None else {}
+        if st != "calm" or r.get("layered") or getattr(intent, "building", False):
+            return cue
+        up = self._long_blend(cue, old, pos, now, intent)
+        return cue if up is not None and up.route is None and (r.get("dur") or 0.0) >= 4.0 else up
+
+    def _long_blend(self, cue, old, pos, now, intent):
+        if (cue is None or cue.action != "play" or old is None or pos is None or cue.style == "seam"
+                or (intent.dynamic and intent.urgent)):     # a boss flag left over after "Victory" is not urgent
+            return cue                             # nothing to blend from, or a jump between near-identical bars
+        import dataclasses
+        L, B = self.legacy, cue.track
+        try:
+            if getattr(self, "_by_lib", None) is not L.lib:
+                self._by, self._by_lib = {t.title: t for t in L.lib.tracks}, L.lib
+            self._by.setdefault(old.title, old)
+            self._by[B.title] = B
+            self._rising, self._plan_st = False, "calm"
+            # the run-in needs music before the landing: land on the chosen spot, else up to 8 bars after it, so the
+            # blend itself starts there (a song picked from its very beginning has nothing in front of it)
+            lands = [float(cue.start)]
+            for bars in (8, 4):
+                db = [b for b in (B.downbeats or B.beats[::4]) if b > cue.start + 0.1]
+                if len(db) > bars:
+                    lands.append(float(db[bars]))
+            hi = intent.energy_range[1] + 0.08
+            lands = [x for i, x in enumerate(lands) if i == 0 or B.segment_at(x + 0.05).energy <= hi] or lands[:1]
+            left = old.duration - pos
+            for unlocked in (False, True):
+                for land in lands:
+                    r = {"a": old.title, "t_out": float(old.next_bar(pos + 4.0)), "b": B.title, "t_in": land,
+                         "steps": [{"b": B.title, "t_in": land, "bars": None, "style": "xfade4"}]}
+                    up = self._layered(r, old, pos, now, unlocked=unlocked)
+                    hold, self._layer_hold = getattr(self, "_layer_hold", 0.0), 0.0    # ours, not the mission's
+                    if up is None:
+                        continue
+                    _, t_in, at, route, _ = up
+                    if hold - 3.0 - now > left - 0.5:
+                        continue                   # the old song would run out under it
+                    if B is old and not intent.dynamic and abs(t_in - at) < hold - 3.0 - at + pos - now:
+                        return None                # a few seconds away in the same song: not worth a move
+                    L.last_change = max(L.last_change, hold - 3.0)     # the next calm move counts from the landing
+                    self._calm_until = hold
+                    self._busy_until = max(self._busy_until, hold)
+                    return dataclasses.replace(cue, start=t_in, at=at, delay=at - pos, fade=self.CALM_FADE, style="blend",
+                                               curve="power", fade_in=None, sync=None, route=dict(route, fallback="blend"),
+                                               reason=cue.reason + ":long")
+        except Exception as e:
+            print("long blend on a menu failed, plain fade:", repr(e)[:160], flush=True)
+        fade = max(1.0, min(self.CALM_FADE, old.duration - pos - 0.5))
+        self._calm_until = now + cue.delay + fade
+        self._busy_until = max(self._busy_until, self._calm_until)
+        return dataclasses.replace(cue, fade=max(cue.fade, fade), style="blend", curve="power", fade_in=None, route=None,
+                                   reason=cue.reason + ":fade")
 
     def _candidates(self, st, prev, now, song, start, same_only, at, rng=None):
         """Every playable way to make this change at bar `at` (the planner's pool, filtered).
