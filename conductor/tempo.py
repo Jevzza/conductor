@@ -105,8 +105,21 @@ def apply_all(library, cache_dir: str, progress=lambda m: None) -> int:
     os.makedirs(d, exist_ok=True)
     n = 0
     for t in library.tracks:
-        p = os.path.join(d, cache_key(t.path) + ".json")
+        key = cache_key(t.path)
+        p = os.path.join(d, key + ".json")
         data = None
+        try:                                               # 2026-12-12: one grid fitted to the song's drums (beatgrid.py)
+            from . import beatgrid
+            import conductor as _pkg                       # the running app only reads grids; song processing makes them
+            g = beatgrid.load(key) if getattr(_pkg, "LIVE_APP", False) else \
+                beatgrid.make(key, t.path, list(t.beats), list(getattr(t, "downbeats", []) or []))
+            if g is not None and len(g["beats"]) > 16 and len(g["bars"]) > 4:
+                t.beats, t.downbeats = list(g["beats"]), list(g["bars"])
+                t.tempo_map = True
+                n += 1
+                continue
+        except Exception as e:                             # fall back on the two-tracker mix below
+            progress(f"beat grid failed for {t.title}: {e}")
         if os.path.exists(p):
             try:
                 data = json.load(open(p, encoding="utf-8"))

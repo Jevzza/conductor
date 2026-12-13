@@ -28,15 +28,55 @@ def _status(**kw):
     os.replace(tmp, os.path.join(LIVE, "status.json"))
 
 
-def main(video_from: float = 0.0, playlist: str = "Darktide II"):
+def write_playlists():
+    """The watch page's playlist menu: [[name, songs ready]]."""
+    from . import playlists as _pls
+    rows = [[n, _pls.counts(f)[0]] for n, f in _pls.all_playlists().items()]
+    json.dump(rows, open(os.path.join(HERE, "review", "live_sim", "playlists.json"), "w", encoding="utf-8"))
+
+
+def main(video_from: float = 0.0, playlist: str = "Darktide II", rec: str | None = None, vt0: float | None = None,
+         model: str | None = None, eval_path: str | None = None, until: float | None = None, live_dir: str | None = None,
+         stream: bool = False):
+    """eval_path (2026-12-12 goal checks): the real app, silent, its own lock / events / status dir, logging what it
+    did to eval_path; stops when the recording reaches game time `until`."""
+    global LIVE, EVENTS
+    if live_dir:
+        LIVE = live_dir
+        EVENTS = os.path.join(live_dir, "events.jsonl")
+    """2026-12-11 watch page: any recording (rec), its video's game-clock zero (vt0), any net (model). Every decision
+    the net takes is traced to review/live/trace.jsonl for the page. playlist "" = the recording's own."""
     os.makedirs(LIVE, exist_ok=True)
+    trace = os.path.join(LIVE, "trace.jsonl")
+    open(trace, "w").close()
     open(EVENTS, "w").close()
     # the app saves the playlist it switches to as the user's choice; put the real one back after
     from . import app as _app, playlists as _pls
     saved = _app.load_config().get("playlist")
+    if playlist and playlist in _pls.all_playlists():       # start on the picked playlist, not switch to it mid-song
+        _pls.set_current(playlist)
+    write_playlists()
     log = open(os.path.join(LIVE, "app.log"), "w", encoding="utf-8", buffering=1)
     _status(state="starting", video_from=video_from)
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", CONDUCTOR_TRACE=trace,
+               CONDUCTOR_PLAYER_VIEW=os.path.join(LIVE, "player.json"))
+    if model:
+        env.update(CONDUCTOR_MODEL=model, CONDUCTOR_DJ_STEMS="1", CONDUCTOR_EVENTS="1", CONDUCTOR_EV="1")
+        side = os.path.splitext(model)[0] + ".env.json"        # the move list / rules this net was trained with
+        if os.path.exists(side):
+            env.update(json.load(open(side, encoding="utf-8")))
+    pcm = os.path.join(LIVE, "audio.pcm")
+    for f in (pcm, pcm + ".json"):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if stream:                                     # 2026-12-12: the sound goes to the page's browser, not the speakers here
+        env.update(CONDUCTOR_SILENT="1", CONDUCTOR_STREAM=pcm)
+    if eval_path:
+        open(eval_path, "w").close()
+        env.update(CONDUCTOR_SILENT="1", CONDUCTOR_EVAL=eval_path, CONDUCTOR_LOCK_PORT="47614",
+                   TEMP=live_dir or env.get("TEMP", ""))          # its own status / log files, not the game's
     app = subprocess.Popen([sys.executable, "-m", "conductor", "run", "--events", EVENTS, "--player", os.environ.get("CONDUCTOR_LIVE_PLAYER", "local")],
                            cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            encoding="utf-8", errors="replace")
@@ -53,7 +93,7 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II"):
         app.kill()
         return
     lines = []
-    for raw in open(REC, encoding="utf-8"):
+    for raw in open(rec or REC, encoding="utf-8"):
         try:
             ev = json.loads(raw)
         except ValueError:
@@ -64,10 +104,12 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II"):
         if ev.get("k") == "focus":
             continue
         if ev.get("k") == "volume":
-            ev.update(master=100, music=100, level=80, direction="conductor", enabled=True, playlist=playlist)
+            ev.update(master=100, music=100, level=80, direction="conductor", enabled=True)
+            if playlist:
+                ev["playlist"] = playlist
             raw = json.dumps(ev)
         lines.append((t, raw if raw.endswith("\n") else raw + "\n"))
-    t_from = VIDEO_ZERO + video_from
+    t_from = (VIDEO_ZERO if vt0 is None else vt0) + video_from
     out = open(EVENTS, "a", encoding="utf-8", buffering=1)
     k = 0
     while k < len(lines) and (lines[k][0] is None or lines[k][0] <= t_from):   # everything up to here at once
@@ -93,18 +135,21 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II"):
         out.write(json.dumps({"k": "volume", "t": t_from + time.time() - start, "master": 100, "music": 100,
                               "level": round(v * 100), "enabled": True}) + chr(10))
     volume()
-    _status(state="running", video_from=video_from, start_wall=start, pid=app.pid, playlist=playlist)
+    _status(state="running", video_from=video_from, start_wall=start, pid=app.pid, playlist=playlist, t_from=t_from,
+            model=os.path.basename(model) if model else "live")
     try:
         while k < len(lines) and app.poll() is None:
             volume()
             t, raw = lines[k]
+            if until is not None and t is not None and t > until:
+                break
             if t is not None:
                 wait = start + (t - t_from) - time.time()
                 if wait > 0:
                     time.sleep(min(wait, 0.2))
                     continue
             out.write(raw); k += 1
-        while app.poll() is None:
+        while app.poll() is None and until is None:
             volume()
             time.sleep(0.2)
     finally:
@@ -118,4 +163,10 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II"):
 
 
 if __name__ == "__main__":
-    main(float(sys.argv[1]) if len(sys.argv) > 1 else 0.0, sys.argv[2] if len(sys.argv) > 2 else "Darktide II")
+    a = sys.argv[1:]
+    if a and a[0] == "--json":                     # the watch page: {"from", "rec", "vt0", "model", "playlist"}
+        j = json.loads(a[1])
+        main(float(j.get("from", 0)), j.get("playlist", ""), j.get("rec"), j.get("vt0"), j.get("model"),
+             j.get("eval"), j.get("until"), j.get("live_dir"), bool(j.get("stream")))
+    else:
+        main(float(a[0]) if a else 0.0, a[1] if len(a) > 1 else "Darktide II")

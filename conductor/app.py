@@ -28,7 +28,75 @@ from .ratings import BAN, LIKE, NEUTRAL, Ratings
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 STATUS_PATH = os.path.join(os.environ.get("TEMP", "/tmp"), "conductor_status.txt")
-LOCK_PORT = 47613
+_EVAL = os.environ.get("CONDUCTOR_EVAL")                 # 2026-12-12: goal-check log of the real app in real time
+_eval_t = [0.0]
+_EVAL_GT: dict = {}
+
+
+def _eval_row(state, player, intent, game_t) -> None:
+    if game_t is None:
+        return
+    g = state.params.get
+    boss = int(intent == "boss" or state.states.get("music_combat") == "boss")
+    if _EVAL_GT.get("gt") != game_t:                  # game clock between events: + time since the last one
+        _EVAL_GT.update(gt=game_t, mono=time.monotonic())
+    rec = {"k": "row", "t": round(float(game_t) + time.monotonic() - _EVAL_GT["mono"], 2),
+           "foe": float(g("foe_20", 0) or 0), "kills": float(g("kills_5s", 0) or 0),
+           "top": float(getattr(player, "_mel_target", 1.0) or 0), "lay": float(getattr(player, "_layer_target", 1.0) or 0),
+           "dr": float(getattr(player, "_drums_target", 1.0) or 0), "boss": boss}
+    with open(_EVAL, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def _eval_cue(cue, director, cur, game_t) -> None:
+    if game_t is None:
+        return
+    try:
+        from .net_director import _phase_ms
+        ph = _phase_ms(cur, cue)
+    except Exception:
+        ph = None
+    song = getattr(director, "_song", (None, time.monotonic()))
+    t_ = float(game_t) + (time.monotonic() - _EVAL_GT["mono"] if _EVAL_GT.get("gt") == game_t else 0.0)
+    rec = {"k": "cue", "t": round(t_, 2), "net": bool(getattr(director, "net_active", False)),
+           "cue": cue.describe()[:160], "reason": cue.reason, "style": cue.style, "fade": cue.fade,
+           "join": (cue.route or {}).get("style"), "layered": bool((cue.route or {}).get("layered")),
+           "same_song": cur is not None and cue.track is not None and cue.track.path == cur.path,
+           "action": cue.action, "beat_phase_ms": ph, "at": cue.at, "start": cue.start,
+           "song_s": round(time.monotonic() - song[1], 1) if song and song[1] else None,
+           "song_len": round(float(cur.duration), 1) if cur is not None else None}
+    with open(_EVAL, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, default=str) + "\n")
+
+
+_VIEW = os.environ.get("CONDUCTOR_PLAYER_VIEW")       # 2026-12-11 watch page: what the player is doing, 4x a second
+_view_cues: list = []
+_view_t = [0.0]
+
+
+def _cue_view(cue, prev_track, prev_pos) -> dict:
+    r = cue.route or {}
+    return {"wall": round(time.time(), 2), "path": getattr(cue.track, "path", None), "title": getattr(cue.track, "title", None),
+            "from": getattr(prev_track, "path", None), "from_pos": None if prev_pos is None else round(float(prev_pos), 2),
+            "at": cue.at, "start": round(float(cue.start), 2), "fade": cue.fade, "delay": cue.delay, "style": cue.style,
+            "action": cue.action, "reason": cue.reason, "join": r.get("style") or r.get("name"),
+            "dur": r.get("dur"), "layered": bool(r.get("layered")),
+            "layers": [{k: l.get(k) for k in ("name", "t0", "t1", "stems") if k in l} for l in (r.get("layers") or [])
+                       if isinstance(l, dict)][:8],
+            "loop": list(cue.loop) if cue.loop else None, "layer": cue.layer}
+
+
+def _view_write(player, cues) -> None:
+    try:
+        snap = player.snapshot()
+        snap.update(wall=round(time.time(), 3), cues=cues[-40:])
+        tmp = _VIEW + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh, default=str)
+        os.replace(tmp, _VIEW)
+    except Exception:
+        pass
+LOCK_PORT = int(os.environ.get("CONDUCTOR_LOCK_PORT", "47613"))   # eval runs use their own
 
 # Vanilla-style mixing. dB below normal while something important is being said.
 DUCK_DIALOGUE_DB = -9.0     # 2026-12-01 user: -4 dB under the mission giver was too little to hear
@@ -37,7 +105,12 @@ DUCK_VOICE_DB = -8.0
 # The mod sends one "vo" event when a line starts, with no length: duck for STORY_HOLD_S after the last one.
 STORY_CATS = ("vox_", "conversations_", "npc_", "mission_giver")
 STORY_HOLD_S = 4.5
-DUCK_CINEMATIC_DB = -16.0   # cutscenes: music almost out of the way
+DUCK_CINEMATIC_DB = -16.0   # (unused since 2026-12-08: cutscenes now fade Conductor fully out)
+# 2026-12-08 user: "autodetect cutscenes and pause the conductor and let the game's music play". The mod un-mutes the
+# game's music in these states (and while its cinematic manager plays a story); the app fades fully out meanwhile.
+# "mission_briefing" is the Valkyrie LOADING screen, not a cutscene: the music plays on there (user 2026-12-12).
+CUTSCENE_STATES = ("cinematic", "cinematic_pot", "mission_intro", "victory", "defeat")
+CUTSCENE_FADE_S = 1.0
 # 2026-12-01 user: lower the music when no enemies are around. presence 0 (nobody near) .. 1 (in a fight)
 PRESENCE_MIN_DB = -5.0      # level with nobody near
 PRESENCE_TONE = 0.7         # how much of the soft high-cut with nobody near (0 = none)
@@ -73,6 +146,7 @@ DEFAULT_CONFIG = {
     "profile": os.path.join(HERE, "profiles", "darktide.json"),
     "game_process": "Darktide.exe",
     "player": "local",
+    "net_director": "auto",   # true / false, or auto: on when the net is installed and the graphics card can run it
 }
 
 
@@ -102,7 +176,7 @@ class _Log:
 
 
 RECORDINGS = os.path.join(HERE, "recordings")
-KEEP_RECORDINGS = 30
+KEEP_RECORDINGS = None    # 2026-12-08: recordings are training data for the Conductor net - keep them all
 
 
 def archive_sessions(game: str = "darktide") -> None:
@@ -123,7 +197,7 @@ def archive_sessions(game: str = "darktide") -> None:
         except OSError:
             pass
     auto = sorted(glob.glob(os.path.join(RECORDINGS, f"{game}_20*_*.jsonl")))
-    for old in auto[:-KEEP_RECORDINGS]:
+    for old in (auto[:-KEEP_RECORDINGS] if KEEP_RECORDINGS else []):
         try:
             os.remove(old)
         except OSError:
@@ -200,7 +274,7 @@ def _handle_user(ev, player, director, ratings: Ratings) -> None:
         if "spotify.com" not in url and not url.startswith("spotify:") and not addlist.is_youtube(url):
             msg = "That isn't a Spotify or YouTube Music playlist link"
         else:
-            msg = "Adding the playlist - progress shows on screen" if addlist.start(url) else "Already adding a playlist"
+            msg = "Adding the playlist - progress shows on screen" if addlist.start(url) else "Already adding a playlist - add the next one when it's done"
         print("★ " + msg, url, flush=True)
         _feedback["id"] += 1
         _feedback["text"] = msg
@@ -266,7 +340,72 @@ def _no_console_windows() -> None:
     subprocess.Popen = Popen
 
 
+def net_switches() -> dict:
+    """The rules the installed net was trained with (<model>.env.json next to it) -> environment, before anything of the
+    net is imported. Without the file nothing changes; what is already set wins."""
+    p = os.environ.get("CONDUCTOR_MODEL") or os.path.join(HERE, "models", "conductor_net.pt")
+    try:
+        with open(os.path.splitext(p)[0] + ".env.json", encoding="utf-8") as fh:
+            sw = {str(k): str(v) for k, v in json.load(fh).items() if str(k).startswith("CONDUCTOR_")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    for k, v in sw.items():
+        os.environ.setdefault(k, v)
+    return sw
+
+
+NET_MIN_MB = 7500      # the net holds ~2 GB of the card's memory during a mission, next to the game: 8 GB cards and up
+NET_MIN_CC = 7.5       # oldest chip the shipped PyTorch (cu128) runs on: GTX 16 / RTX 20
+
+
+def net_fits() -> str | None:
+    """Why the Conductor net can't run here, or None when it can. Asks the driver, not PyTorch: no import, no GPU memory."""
+    if not os.path.exists(os.environ.get("CONDUCTOR_MODEL") or os.path.join(HERE, "models", "conductor_net.pt")):
+        return "no net installed"
+    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
+        return "graphics cards hidden (CUDA_VISIBLE_DEVICES)"
+    try:
+        from importlib.metadata import version
+        if "+cpu" in version("torch") or "+rocm" in version("torch"):
+            return "PyTorch without CUDA"
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,compute_cap", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20)
+        cards = [[float(x) for x in l.split(",")] for l in out.stdout.splitlines() if l.strip()] if out.returncode == 0 else []
+    except Exception:                                    # no nvidia-smi, no torch, a driver too old to ask
+        cards = []
+    if not cards:
+        return "no NVIDIA graphics card found"
+    if not any(mb >= NET_MIN_MB and cc >= NET_MIN_CC for mb, cc in cards):
+        return "needs an NVIDIA card with 8 GB or more, GTX 16 / RTX 20 or newer"
+    return None
+
+
+def net_on(cfg: dict) -> bool:
+    """Does the Conductor net choose the music? CONDUCTOR_NET (1 / 0), else config "net_director"."""
+    if os.environ.get("CONDUCTOR_NET") in ("0", "1"):
+        return os.environ["CONDUCTOR_NET"] == "1"
+    want = cfg.get("net_director", "auto")
+    if want != "auto":
+        return bool(want)
+    why = net_fits()
+    if why:
+        print(f"♪ Conductor net: off ({why}); the state director chooses the music", flush=True)
+    return why is None
+
+
+def net_lacks(folder: str) -> bool:
+    """Was this playlist processed before the net was there? (most of its songs without the net's own data)"""
+    from .library import scan
+    from .nn import gpu_render as G
+    songs = scan(folder)
+    known = sum(1 for p in songs if G.key_for(p) or G.key_for(os.path.splitext(os.path.basename(p))[0]))
+    return known < len(songs) / 2
+
+
 def run(args) -> None:
+    net_switches()
+    import conductor as _pkg
+    _pkg.LIVE_APP = True                                 # keeps normal priority when the net loads (moments.py)
     # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
     # while the game ran); one thread is 3x faster even lightly loaded
     try:
@@ -327,6 +466,12 @@ def run(args) -> None:
     from .states import StateDirector
     director = (Director(lib, ratings=ratings) if os.environ.get("CONDUCTOR_LEGACY")
                 else StateDirector(lib, ratings=ratings))
+    # 2026-12-10 (plan M3): the Conductor net chooses the music in missions; the StateDirector everywhere else
+    net_dir = not os.environ.get("CONDUCTOR_LEGACY") and net_on(cfg)
+    if net_dir:
+        from .net_director import NetDirector
+        director = NetDirector(lib, ratings=ratings)
+        print("♪ Conductor net: on (missions)", flush=True)
     livecritic = None
     def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
         try:
@@ -355,6 +500,8 @@ def run(args) -> None:
     else:
         from .players import NullPlayer
         player = NullPlayer()
+    if hasattr(director, "net_active"):                # the net reads the game and rides the player's stems
+        director.gs, director.player = state, player
 
     tail = FileTail(args.events)
     banned = sum(1 for _, v in ratings.items() if v["rating"] == BAN)
@@ -420,13 +567,22 @@ def run(args) -> None:
             ready, total = pls.counts(folder)
         except Exception:
             return
-        if total == 0 or ready >= total or processed_try.get(folder) == total:
+        if total == 0 or processed_try.get(folder) == total or _EVAL or os.environ.get("CONDUCTOR_PLAYER_VIEW"):
             return
+        fresh = total - ready
+        if fresh <= 0:                         # an updated install: songs from before the net get its data now
+            try:
+                if not (net_dir and net_lacks(folder)):
+                    return
+            except Exception as e:
+                print("net song data check:", e)
+                return
         processed_try[folder] = total
         from . import addlist
         ok = addlist.start("local:" + folder)
         _feedback["id"] += 1
-        _feedback["text"] = (f"Processing {name}: {total - ready} new songs - progress shows on screen" if ok
+        what = f"{fresh} new songs" if fresh > 0 else "getting its songs ready for the neural net"
+        _feedback["text"] = (f"Processing {name}: {what} - progress shows on screen" if ok
                              else "Already processing a playlist - pick it again when that's done")
         print("*", _feedback["text"], flush=True)
 
@@ -437,6 +593,49 @@ def run(args) -> None:
             print("playlists.txt:", e)
 
     last_index = [time.monotonic()]
+    grown = {"seen": None, "busy": False, "lib": None}
+
+    def _load_new_songs() -> None:
+        """2026-12-12: songs added to the playlist that is playing were only heard after a restart. When an add / process
+        job has finished: the same playlist again with its new songs, built off the main loop."""
+        from . import addlist
+        try:
+            st = os.path.getmtime(addlist.PROGRESS)
+            with open(addlist.PROGRESS, encoding="utf-8") as f:
+                state_ = (f.readline().rstrip("\n").split("|") + ["", "", ""])[2]
+        except OSError:
+            return
+        if state_ == "running" or st == grown["seen"] or grown["busy"]:
+            return
+        grown["seen"], grown["busy"] = st, True
+        name, had = playing_list["name"], len(director.lib.tracks)
+
+        def work():
+            try:
+                folder = pls.all_playlists().get(name)
+                if folder and pls.counts(folder)[0] > had:
+                    new = Library.build(folder, args.cache, progress=lambda m: None, backfill=False, cached_only=True)
+                    if len(new.tracks) > had:
+                        grown["lib"] = (name, new)
+            except Exception as e:
+                print("new songs not loaded:", e, flush=True)
+            finally:
+                grown["busy"] = False
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+
+    def _take_new_songs() -> None:
+        (name, new), grown["lib"] = grown["lib"], None
+        if name != playing_list["name"] or loading["name"]:    # another playlist was picked meanwhile
+            return
+        cur = director.track                                   # the song playing plays on: same object, new neighbours
+        if cur is not None:
+            new.tracks = [cur if t.path == cur.path else t for t in new.tracks]
+        n = len(new.tracks) - len(director.lib.tracks)
+        director.lib = new
+        _feedback["id"] += 1
+        _feedback["text"] = f"{n} new song{'s' if n != 1 else ''} in {name} ({len(new.tracks)} in all)"
+        print("*", _feedback["text"], flush=True)
 
     def finish_switch() -> None:
         name, new = loading["done"].pop(0)
@@ -465,6 +664,11 @@ def run(args) -> None:
             return
         if mix["focus_muted"] or mix.get("stale"):
             player.set_trim(0.0, FOCUS_FADE_S)
+            mix["flags"] = mix["sent"] = None       # 2026-12-12: back from alt-tab nothing had "changed", so it stayed silent
+            return
+        if mix["cinematic"]:                       # cutscene: the game's own music plays, Conductor is out
+            player.set_trim(0.0, CUTSCENE_FADE_S)
+            mix["flags"] = mix["sent"] = None       # back in with a normal release when it ends
             return
         db = 0.0
         resting = bool(mix.get("rest"))
@@ -503,6 +707,9 @@ def run(args) -> None:
     import random as _random
     rest = {"mission": False, "until": 0.0, "wait": None, "last_end": -1e9, "since": 0.0}
 
+    def _on_mission() -> bool:                 # the hub reports "mission" too: no rests, no thinning out there
+        return state.states.get("music_game_state") == "mission" and state.states.get("music_zone") != "hub"
+
     def rest_start(now, max_s, why):
         mix["rest"], mix["rest_secs"] = True, REST_OUT_S
         rest.update(until=now + max_s, wait=None, since=now)
@@ -524,7 +731,7 @@ def run(args) -> None:
 
     def rest_tick(now, p):
         st = getattr(director, "state", None)
-        in_mission = state.states.get("music_game_state") == "mission"
+        in_mission = _on_mission()
         event = state.states.get("music_objective") not in (None, "None", "none")
         if not in_mission:
             rest["mission"] = False
@@ -567,6 +774,8 @@ def run(args) -> None:
         """Micro-lulls inside a fight: strip to drums + bass when you've cleared the crowd, build back as it returns."""
         if not hasattr(player, "set_melody") or not cfg.get("micro_lulls", True):
             return
+        if getattr(director, "net_active", False):    # the net's stem head rides the stems itself
+            return
         g = state.params.get
         f20 = g("foe_20")
         if not isinstance(f20, (int, float)):
@@ -595,7 +804,7 @@ def run(args) -> None:
 
     def presence() -> float:
         """0 = no enemies anywhere near, 1 = in the thick of it (mission only; elsewhere 1 = untouched)."""
-        if state.states.get("music_game_state") != "mission":
+        if not _on_mission():
             return 1.0
         g = state.params.get
         cl = lambda x: max(0.0, min(1.0, x))
@@ -674,6 +883,8 @@ def run(args) -> None:
                     if hasattr(player, "volume") and abs(getattr(player, "volume") - level) > 1e-3:
                         player.volume = level
                         print(f"volume → {level:.2f} (master {d.get('master')}, music {d.get('music')}, level {d.get('level')})")
+                elif ev.kind == "cutscene":           # the mod's cinematic-manager check (mid-mission stories)
+                    mix["cutscene_mod"] = bool(ev.data.get("on"))
                 elif ev.kind == "vo":
                     if not catching_up and str(ev.data.get("category", "")).startswith(STORY_CATS):
                         mix["story_until"] = now + STORY_HOLD_S
@@ -693,6 +904,10 @@ def run(args) -> None:
                 last_index[0] = now
                 import threading
                 threading.Thread(target=_safe_index, daemon=True).start()
+                if not _on_mission():              # reading a big playlist costs frames: between missions
+                    _load_new_songs()
+            if grown["lib"] is not None:
+                _take_new_songs()
             while loading["done"]:
                 finish_switch()
                 last_status = 0.0
@@ -702,7 +917,7 @@ def run(args) -> None:
                     mix[k] = False
                     mix[k + "_off"] = None
                     apply_mix()
-            cine = state.states.get("music_game_state") == "cinematic"
+            cine = state.states.get("music_game_state") in CUTSCENE_STATES or bool(mix.get("cutscene_mod"))
             p_now = presence()
             p_now = p_now if p_now > mix["presence"] else max(p_now, mix["presence"] - 0.01)   # ease down over ~10 s, not flicker
             story_end = mix["story_until"] and now >= mix["story_until"]
@@ -782,13 +997,23 @@ def run(args) -> None:
             cue = director.tick(intent, now, prev_pos)
             if cue:
                 feed.cue(cue)
+                if _EVAL:
+                    _eval_cue(cue, director, player.now_playing(), last_game_t)
                 player.play(cue)
+                if _VIEW:
+                    _view_cues.append(_cue_view(cue, prev_track, prev_pos))
                 try:
                     from . import changelog
                     changelog.record(cue, prev_track, prev_pos, last_game_t, getattr(director, "state", None),
                                      prev_state=state_before)
                 except Exception as e:
                     print("change log failed:", e)
+            if _EVAL and now - _eval_t[0] >= 0.1:
+                _eval_t[0] = now
+                _eval_row(state, player, intent, last_game_t)
+            if _VIEW and hasattr(player, "snapshot") and time.time() - _view_t[0] >= 0.25:
+                _view_t[0] = time.time()
+                _view_write(player, _view_cues)
             time.sleep(0.1)
     except KeyboardInterrupt:
         pass

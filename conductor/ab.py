@@ -917,7 +917,9 @@ def _gen_sample(rng, tm: bool, bars: int | None = None) -> str:
     loud = int(rng.random() < 0.5)               # ...and teases at full level, solo and on the beat
     # 2026-11-30: long blends bring B in through the whole blend, not in the last bar: most new
     # recipes ramp B up or tease it in bursts; 1 in 4 keeps the old switch-on shape so the model can compare
-    ramp = rng.choices((0, 1, 2, 3) if tm else (0, 1, 2), (0.25, 0.3, 0.25, 0.2) if tm else (0.25, 0.35, 0.4))[0]
+    # 2026-12-12 user: "micro ducking ... muting the channels and unmuting them for like a quarter of a bar ... doesn't
+    # follow our bar rule": that was the 1-2 beat teasers (ramp 2 / 3). No new blend uses them.
+    ramp = rng.choices((0, 1), (0.4, 0.6))[0]
     return routes.gen_name({"L": L, "a": a, "b": b, "fade": fade, "hook": hook, "loud": loud,
                             "trail": int(rng.random() < 0.4), "ramp": ramp})
 

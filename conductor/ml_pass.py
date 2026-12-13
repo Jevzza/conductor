@@ -36,10 +36,12 @@ def main(folder: str, force: bool = False) -> None:
     from .library import scan
 
     os.makedirs(ML_DIR, exist_ok=True)
+    files = scan(folder)
+    if not force and all(os.path.exists(ml_path(p)) for p in files):
+        return                                  # every song already done: don't load the models at all
     a2b = Audio2Beats(checkpoint_path="final0", device="cuda", dbn=False)
     model = get_model("htdemucs").cuda().eval()
     sr = model.samplerate
-    files = scan(folder)
     for i, path in enumerate(files, 1):
         out = ml_path(path)
         if os.path.exists(out) and not force:

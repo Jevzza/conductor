@@ -129,6 +129,7 @@ mod:hook_safe("WwiseGameSyncManager", "_set_state", function(_self, group_name, 
 	if _last_state[group_name] == new_state then return end
 	_last_state[group_name] = new_state
 	emit("state", { group = group_name, value = new_state })
+	if group_name == "music_game_state" and mod._apply_mute then pcall(mod._apply_mute) end   -- cutscene in/out now, not next second
 end)
 
 mod:hook_safe("WwiseWorld", "set_global_parameter", function(_wwise_world, name, value)
@@ -634,6 +635,10 @@ local function check_feedback()
 		_feedback_seen = id
 		if text and text ~= "" then
 			mod:echo("[Conductor] " .. text)
+			if mod._link_at and text:find("^Already") then     -- a link was refused: say so where it can be seen
+				mod._link_at, mod._link_sent, mod.addlist = nil, nil, nil
+				mod:notify("Conductor: " .. text)
+			end
 		end
 		_feedback_watch = 0
 	end
@@ -934,8 +939,23 @@ local _last_volume = nil
 local _app_timer = 0
 local _launched_at = nil
 
+-- 2026-12-08: cutscenes play the game's own score - Conductor steps aside (the app fades out on the same states).
+-- mission_briefing is the Valkyrie LOADING screen, not a cutscene: Conductor keeps playing there (user 2026-12-12).
+local CUTSCENE_STATES = { cinematic = true, cinematic_pot = true, mission_intro = true, victory = true, defeat = true }
+local _cutscene = false
+local function in_cutscene()
+	if CUTSCENE_STATES[_last_state.music_game_state or ""] then return true end
+	if _last_state.music_game_state == "mission_briefing" then return false end   -- whatever the cinematic manager says
+	local cm = Managers and Managers.state and Managers.state.cinematic
+	if cm and cm.is_playing then
+		local ok, playing = pcall(cm.is_playing, cm)
+		if ok and playing then return true end
+	end
+	return false
+end
+
 local function should_mute()
-	return mod:is_enabled() and mod:get("mute_game_music") and _alive and not mod._app_idle
+	return mod:is_enabled() and mod:get("mute_game_music") and _alive and not mod._app_idle and not _cutscene
 end
 
 -- Darktide applies the music slider with Wwise.set_parameter("options_music_slider", v).
@@ -951,6 +971,11 @@ mod:hook("Wwise", "set_parameter", function(func, name, value, ...)
 end)
 
 local function apply_mute()
+	local c = in_cutscene()
+	if c ~= _cutscene then
+		_cutscene = c
+		emit("cutscene", { on = c })
+	end
 	local want = should_mute()
 	if want == _muted then return end
 	_muted = want
@@ -992,6 +1017,7 @@ local function app_tick(dt)
 end
 
 mod.app_tick = app_tick
+mod._apply_mute = apply_mute
 
 -- ─── Vanilla-style mixing: background mute + ducking ─────────────────────────
 -- Background: the game's BackgroundMute sets the Wwise state options_mute_all = "true" when
@@ -1057,40 +1083,163 @@ local ADDLIST_PATH = temp_dir .. "\\conductor_addlist.txt"
 mod.addlist = nil          -- { frac, text, state, name, shown_until } for the HUD bar
 local _addlist_key, _addlist_timer = nil, 0
 
+-- 2026-12-12 user: "pressing enter does not have any sort of response". Chat and the HUD bar aren't drawn while the mod
+-- options are open, so every step is a pop-up, and the bar is drawn on the options page itself.
+local LINK_FIELDS = { add_playlist = true, add_youtube = true }
+local ANSWER_WAIT = 15     -- s without a word from the app after sending a link
+
+local function say(text)
+	mod:notify("Conductor: " .. text)
+end
+
+local function show_job(frac, text, state, name, seconds)
+	local t = now_unix() or 0
+	mod.addlist = { frac = frac, text = text, state = state, name = name or "",
+		shown_until = state == "running" and math.huge or t + (seconds or 10) }
+end
+
+mod._link_at = nil         -- when a link was sent that the app hasn't reacted to yet
+
 local function addlist_tick(dt)
 	_addlist_timer = _addlist_timer + dt
-	if _addlist_timer < 1 then return end
+	if _addlist_timer < 0.5 then return end
 	_addlist_timer = 0
 	if not _io then return end
 	local f = _io.open(ADDLIST_PATH, "r")
-	if not f then return end
-	local line = f:read("*l")
-	f:close()
-	if not line or line == _addlist_key then return end
+	local line = f and f:read("*l")
+	if f then f:close() end
+	if not line or line == _addlist_key then
+		if mod._link_at and (now_unix() or 0) - mod._link_at > ANSWER_WAIT then
+			mod._link_at = nil
+			show_job(0, "the music app didn't answer - try again in a moment", "error")
+			say("the music app didn't answer. Try adding the playlist again in a moment.")
+		end
+		return
+	end
 	local first = _addlist_key == nil
 	_addlist_key = line
 	local frac, text, state, name = line:match("^([%d%.]+)|(.-)|(%a+)|(.*)$")
 	if not frac then return end
 	if first and state ~= "running" then return end     -- an old finished run: don't replay it
-	local t = now_unix() or 0
-	mod.addlist = { frac = tonumber(frac) or 0, text = text, state = state, name = name,
-		shown_until = state == "running" and math.huge or t + 10 }
-	if state == "running" and not mod._job_running then
-		mod:echo("[Conductor] " .. text)
-	end
+	mod._link_at = nil
+	local was_running = mod._job_running
 	mod._job_running = state == "running"
+	show_job(tonumber(frac) or 0, text, state, name)
+	if state == "running" then
+		if not was_running and not mod._link_sent then say(text) end     -- a job that didn't start from the link box
+		return
+	end
+	mod._link_sent = nil
 	if state == "done" and name ~= "" then
-		mod:echo("[Conductor] " .. text .. " - switching to it")
+		say(text .. ". Switching to it now.")
 		refresh_playlist_options()
 		mod:set("playlist", name, false)
 		send_volume(true)
 		if mod.watch_feedback then mod.watch_feedback(6.0) end
-	elseif state == "error" or state == "done" then
-		mod:echo("[Conductor] " .. text)
+	else
+		say(text)
 	end
 end
 mod.addlist_tick = addlist_tick
 mod.now_unix = now_unix
+
+local function add_link(url)
+	local l = url:lower()
+	if not (l:find("spotify.com", 1, true) or l:find("^%s*spotify:") or l:find("youtube.com", 1, true) or l:find("youtu.be", 1, true)) then
+		show_job(0, "that isn't a Spotify or YouTube Music playlist link", "error")
+		say("that isn't a Spotify or YouTube Music playlist link.")
+		return
+	end
+	if mod._link_at then say("got that one already - it's about to start."); return end
+	if mod._job_running and mod.addlist and mod.addlist.state == "running" then
+		say(string.format("still adding %s (%d%%). Add the next one when it's done.",
+			mod.addlist.name ~= "" and mod.addlist.name or "a playlist", math.floor((mod.addlist.frac or 0) * 100)))
+		return
+	end
+	if not app_alive() then
+		show_job(0, "the music app isn't running, so nothing was added", "error")
+		say("the music app isn't running, so nothing was added. Give it a few seconds to start, or type /conductor_start in chat, then try again.")
+		return
+	end
+	emit("user", { action = "add_playlist", url = url })
+	mod._link_at, mod._link_sent = now_unix() or 0, true
+	show_job(0, "got the link - the download will begin shortly", "running")
+	if mod.watch_feedback then mod.watch_feedback(6.0) end
+	say("got it! The download will begin shortly. You can keep playing - the music switches over when it's ready.")
+end
+
+-- The bar on the mod options page, and the link boxes: emptied after Enter (DMF keeps showing the old text), with the
+-- progress as their hint text while a playlist is being added.
+local OVERLAY_W, OVERLAY_H = 760, 74
+local _overlay = nil
+local function overlay_widget()
+	if _overlay then return _overlay end
+	local UIWidget = require("scripts/managers/ui/ui_widget")
+	_overlay = UIWidget.init("conductor_addlist_overlay", UIWidget.create_definition({
+		{ pass_type = "rect", style_id = "panel", style = { vertical_alignment = "bottom", horizontal_alignment = "center",
+			size = { OVERLAY_W, OVERLAY_H }, offset = { 0, -86, 90 }, color = { 235, 12, 14, 12 } } },
+		{ pass_type = "text", value_id = "label", style_id = "label", value = "", style = {
+			font_type = "proxima_nova_bold", font_size = 20, vertical_alignment = "bottom", horizontal_alignment = "center",
+			text_vertical_alignment = "center", text_horizontal_alignment = "center",
+			size = { OVERLAY_W - 30, 40 }, offset = { 0, -114, 92 }, text_color = { 255, 226, 214, 190 } } },
+		{ pass_type = "rect", style_id = "back", style = { vertical_alignment = "bottom", horizontal_alignment = "center",
+			size = { OVERLAY_W - 40, 10 }, offset = { 0, -100, 91 }, color = { 255, 45, 48, 45 } } },
+		{ pass_type = "rect", style_id = "fill", style = { vertical_alignment = "bottom", horizontal_alignment = "center",
+			size = { 0, 10 }, offset = { 0, -100, 92 }, color = { 255, 186, 160, 90 } } },
+	}, "screen"))
+	return _overlay
+end
+
+local function job_shown()
+	local a = mod.addlist
+	if a and (a.state == "running" or (now_unix() or 0) < a.shown_until) then return a end
+end
+
+mod.draw_addlist_overlay = function(ui_renderer)
+	local a = job_shown()
+	if not a or not ui_renderer then return end
+	local w = overlay_widget()
+	local full = OVERLAY_W - 40
+	local bar = math.floor(full * math.max(0.01, math.min(1, a.frac or 0)))
+	w.content.label = "Conductor - " .. (a.text or "")
+	w.style.fill.size[1] = bar
+	w.style.fill.offset[1] = math.floor((bar - full) / 2)      -- grows from the left edge
+	w.style.fill.color = a.state == "error" and { 255, 200, 60, 50 } or a.state == "done" and { 255, 120, 190, 100 }
+		or { 255, 186, 160, 90 }
+	require("scripts/managers/ui/ui_widget").draw(w, ui_renderer)
+end
+
+mod.tidy_link_fields = function(widgets)
+	local a = job_shown()
+	for i = 1, #(widgets or {}) do
+		local c = widgets[i].content
+		local e = c and c.entry
+		if e and e.mod_name == "conductor" and LINK_FIELDS[e.setting_id or ""] and not c.is_writing then
+			if (mod:get(e.setting_id) or "") == "" and ((c.display_text or "") ~= "" or (c.input_text or "") ~= "") then
+				c.input_text, c.display_text, c.setting_value = "", "", ""
+				c._input_text, c._caret_position, c.caret_position = nil, nil, 1
+				c._input_text_first_visible_pos, c.force_caret_update = 1, true
+			end
+			c._conductor_hint = c._conductor_hint or c.placeholder_text
+			c.placeholder_text = a and a.state == "running" and
+				string.format("%d%% - %s", math.floor((a.frac or 0) * 100), a.text or "") or c._conductor_hint
+		end
+	end
+end
+
+if not mod._soft_reloading then
+	local told = false
+	local function safe(fn, ...)
+		local ok, err = pcall(fn, ...)
+		if not ok and not told then told = true; mod:info("[Conductor] options page bar: %s", tostring(err)) end
+	end
+	mod:hook_safe("DMFOptionsView", "_draw_widgets", function(self, dt, t, input_service, ui_renderer)
+		safe(mod.draw_addlist_overlay, ui_renderer)
+	end)
+	mod:hook_safe("DMFOptionsView", "update", function(self)
+		safe(mod.tidy_link_fields, self._settings_content_widgets)
+	end)
+end
 
 mod.viz_io = _io
 mod.viz_path = temp_dir .. "\\conductor_viz.txt"
@@ -1118,10 +1267,8 @@ mod.on_setting_changed = function(setting_id)
 	if setting_id == "add_playlist" or setting_id == "add_youtube" then
 		local url = mod:get(setting_id)
 		if type(url) == "string" and url:match("%S") then
-			emit("user", { action = "add_playlist", url = url })
-			mod:echo("[Conductor] Sending the playlist to the app...")
+			add_link(url)
 			mod:set(setting_id, "", false)
-			if mod.watch_feedback then mod.watch_feedback(5.0) end
 		end
 		return
 	end

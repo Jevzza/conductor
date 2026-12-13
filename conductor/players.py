@@ -7,10 +7,12 @@ NullPlayer    — prints cues and simulates position; for dry runs and replays.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import OrderedDict
 
+import os
 import numpy as np
 
 from .director import Cue
@@ -73,6 +75,8 @@ class _Deck:
         self.target = 1.0
         self.step = 1.0 / max(1, fade_frames)
         self.rhythm = None       # drums+bass stem aligned with data (vertical layering), if analysed
+        self.drums = None        # 2026-12-11: drums stem alone (DJ moves: drums out, bass + melody carry on)
+        self.dr = 1.0            # current drums level (on top of the drums+bass layer)
         self.layer = 1.0         # current drums+bass level
         self.mel = 1.0           # 2026-12-03 micro-lulls: level of everything that ISN'T drums+bass (1 = the full song)
         self.mel_target, self.mel_frames = 1.0, 22050.0
@@ -104,6 +108,22 @@ class _Deck:
         k = k[:, None]
         return chunk * (1 - k) + hp * level * k
 
+    def _eased(self, name: str, frames: int):
+        """2026-12-11 user (momentum, not instant volume): an S-curve ramp from where the level was to its target over
+        exactly the asked time. Only for moves made with ease=True (old action logs keep the linear ramp)."""
+        e = getattr(self, "_ease_" + name, None)
+        if e is None:
+            return None
+        a, b, n, k = e
+        x = np.clip((k + np.arange(1, frames + 1, dtype=np.float32)) / max(1.0, n), 0, 1)
+        v = a + (b - a) * (x * x * (3 - 2 * x))
+        k += frames
+        if k >= n:
+            setattr(self, "_ease_" + name, None)
+        else:
+            setattr(self, "_ease_" + name, (a, b, n, k))
+        return v.astype(np.float32)
+
     def render(self, frames: int) -> np.ndarray:
         chunk = self.data[self.pos:self.pos + frames]
         self.pos += frames
@@ -111,28 +131,51 @@ class _Deck:
             chunk = np.vstack([chunk, np.zeros((frames - len(chunk), 2), dtype=np.float32)])
         if self.tail:
             chunk = self._apply_tail(chunk)
+        if self.built and self.pos >= getattr(self, "built_end", 1 << 62):
+            self.built = False                          # past the built blend: the song's own audio, stems line up
         tgt = getattr(self, "layer_target", 1.0)
-        if self.rhythm is not None and (self.layer != tgt or self.layer < 1.0):
-            step = frames / max(1.0, getattr(self, "layer_frames", 44100.0))
-            new = min(tgt, self.layer + step) if tgt > self.layer else max(tgt, self.layer - step)
-            g = np.linspace(self.layer, new, frames, dtype=np.float32)[:, None]
+        if self.rhythm is not None and not self.built and (self.layer != tgt or self.layer < 1.0):
+            ev = self._eased("layer", frames)
+            if ev is not None:
+                g, new = ev[:, None], float(ev[-1])
+            else:
+                step = frames / max(1.0, getattr(self, "layer_frames", 44100.0))
+                new = min(tgt, self.layer + step) if tgt > self.layer else max(tgt, self.layer - step)
+                g = np.linspace(self.layer, new, frames, dtype=np.float32)[:, None]
             self.layer = new
             r = self.rhythm[self.pos - frames:self.pos]
             if len(r) < frames:
                 r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
             chunk = chunk - (1.0 - g) * r
         mt = self.mel_target
-        if self.built and self.pos >= getattr(self, "built_end", 1 << 62):
-            self.built = False                          # past the built blend: the song's own audio, stems line up
         if self.rhythm is not None and not self.built and (self.mel != mt or self.mel < 1.0):
-            step = frames / max(1.0, self.mel_frames)
-            new = min(mt, self.mel + step) if mt > self.mel else max(mt, self.mel - step)
-            g = np.linspace(self.mel, new, frames, dtype=np.float32)[:, None]
+            ev = self._eased("mel", frames)
+            if ev is not None:
+                g, new = ev[:, None], float(ev[-1])
+            else:
+                step = frames / max(1.0, self.mel_frames)
+                new = min(mt, self.mel + step) if mt > self.mel else max(mt, self.mel - step)
+                g = np.linspace(self.mel, new, frames, dtype=np.float32)[:, None]
             self.mel = new
             r = self.rhythm[self.pos - frames:self.pos]
             if len(r) < frames:
                 r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
             chunk = r + g * (chunk - r)                 # drums + bass carry on, the rest is ducked
+        dt = getattr(self, "dr_target", 1.0)
+        if self.drums is not None and not self.built and (self.dr != dt or self.dr < 1.0):
+            ev = self._eased("dr", frames)
+            if ev is not None:
+                g, new = ev[:, None], float(ev[-1])
+            else:
+                step = frames / max(1.0, getattr(self, "dr_frames", 2205.0))
+                new = min(dt, self.dr + step) if dt > self.dr else max(dt, self.dr - step)
+                g = np.linspace(self.dr, new, frames, dtype=np.float32)[:, None]
+            self.dr = new
+            dd = self.drums[self.pos - frames:self.pos]
+            if len(dd) < frames:
+                dd = np.vstack([dd, np.zeros((frames - len(dd), 2), dtype=np.float32)])
+            coef = 1.0 - self.mel * (1.0 - self.layer) if self.rhythm is not None else 1.0
+            chunk = chunk - (1.0 - g) * coef * dd           # the drums leave; bass and melody carry on
         direction = 1.0 if self.target > self.gain else -1.0
         ramp = self.gain + direction * self.step * np.arange(1, frames + 1, dtype=np.float32)
         ramp = np.clip(ramp, min(self.gain, self.target), max(self.gain, self.target))
@@ -253,7 +296,32 @@ class LocalPlayer(Player):
         # 2026-11-21: stutters (a few ms repeating) while joins were being built = the audio callback
         # missing its deadline (GIL held by the join/decoding threads). Bigger buffer + faster GIL handoff.
         self._stream = None
-        if stream:
+        if stream and os.environ.get("CONDUCTOR_SILENT") == "1":
+            # 2026-12-12 goal checks on the REAL app in real time, without a sound: the same audio callback, driven by
+            # a real-time clock instead of the sound card; what it plays goes nowhere.
+            import threading as _th
+
+            def _clock():
+                buf = np.zeros((2048, 2), np.float32)
+                # 2026-12-12: CONDUCTOR_STREAM = the live sound as raw 16-bit PCM, for the watch page on another computer
+                # (the review server hands it to the browser). Frame n was played at wall time t0 + n / SR.
+                pcm, sp = None, os.environ.get("CONDUCTOR_STREAM")
+                if sp:
+                    pcm = open(sp, "wb", buffering=0)
+                    with open(sp + ".tmp", "w") as f:
+                        json.dump({"t0": time.time(), "sr": self.SR}, f)
+                    os.replace(sp + ".tmp", sp + ".json")
+                t_next = time.perf_counter()
+                while not getattr(self, "_silent_stop", False):
+                    self._callback(buf, 2048, None, None)
+                    if pcm is not None:
+                        pcm.write((buf * 32767.0).astype("<i2").tobytes())
+                    t_next += 2048 / self.SR
+                    d = t_next - time.perf_counter()
+                    if d > 0:
+                        time.sleep(d)
+            _th.Thread(target=_clock, daemon=True).start()
+        elif stream:
             import sounddevice as sd
             import sys as _sys
             _sys.setswitchinterval(0.001)
@@ -485,9 +553,66 @@ class LocalPlayer(Player):
             self._stalls = [st[0] + 1, max(st[1], _ms), st[2] + (1 if _status else 0)]   # [2]: real underflows (heard)
         outdata[:] = out
 
+    def schedule_levels(self, pts: list) -> None:
+        """2026-12-12 user: mutes must sit on the bar. pts = [(song time s, melody, drums + bass, drums, fade s), ...] on the
+        playing song: applied by the audio block that reaches each time, not by the director's 0.1 s loop. If another song
+        (or blend) takes over first, every channel is open again at once."""
+        with self._lock:
+            cur = self._current
+            if cur is None or not pts:
+                return
+            tr = cur.track
+        if any(p[3] < 0.999 for p in pts):
+            self._drums_for(tr)                                  # load it here, never in the audio callback
+        with self._lock:
+            if self._current is cur:
+                pos, pts = cur.pos / self.SR, list(pts)
+                if pos - pts[0][0] > 0.05 and tr is not None:    # its bar has gone by: the whole move a bar later
+                    nb = float(tr.next_bar(pos + 0.05))
+                    if 0 < nb - pts[0][0] < 8.0:
+                        sh = nb - pts[0][0]
+                        pts = [(p[0] + sh,) + tuple(p[1:]) for p in pts]
+                left = pts[-1][0] - cur.pos / self.SR
+                self._levels = [cur, list(pts), self._frames + int((max(0.0, left) + 1.5) * self.SR)]
+
+    def open_levels(self) -> bool:
+        """Cut a DJ move short: every channel is back on the next bar line. True if there was one running or waiting."""
+        with self._lock:
+            lv, cur = getattr(self, "_levels", None), self._current
+            if lv is None or cur is None or lv[0] is not cur or cur.track is None:
+                return False
+            t = float(cur.track.next_bar(cur.pos / self.SR + 0.03))
+            if lv[1] and t < lv[1][-1][0]:
+                self._levels = [cur, [(t, 1.0, 1.0, 1.0, 0.05)], self._frames + int((t - cur.pos / self.SR + 1.5) * self.SR)]
+            return True
+
+    def _run_levels(self, frames: int) -> None:
+        """Lock held, at the start of a block."""
+        lv = getattr(self, "_levels", None)
+        if lv is None:
+            return
+        deck, pts, until = lv
+        if self._current is not deck or self._frames > until:    # taken over, or the song looped away from it
+            pts, hit = [], (0.0, 1.0, 1.0, 1.0, 0.05)
+        else:
+            hit = None
+            while pts and deck.pos / self.SR >= pts[0][0] - 0.5 * frames / self.SR:
+                hit = pts.pop(0)
+        if not pts:
+            self._levels = None
+        if hit is not None:
+            _, mel, lay, dr, sec = hit
+            if abs(mel - (getattr(self, "_mel_target", 1.0))) > 1e-3:
+                self.set_melody(mel, sec)
+            if abs(lay - (getattr(self, "_layer_target", 1.0))) > 1e-3:
+                self.set_layer(lay, sec)
+            if abs(dr - (getattr(self, "_drums_target", 1.0))) > 1e-3:
+                self.set_drums(dr, sec, load=False)              # audio callback: never reads a file
+
     def _block(self, frames: int) -> np.ndarray:
         """One block of the final output (lock held). Everything that shapes the sound happens here, in one place,
         so the offline rebuild (reconstruct.py) runs exactly this code on exactly the logged actions."""
+        self._run_levels(frames)
         mix = self._render(frames)
         mix = self._mix_oneshots(frames, mix)
         try:
@@ -512,7 +637,27 @@ class LocalPlayer(Player):
             self._act_log.block(frames, r)
         return out
 
-    def vu(self) -> float:
+    def snapshot(self) -> dict:
+        """2026-12-11 watch page: every deck that sounds right now - which song, where in it (song seconds), how loud,
+        its stem levels, and whether it is a built join (the new song with the blend baked in up to built_end)."""
+        with self._lock:
+            out = []
+            for d in self._decks:
+                if d.finished and d is not self._current:
+                    continue
+                tr = d.track
+                out.append({"path": getattr(tr, "path", None), "title": getattr(tr, "title", None),
+                            "pos": round(d.pos / self.SR, 2), "gain": round(float(d.gain), 3),
+                            "target": round(float(d.target), 3), "mel": round(float(d.mel), 3),
+                            "layer": round(float(getattr(d, "layer", 1.0)), 3), "dr": round(float(getattr(d, "dr", 1.0)), 3),
+                            "plan": getattr(d, "plan", None) if d.built else None,
+                            "built": bool(d.built), "tail": bool(d.tail), "cur": d is self._current,
+                            "built_end": round(getattr(d, "built_end", 0) / self.SR, 2) if d.built else None,
+                            "loop": [round(d.loop[0] / self.SR, 2), round(d.loop[1] / self.SR, 2)] if d.loop else None})
+            return {"decks": out, "mel_target": round(float(getattr(self, "_mel_target", 1.0)), 3),
+                    "layer_target": round(float(getattr(self, "_layer_target", 1.0)), 3)}
+
+
         """Loudest block RMS of the output since the last call (0-1)."""
         r, self._vu = getattr(self, "_vu", 0.0), 0.0
         return r
@@ -568,6 +713,13 @@ class LocalPlayer(Player):
         The callback now asks with load=False (cached copy or nothing); _start loads it beforehand."""
         if track is None:
             return None
+        plan = getattr(self, "_rhythm_plan", None)
+        if not load and plan is not None:            # offline rebuild: do exactly what the live deck did
+            has = plan.popleft() if plan else None
+            if has is False:
+                return None
+            if has is True:
+                return self._rhythm_for(track, load=True)
         key = "rhythm:" + track.path
         if key in self._cache:
             return self._cache[key]
@@ -586,25 +738,80 @@ class LocalPlayer(Player):
         self._cache[key] = r
         return r
 
-    def set_melody(self, level: float, seconds: float = 0.5) -> None:
+    def set_melody(self, level: float, seconds: float = 0.5, ease: bool = False) -> None:
         """2026-12-03 (user: react to the micro moments in a horde): duck everything but drums + bass to `level`
         over `seconds` (1.0 = the full song back). Live, on the current song; needs its rhythm stem."""
         with self._lock:
-            self._act("melody", level=level, seconds=seconds)
+            self._act("melody", level=level, seconds=seconds, **({"ease": True} if ease else {}))
             self._mel_target = level
             for d in self._decks:
                 d.mel_target, d.mel_frames = level, max(1.0, seconds * self.SR)
+                d._ease_mel = (float(d.mel), float(level), max(1.0, seconds * self.SR), 0) if ease else None
+
+    def _drums_for(self, track, load: bool = True):
+        """drums stem (cache/stems/<key>_drums.flac), loaded on the caller's thread (never the audio callback: that one
+        asks with load=False and gets the cached copy or nothing)."""
+        if track is None:
+            return None
+        key = "drums:" + track.path
+        if key in self._cache:
+            return self._cache[key]
+        if not load:
+            return None
+        try:
+            import soundfile as sf
+            from .analysis import cache_key
+            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
+                             cache_key(track.path) + "_drums.flac")
+            r = sf.read(p, dtype="float32", always_2d=True)[0] if os.path.exists(p) else None
+        except Exception:
+            r = None
+        self._cache[key] = r
+        return r
+
+    def set_drums(self, level: float, seconds: float = 0.05, ease: bool = False, load: bool = True) -> None:
+        """2026-12-11 (DJ moves): the drums alone to `level` (1.0 = back in) over `seconds`, bass + melody untouched.
+        Loads the drums stem first, outside the audio lock."""
+        cur = getattr(self, "_current", None)
+        dr = self._drums_for(cur.track, load) if cur is not None else None
+        with self._lock:
+            self._act("drums", level=level, seconds=seconds, **({"ease": True} if ease else {}))
+            self._drums_target = level
+            for d in self._decks:
+                if d is cur and d.drums is None and dr is not None and len(dr) >= len(d.data) - self.SR:
+                    d.drums = dr
+                d.dr_target, d.dr_frames = level, max(1.0, seconds * self.SR)
+                d._ease_dr = (float(d.dr), float(level), max(1.0, seconds * self.SR), 0) if ease else None
 
     def melody_ready(self) -> bool:
         d = getattr(self, "_current", None)
         return d is not None and d.rhythm is not None and not d.built
 
-    def set_layer(self, level: float, seconds: float = 0.6) -> None:
+    def set_layer(self, level: float, seconds: float = 0.6, ease: bool = False) -> None:
         with self._lock:
-            self._act("layer", level=level, seconds=seconds)
+            self._act("layer", level=level, seconds=seconds, **({"ease": True} if ease else {}))
             for d in self._decks:
                 d.layer_target, d.layer_frames = level, max(1.0, seconds * self.SR)
+                d._ease_layer = (float(d.layer), float(level), max(1.0, seconds * self.SR), 0) if ease else None
             self._layer_target = level
+
+    def _take_levels(self, deck, built: bool) -> None:
+        """Lock held: a new deck starts at the stem levels already asked for. A half-played DJ move never carries over.
+        Inside a built blend the levers wait (its audio isn't the song's own yet) and then ease in."""
+        if getattr(self, "_levels", None) is not None:
+            self._levels = None
+            self.set_melody(1.0, 0.05)
+            self.set_layer(1.0, 0.05)
+            self.set_drums(1.0, 0.05, load=False)
+        dr = self._drums_for(deck.track, load=False)
+        if dr is not None and len(dr) >= len(deck.data) - self.SR:
+            deck.drums = dr
+        deck.mel_target = getattr(self, "_mel_target", 1.0)
+        deck.layer_target = getattr(self, "_layer_target", 1.0)
+        deck.dr_target = getattr(self, "_drums_target", 1.0)
+        deck.mel_frames = deck.layer_frames = deck.dr_frames = float(self.SR)
+        if not built:
+            deck.mel, deck.layer, deck.dr = deck.mel_target, deck.layer_target, deck.dr_target
 
     def _start_now(self, cue: Cue, data, pre: int = 0):
         """Called with the lock held, exactly on the trigger sample (`pre` frames before the beat)."""
@@ -618,9 +825,11 @@ class LocalPlayer(Player):
             deck = _Deck(new, s0, 1, cue.track, curve="linear")
             deck.gain = deck.target = 1.0
             deck.rhythm = self._rhythm_for(cue.track, load=False)
+            self._act("deck_rhythm", has=deck.rhythm is not None)   # 2026-12-08: live timing decides; the rebuild follows
             deck.built = True
             deck.built_end = int(getattr(self, "_built_end", s0 + 20 * self.SR))   # after the blend: the song itself again
-            deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
+            deck.plan = getattr(self, "_built_plan", None)
+            self._take_levels(deck, True)
             for d in self._decks:
                 d.curve = "linear"
                 d.fade_out(int(0.004 * self.SR))      # it continues inside the built audio
@@ -631,7 +840,8 @@ class LocalPlayer(Player):
         if style == "sequence":
             deck = _Deck(data, int(cue.start * self.SR), int(0.02 * self.SR), cue.track, curve="power")
             deck.rhythm = self._rhythm_for(cue.track, load=False)
-            deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
+            self._act("deck_rhythm", has=deck.rhythm is not None)   # 2026-12-08: live timing decides; the rebuild follows
+            self._take_levels(deck, False)
             self._decks.append(deck)
             self._current = deck
             return
@@ -643,7 +853,8 @@ class LocalPlayer(Player):
         deck = _Deck(data, start - pre, pre if style in ("seam", "blend", "punch") else fade,
                      cue.track, curve=curve)
         deck.rhythm = self._rhythm_for(cue.track, load=False)
-        deck.mel = deck.mel_target = getattr(self, "_mel_target", 1.0)
+        self._act("deck_rhythm", has=deck.rhythm is not None)   # 2026-12-08: live timing decides; the rebuild follows
+        self._take_levels(deck, False)
         for d in self._decks:
             if style == "punch" and d is self._current:
                 d.curve = "power" if getattr(cue, "ring", False) else "tail"
@@ -680,6 +891,8 @@ class LocalPlayer(Player):
                 return None
             pre = cur.data[max(0, int((at - 2.0) * SR)):int(at * SR)].copy()
             out, seams = [pre], []
+            routes.LAST_PLAN, routes.LAST_MUTED = [], []
+            routes.register_gen(r["style"])                      # a rebuild runs in a fresh process
             tail = routes._join(out, seams, cur.data, at, data, t_new, r["dur"], r["style"], cur.track, cue.track, None)
             body = out[-1]
             s0 = int(round(t_new * SR)) - routes.LAST_SHIFT     # a tempo glide makes the blend longer/shorter
@@ -699,6 +912,15 @@ class LocalPlayer(Player):
                 e = s0 + n
                 m = min(len(wash), len(new) - e)
                 new[e:e + m] += wash[:m]
+            # 2026-12-12 watch page: what this blend really layers (the trainer's lanes: stems, hooks, signature sounds)
+            self._built_plan = None
+            if r["style"] in routes.LAYER_STYLES and routes.LAST_PLAN:
+                end = int(round(t_new * SR)) + int(routes._bars_len(cue.track, t_new, routes.LEAD_STYLES[r["style"]]) * SR)
+                self._built_plan = {"style": r["style"], "from": getattr(cur.track, "title", None), "to": getattr(cue.track, "title", None),
+                                    "same": cur.track.path == cue.track.path, "locked": bool(routes.LAST_LOCK), "t0": round(s0 / SR, 3), "t1": round(end / SR, 3),
+                                    "muted": list(routes.LAST_MUTED),
+                                    "lanes": [{"lane": p["lane"], "pts": [[round(float(x), 3), round(float(g), 2)] for x, g in p["pts"]],
+                                               "wave": [round(float(v), 2) for v in (p.get("wave") or [])][:64]} for p in routes.LAST_PLAN]}
             self._built_end = s0 + n + (len(wash) if wash is not None else 0) + int(0.5 * SR)
             return new, s0
         except Exception as e:
@@ -750,13 +972,27 @@ class LocalPlayer(Player):
                 t2 = _t.time()
         with self._lock:
             self._commit(cue, data, built, t0, t1, t2, r_)
+        self._drums_for(cue.track)                 # ready before anyone asks for a drums move (this is the start thread)
 
     def _commit(self, cue: Cue, data, built, t0=0.0, t1=0.0, t2=0.0, r_=None):
         """The switch decision, taken under the lock with whatever the build produced. Logged with the FINAL cue
         (after any late moves), so the offline rebuild replays this same code at the same sample."""
         r_ = r_ if r_ is not None else (getattr(cue, "route", None) or {})
         from . import routes as _routes
-        self._act("commit", cue=cue_json(cue), built=built is not None, stretch=getattr(self, "_last_stretch", None))
+        fp = None
+        if built is not None:                  # 2026-12-08: fingerprint of the built blend, to check the offline rebuild
+            try:
+                arr, s0 = built
+                seg = arr[s0:s0 + 20 * self.SR]
+                k = max(1, int(0.1 * self.SR))
+                m = len(seg) // k
+                fp = [round(float(v), 5) for v in np.sqrt(np.mean(np.square(seg[:m * k].reshape(m, k, -1)), axis=(1, 2)))]
+            except Exception:
+                fp = None
+        cur_ = self._current
+        self._act("commit", cue=cue_json(cue), built=built is not None, stretch=getattr(self, "_last_stretch", None),
+                  built_fp=fp, cur_track=getattr(getattr(cur_, "track", None), "path", None),
+                  cur_pos=getattr(cur_, "pos", None), cur_built=bool(getattr(cur_, "built", False)))
         if True:
             spare = ((int(cue.at * self.SR) - self._current.pos) / self.SR
                      if self._current is not None and cue.at is not None else None)

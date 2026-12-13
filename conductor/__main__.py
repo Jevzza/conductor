@@ -214,7 +214,9 @@ def main(argv=None):
         a.music, spotify=a.spotify, name=a.name))
     sa = sub.add_parser("standalone", help="no game: a web page with Calm/Tension/Fight/Horde/Boss + Pause buttons")
     sa.add_argument("--playlist"); sa.add_argument("--port", type=int, default=8770); sa.add_argument("--lan", action="store_true")
-    sa.set_defaults(fn=lambda a: __import__("conductor.standalone", fromlist=["main"]).main(a.playlist, a.port, a.lan))
+    sa.add_argument("--no-browser", action="store_true", help="don't open the page in the browser")
+    sa.set_defaults(fn=lambda a: __import__("conductor.standalone", fromlist=["main"]).main(
+        a.playlist, a.port, a.lan, browser=not a.no_browser))
     sl = sub.add_parser("spotify-link"); music(sl); sl.add_argument("--client-id"); sl.set_defaults(fn=cmd_spotify_link)
 
     args = p.parse_args(argv)

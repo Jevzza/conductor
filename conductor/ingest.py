@@ -7,6 +7,7 @@
   3. GPU pass: Beat This! beats/downbeats + Demucs stems     (ML venv)
   4. All-In-One phrase sections                               (ML venv)
   5. merge everything and re-derive loops / hits / jump points (parallel)
+     + stems, call-outs, stingers, one beat grid per song, and what the Conductor net needs (nn/song_prep.py)
   6. register the folder as a playlist in config.json and refresh playlists.txt
 
 Steps skip songs that are already done, so it can be re-run any time (e.g. after adding songs).
@@ -76,7 +77,7 @@ def _gpu_pass(module: str, folder: str, label: str, n_files: int, report) -> Non
             eta = f" - {_eta((time.time() - t0) / done * (n - done))}" if done else ""
             report(done / n, f"{label} {min(done + 1, n)}/{n}: {SUBSTEP[m.group(1)]}{eta}")
     p.wait()
-    if p.returncode != 0 or (n_files and done == 0):
+    if p.returncode != 0 or (n_files and done == 0 and tail):     # no output at all = nothing was new
         print(f"{label}: {module} exited {p.returncode} after {done} songs. Its last output:", flush=True)
         for line in tail:
             print("   ", line, flush=True)
@@ -127,6 +128,9 @@ def ingest(folder: str, spotify: str | None = None, name: str | None = None, pro
         for i, f in enumerate(files, 1):
             prog("merge", len(files) + i, 2 * len(files), f"stingers {i}/{len(files)}")
             sting_work(f)
+        _log("beat grids (GPU)")       # 2026-12-12: one per song, fitted to its drums - needs the stems above
+        _gpu_pass("conductor.beatgrid", folder, "beat grids", len(files),
+                  lambda f, text: prog("merge", 2 * len(files), 2 * len(files), text))
         _log("tempo maps")             # else the app computes them on its main loop at switch time (hung it)
         try:
             from .library import Library
@@ -136,6 +140,10 @@ def ingest(folder: str, spotify: str | None = None, name: str | None = None, pro
             tempo.warm(lib, CACHE, procs, lambda i, n: prog("merge", 2 * n, 2 * n, f"tempo maps {i}/{n}"))
         except Exception as e:
             _log(f"tempo maps: {e!r}")
+        if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nn", "song_prep.py")):   # not in the drop-in yet
+            _log("Conductor net song data (GPU)")      # 2026-12-12: without it the net doesn't know the new songs
+            _gpu_pass("conductor.nn.song_prep", folder, "getting the neural net ready (GPU)", len(files),
+                      lambda f, text: prog("net", f, 1, text))
         write_index()
         _log("done")
     finally:

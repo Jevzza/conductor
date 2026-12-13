@@ -23,6 +23,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _FITS: dict = {}
+_NEW: dict = {}
 _ENV: dict = {}
 MAX_RESID_MS = 60.0       # detector beats vs the line: loose - the line is fitted to the audio now
 MIN_SALIENCE = 1.25       # drum onsets on the beat vs half-way between
@@ -122,8 +123,26 @@ def _cache_path(track) -> str:
     return os.path.join(d, cache_key(track.path) + ".json")
 
 
+def _new(track) -> dict | None:
+    """The song's drum-fitted grid (beatgrid.py, 2026-12-12), when it has one: it replaces the per-section fits below."""
+    if track.path not in _NEW:
+        from . import beatgrid
+        try:
+            from .analysis import cache_key
+            _NEW[track.path] = beatgrid.load(cache_key(track.path))
+        except OSError:
+            _NEW[track.path] = None
+        if _NEW[track.path] is None:
+            return _NEW.pop(track.path)
+    return _NEW[track.path]
+
+
 def fits(track) -> list[dict]:
     if track.path not in _FITS:
+        g = _new(track)
+        if g is not None:
+            _FITS[track.path] = g["fits"]
+            return g["fits"]
         import json
         try:
             raw = json.load(open(_cache_path(track), encoding="utf-8"))
@@ -216,6 +235,10 @@ def period(track, t: float) -> float:
 
 def ok(track, t0: float, t1: float) -> bool:
     """Every section in [t0, t1] has a tight fitted grid, and the drums really sit on it."""
+    g = _new(track)
+    if g is not None:
+        from . import beatgrid
+        return beatgrid.steady(g, t0, t1)
     secs = [f for f in fits(track) if f["end"] > t0 and f["start"] < t1]
     covered = sum(min(f["end"], t1) - max(f["start"], t0) for f in secs)
     if not secs or covered < 0.95 * (t1 - t0):

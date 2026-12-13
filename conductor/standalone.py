@@ -1,21 +1,30 @@
 """Standalone mode (user 2026-11-26: "used for a D&D tabletop session"): no game, no telemetry. A local
 web page with one button per music state - Calm, Tension, Fight, Horde, Boss - and Pause, which fades
-the music out (Play fades it back in where it was). The same state director and blends as in game.
+the music out (Play fades it back in where it was). The Conductor net picks the music as in game, from
+made-up telemetry per button (standalone_net.py); without a GPU or a net, the state director does.
 
-    python -m conductor standalone [--playlist NAME] [--port 8770] [--lan]
+    python -m conductor standalone [--playlist NAME] [--port 8770] [--lan] [--no-browser]
 
 Open http://127.0.0.1:8770 (with --lan, any device on your network can open it, e.g. a phone/tablet
 at the table).
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
+import socket
+import socketserver
+import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from .profile import Intent
+from .standalone_page import PAGE
 
 STATES = ("calm", "build", "fight", "horde", "boss")
 LABEL = {"calm": "Calm", "build": "Tension", "fight": "Fight", "horde": "Horde", "boss": "Boss"}
@@ -48,7 +57,8 @@ def _style_name(style: str) -> str:
         return f"{m.group(1)}-bar crossfade"
     return {"punch": "Punch in (on the beat)", "blend": "Quick blend", "game": "Darktide-style change",
             "mix": "DJ mix", "dj": "DJ mix", "djverb": "DJ mix + reverb tail", "djblend": "DJ blend",
-            "seam": "Seamless jump", "echo": "Echo out", "plain": "Cut"}.get(style, style)
+            "seam": "Seamless jump", "echo": "Echo out", "plain": "Cut", "strip2": "Riser build (2 bars)",
+            "strip4": "Riser build (4 bars)", "fill1": "Drum fill in"}.get(style, style)
 
 
 def _intent(st: str) -> Intent:
@@ -72,6 +82,7 @@ class Session:
         self.playlist, self.lib, self.director = None, None, None
         self.job = None                       # a playlist being added / processed: {"frac", "text", "state", "name"}
         self._job_seen = None
+        self._net_tried = set()               # playlists already sent through once for the net's own data
         self._refresh_lists()
         try:
             cfg_cur = json.load(open(pls.CONFIG_PATH, encoding="utf-8")).get("playlist") if os.path.exists(pls.CONFIG_PATH) else None
@@ -82,12 +93,18 @@ class Session:
         self.state = "calm"
         self.paused = True                    # nothing plays until the DM presses a state (or Play)
         self.started = False
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()          # held through a decision, up to a few seconds: never by a button
+        self._gate = threading.Lock()         # paused or not + starting / stopping the sound + playing a cue: held briefly
+        self._pauses = 0                      # which pause this is: an old one's timer must not stop the sound
+        self._next = False                    # "next song" pressed, for the director's next tick
+        self._held = None                     # (cue, state, playlist) decided just before a pause
+        self.closed = False
         self.msg = "Add a playlist below to start (a Spotify or YouTube Music link)" if not self.lists else \
             "Pick a playlist below - it gets processed first" if pick is None else ""
         if pick:
             self._open(pick)
         self.change = None                    # the last change requested: what it'll look like (the page draws it)
+        self._idle = 0.0                      # s the music stood still: the net's clock stands still with it
 
     # ── buttons ──
     def set_state(self, st: str) -> None:
@@ -103,20 +120,21 @@ class Session:
             self.state = st
             self.director.forced_state = st
             self.director._hold_until = self.director._hold_strong_until = 0.0   # a press beats "let it play out"
-            if self.paused:
-                self._resume()
+            self._resume()
             self.msg = LABEL[st]
 
     def pause(self) -> None:
-        with self.lock:
+        with self._gate:
             if self.paused or not self.started:
                 return
             self.paused = True
+            self._pauses += 1
+            mine = self._pauses
             self.player.set_trim(0.0, FADE_OUT)
             def stop():
                 time.sleep(FADE_OUT + 0.3)
-                with self.lock:
-                    if self.paused:
+                with self._gate:
+                    if self.paused and self._pauses == mine:
                         try:
                             self.player._stream.stop()     # freezes the song where it is
                         except Exception:
@@ -124,30 +142,31 @@ class Session:
             threading.Thread(target=stop, daemon=True).start()
             self.msg = "Paused"
 
-    def _resume(self) -> None:
-        self.paused = False
-        try:
-            if not self.player._stream.active:
-                self.player._stream.start()
-        except Exception:
-            pass
-        self.player.set_trim(1.0, FADE_IN)
+    def _resume(self) -> bool:
+        with self._gate:
+            if not self.paused:
+                return False
+            self.paused = False
+            try:
+                if not self.player._stream.active:
+                    self.player._stream.start()
+            except Exception:
+                pass
+            self.player.set_trim(1.0, FADE_IN)
+            return True
 
     def play(self) -> None:
         if self.director is None:
             self.msg = "No songs ready yet - add or pick a playlist below"
             return
-        with self.lock:
-            if self.paused:
-                self._resume()
-                self.msg = LABEL[self.state]
+        if self._resume():
+            self.msg = LABEL[self.state]
 
     def next_song(self) -> None:
         if self.director is None:
             return
-        with self.lock:
-            self.director.skip()
-            self.msg = "Next song"
+        self._next = True
+        self.msg = "Next song"
 
     def set_volume(self, v: float) -> None:
         self.player.volume = max(0.0, min(1.0, v))
@@ -179,11 +198,15 @@ class Session:
         lib = Library.build(self.lists[name], self.cache, progress=lambda m: None, backfill=False, cached_only=True)
         if not lib.tracks:
             return False
+        new = None
+        if self.director is None:
+            from . import standalone_net
+            new = standalone_net.make(lib, self.ratings, self.player) or StateDirector(lib, ratings=self.ratings)
         with self.lock:
             self.playlist, self.lib = name, lib
             if self.director is None:
-                self.director = StateDirector(lib, ratings=self.ratings)
-                self.director.forced_state = self.state
+                new.forced_state = self.state
+                self.director = new
                 def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
                     try:
                         from . import ab as _ab, policy as _pol
@@ -198,7 +221,23 @@ class Session:
                     self.director.skip()
             if not (self.job and self.job.get("state") == "running"):
                 self.msg = f"{name}: {len(lib.tracks)} songs ready"
+        if ready >= total:
+            self._for_net(name)
         return True
+
+    def _for_net(self, name: str) -> None:
+        """A playlist processed before there was a net: get its songs ready for it, once, while they already play."""
+        if not hasattr(self.director, "give_up") or name in self._net_tried:
+            return
+        from . import addlist
+        from .app import net_lacks
+        self._net_tried.add(name)
+        try:
+            if net_lacks(self.lists[name]) and addlist.start("local:" + self.lists[name]):
+                self._want = name
+                self.msg = f"{name}: ready to play - also getting its songs ready for the neural net"
+        except Exception as e:
+            print("songs for the net:", e, flush=True)
 
     def _process(self, name: str) -> None:
         from . import addlist
@@ -306,14 +345,78 @@ class Session:
         return {"state": self.state, "paused": self.paused, "song": t.title if t else "",
                 "playlist": self.playlist, "msg": self.msg, "job": job,
                 "playlists": [{"name": n, "ready": r, "total": tt} for n, (r, tt) in self.ready.items()],
-                "volume": round(self.player.volume, 2), "change": ch}
+                "volume": round(self.player.volume, 2), "change": ch,
+                "engine": getattr(self.director, "engine", "director"), "say": getattr(self.director, "say", None)}
 
     # ── the director loop ──
+    def _decide(self, now, pos):
+        """One director tick. With the net, anything that breaks hands over to the state director underneath."""
+        d = self.director
+        if not hasattr(d, "give_up"):
+            return d.tick(_intent(self.state), now, pos)
+        try:
+            return d.tick(_intent(self.state), now - self._idle, pos)
+        except Exception:
+            print("Conductor net stopped, the state director takes over:\n" + traceback.format_exc(limit=4), flush=True)
+            d.give_up()
+            return None
+
+    def _stand_still(self, dt, moved) -> None:
+        """While paused: the net's clock only runs as far as the song does, and after two minutes the GPU is freed."""
+        self._idle += max(0.0, dt - (moved if 0 <= moved < dt + 0.5 else 0.0))
+        self._still = getattr(self, "_still", 0.0) + dt
+        if self._still >= 120.0 > self._still - dt and hasattr(self.director, "idle"):
+            with self.lock:
+                self.director.idle()
+
+    def _play(self, cue, before, pos, st, lib) -> None:
+        """A decided cue to the player - or kept for later when Pause was pressed while it was being decided."""
+        if not self.paused:
+            try:
+                self._note_cue(cue, before, pos)
+            except Exception as e:
+                print("change display:", e, flush=True)
+        with self._gate:
+            if self.paused:
+                self._held = (cue, before, st, lib)
+                return
+            self.player.play(cue)
+            self.started = True
+
+    def _after_pause(self, pos) -> bool:
+        """The kept cue, once playing again: True = played. Dropped if another button was pressed since."""
+        (cue, before, st, lib), self._held = self._held, None
+        if st == self.state and lib is self.lib and not self._next:
+            self._play(cue, before, pos, st, lib)
+            return True
+        d = getattr(self.director, "inner", self.director)           # the director thinks that cue is playing
+        d.legacy.track = self.player.now_playing() or d.legacy.track
+        d._busy_until = d._hold_until = d._hold_strong_until = 0.0
+        if hasattr(self.director, "forget"):
+            self.director.forget()
+        return False
+
+    def close(self) -> None:
+        """The app is closing: no more decisions, the net off the GPU, the sound card released."""
+        self.closed = True
+        if self.lock.acquire(timeout=10.0):
+            try:
+                if hasattr(self.director, "idle"):
+                    self.director.idle()
+            finally:
+                self.lock.release()
+        self.player.close()
+
     def run(self) -> None:
         self._t_start = time.time()
-        k = 0
-        while True:
-            now = time.monotonic()
+        k, was, at = 0, time.monotonic(), None
+        while not self.closed:
+            now, here = time.monotonic(), self.player.position()
+            if self.paused:
+                self._stand_still(now - was, (here or 0.0) - (at or 0.0))
+            else:
+                self._still = 0.0
+            was, at = now, here
             k += 1
             if k % 10 == 0:
                 try:
@@ -322,183 +425,309 @@ class Session:
                     print("job poll:", e, flush=True)
             if self.director is not None and not self.paused and not (hasattr(self.player, "busy") and self.player.busy()):
                 with self.lock:
-                    before = self.director.state
+                    if self.closed:
+                        break
                     pos = self.player.position()
-                    cue = self.director.tick(_intent(self.state), now, pos)
+                    cue = None
+                    if self._held is None or not self._after_pause(pos):
+                        if self._next:
+                            self._next = False
+                            self.director.skip()
+                        before, st = self.director.state, self.state
+                        cue = self._decide(now, pos)
                 if cue:
-                    try:
-                        self._note_cue(cue, before, pos)
-                    except Exception as e:
-                        print("change display:", e, flush=True)
-                    self.player.play(cue)
-                    self.started = True
+                    self._play(cue, before, pos, st, self.lib)
             time.sleep(0.1)
 
 
-PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Conductor</title><style>
-:root{--bg:#101114;--fg:#e8e6e1;--mute:#8a8a90;--card:#1b1c21;--line:#2c2d34}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;display:flex;justify-content:center}
-main{width:100%;max-width:560px;padding:20px 16px}
-h1{font-size:18px;margin:0 0 4px}#song{color:var(--mute);min-height:1.3em;margin-bottom:18px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-button{font:600 20px system-ui;padding:22px 10px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
-button.on{border-color:var(--c);box-shadow:0 0 0 2px var(--c) inset;background:color-mix(in srgb,var(--c) 18%,var(--card))}
-#calm{--c:#5aa9e6}#build{--c:#c9a227}#fight{--c:#e07b39}#horde{--c:#d64545}#boss{--c:#9b59d0;grid-column:span 2}
-.row{display:flex;gap:10px;margin-top:14px}.row button{flex:1;font-size:17px;padding:16px}
-#pause{--c:#888}select,input{width:100%;margin-top:14px;font-size:16px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px}
-#msg{color:var(--mute);font-size:14px;margin-top:12px;min-height:1.2em}
-.add{display:flex;gap:8px;align-items:stretch}.add input{flex:1}.add button{margin-top:14px;font-size:16px;padding:0 16px}
-#job{display:none;margin-top:12px;font-size:14px;color:var(--mute)}.bar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:#5aa9e6}
-#chg{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 12px 8px;display:none}
-.ch-h{display:flex;justify-content:space-between;gap:8px;font-weight:600}#chw{color:var(--mute);font-weight:500;white-space:nowrap}
-#cht{color:var(--mute);font-size:14px;margin:4px 0 8px}canvas{width:100%;display:block}
-</style></head><body><main>
-<h1>Conductor</h1><div id=song></div>
-<div class=grid>
-<button id=calm>Calm</button><button id=build>Tension</button>
-<button id=fight>Fight</button><button id=horde>Horde</button>
-<button id=boss>Boss</button></div>
-<div class=row><button id=pause>Pause</button><button id=next>Next song</button></div>
-<label style="display:block;margin-top:14px;color:var(--mute);font-size:14px">Volume<input id=vol type=range min=0 max=1 step=0.01></label>
-<section id=chg><div class=ch-h><span id=chk></span><span id=chw></span></div>
-<div id=cht></div><canvas id=lanes height=10></canvas></section>
-<select id=pl></select>
-<div class=add><input id=url placeholder="Add a playlist: paste a Spotify or YouTube Music link"><button id=addb>Add</button></div>
-<div id=job><div id=jobt></div><div class=bar><i id=jobb></i></div></div>
-<div id=msg></div>
-</main><script>
-const post=(p,b)=>fetch(p,{method:'POST',body:JSON.stringify(b||{})}).then(r=>r.json()).then(show);
-for(const s of ['calm','build','fight','horde','boss'])document.getElementById(s).onclick=()=>post('/state',{state:s});
-let paused=true;
-document.getElementById('pause').onclick=()=>post(paused?'/play':'/pause');
-document.getElementById('next').onclick=()=>post('/next');
-const vol=document.getElementById('vol');vol.onchange=()=>post('/volume',{volume:+vol.value});
-const pl=document.getElementById('pl');pl.onchange=()=>{document.getElementById('msg').textContent='Loading '+pl.value+'...';post('/playlist',{name:pl.value})};
-const url=document.getElementById('url');
-const add=()=>{if(url.value.trim()){post('/add',{url:url.value});url.value=''}};
-document.getElementById('addb').onclick=add;url.onkeydown=e=>{if(e.key==='Enter')add()};
-let filled='';
-function show(s){paused=s.paused;showChange(s.change);
- for(const k of ['calm','build','fight','horde','boss'])document.getElementById(k).classList.toggle('on',!s.paused&&s.state==k);
- document.getElementById('pause').textContent=s.paused?'Play':'Pause';
- document.getElementById('song').textContent=s.song?(s.paused?'Paused: ':'')+s.song:'Press a state to start';
- document.getElementById('msg').textContent=s.msg;
- if(document.activeElement!==vol)vol.value=s.volume;
- const sig=JSON.stringify(s.playlists);
- if(filled!==sig&&document.activeElement!==pl){pl.innerHTML='';
-  if(!s.playlists.length){const o=document.createElement('option');o.textContent='(no playlists yet - add one below)';o.value='';pl.appendChild(o)}
-  if(!s.playlist&&s.playlists.length){const o=document.createElement('option');o.textContent='Pick a playlist...';o.value='';pl.appendChild(o)}
-  for(const p of s.playlists){const o=document.createElement('option');o.value=p.name;
-   o.textContent=p.name+(p.total?(p.ready>=p.total?' ('+p.total+' songs)':p.ready?' ('+p.ready+'/'+p.total+' ready - pick to process the rest)':' ('+p.total+' songs, not processed - pick to process)'):'');pl.appendChild(o)}
-  filled=sig}
- if(document.activeElement!==pl)pl.value=s.playlist||'';
- const j=document.getElementById('job');j.style.display=s.job?'block':'none';
- if(s.job){document.getElementById('jobt').textContent=s.job.text;document.getElementById('jobb').style.width=(s.job.frac*100).toFixed(1)+'%'}}
-const COL={drums:'#e07b39',bass:'#c9a227',melody:'#5aa9e6',hook:'#d64545',sound:'#9b59d0',vocal:'#888'};
-let ch=null,chAt=0;
-function drawChange(){requestAnimationFrame(drawChange);if(!ch)return;
- document.getElementById('chg').style.display='block';
- // timeline: lead-in (from your press: the current music alone) | the blend | lead-out (the new part alone)
- const si=ch.starts_in-(performance.now()-chAt)/1000, L=Math.max(.3,ch.length);
- const pre=Math.max(2,ch.lead||0), post=Math.max(2,.35*L), T=pre+L+post;
- document.getElementById('chw').textContent=si>0.05?'blend in '+si.toFixed(1)+'s':(si>-L?'blending '+Math.min(100,(-si/L*100)).toFixed(0)+'%':(si>-L-post?'landed':'done'));
- const cv=document.getElementById('lanes'),dpr=devicePixelRatio||1,lanes=ch.lanes||[],rh=18,lw=84,top=14;
- const W=cv.clientWidth,H=top+lanes.length*rh+4;cv.style.height=H+'px';cv.width=W*dpr;cv.height=H*dpr;
- const g=cv.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,W,H);g.font='11px system-ui';
- const css=getComputedStyle(document.documentElement),mute=css.getPropertyValue('--mute'),line=css.getPropertyValue('--line'),fg=css.getPropertyValue('--fg');
- const X=t=>lw+t/T*(W-lw), xs=X(pre), xe=X(pre+L);
- g.fillStyle=fg;g.globalAlpha=.06;g.fillRect(xs,top,xe-xs,H-top);g.globalAlpha=1;           // the blend window
- g.fillStyle=mute;g.fillText('lead-in',lw+2,10);g.fillText('blend '+L.toFixed(1)+'s',xs+2,10);if(W-xe>40)g.fillText('lead-out',xe+2,10);
- lanes.forEach((ln,i)=>{const y=top+i*rh,k=(ln.lane.split(' ')[1]||''),c=COL[k]||(ln.lane.startsWith('Old')?'#5aa9e6':'#e07b39');
-  const P=ln.pts,b=y+rh-4,h=rh-4,v0=P[0][1],v1=P[P.length-1][1];
-  g.fillStyle=mute;g.fillText(ln.lane,0,y+12);g.strokeStyle=line;g.strokeRect(lw,y,W-lw,h);
-  g.beginPath();g.moveTo(lw,b);g.lineTo(lw,b-v0*h);for(const [x,v] of P)g.lineTo(X(pre+x*L),b-v*h);g.lineTo(W,b-v1*h);g.lineTo(W,b);g.closePath();
-  g.globalAlpha=(ln.lane.startsWith('A')||ln.lane.startsWith('Old'))?.55:.9;g.fillStyle=c;g.fill();g.globalAlpha=1});
- g.strokeStyle=mute;g.setLineDash([3,3]);for(const x of [xs,xe]){g.beginPath();g.moveTo(x,top);g.lineTo(x,H);g.stroke()}g.setLineDash([]);
- const t=pre-si;if(t>=0&&t<=T){const x=X(t);g.fillStyle=fg;g.fillRect(x-1,top-2,2,H-top+2)}}
-requestAnimationFrame(drawChange);
-const NAMES={calm:'Calm',build:'Tension',fight:'Fight',horde:'Horde',boss:'Boss'};
-function showChange(c){if(!c)return;
- const drift=ch?Math.abs(c.starts_in-(ch.starts_in-(performance.now()-chAt)/1000)):9;
- if(!ch||c.id!==ch.id||c.actual!==ch.actual||drift>0.3){ch=c;chAt=performance.now()}
- document.getElementById('chk').textContent=(NAMES[c.from_state]||'Start')+' \u2192 '+(NAMES[c.to_state]||'')+' \u00b7 '+c.kind;
- document.getElementById('cht').textContent=(c.same_song?'Same song, new part: ':(c.from?c.from+' \u2192 ':''))+c.to+(c.layered?(c.actual?'  (as built)':'  (planned)'):'')}
-setInterval(()=>fetch('/status').then(r=>r.json()).then(show).catch(()=>{}),700);
-fetch('/status').then(r=>r.json()).then(show);
-</script></body></html>"""
+MAX_BODY = 64 * 1024
+LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".fritz.box")
 
 
-def serve(sess: Session, host: str, port: int) -> None:
+class _Reject(Exception):
+    """A request we answer with an error: (HTTP status, what to tell the user)."""
+
+
+def _host_ok(host: str) -> bool:
+    """Is this Host header one of our own names (an IP address, localhost, this PC's name)? A public web address
+    here means another site pointed its own name at us (DNS rebinding) to get around the Origin check."""
+    try:
+        name = (urlsplit("//" + host).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return bool(name) and ("." not in name or name.endswith(LAN_SUFFIXES)
+                           or name.split(".")[0] == socket.gethostname().split(".")[0].lower())
+
+
+def _playlist_url(text: str) -> str | None:
+    """The playlist link in what was pasted (phones share 'some text https://...'), or None."""
+    m = re.match(r"\s*spotify:(playlist|album):(\w+)", text)
+    if m:
+        return f"https://open.spotify.com/{m.group(1)}/{m.group(2)}"
+    m = re.search(r"https?://\S+", text)
+    try:
+        host = (urlsplit(m.group(0)).hostname or "") if m else ""
+    except ValueError:
+        host = ""
+    return m.group(0) if re.search(r"(^|\.)(spotify\.com|youtube\.com|youtu\.be)$", host) else None
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+    # on Windows "reuse address" lets a second Conductor open the same port with no error at all, and the two
+    # then get the browser's requests at random: ask for the port exclusively instead
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        socketserver.TCPServer.server_bind(self)       # (HTTPServer's own looks the host name up: can take seconds)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):    # a phone that went away is normal
+            super().handle_error(request, client_address)
+
+
+def make_server(app: dict, host: str, port: int) -> _Server:
+    """The page and its buttons. app["sess"] is the Session, or None while it's still loading."""
+    started = time.time()
+
+    def status() -> dict:
+        from . import addlist
+        d = dict(app["sess"].status())
+        try:                                            # the add job's last word, good or bad, until it's dismissed
+            at = os.path.getmtime(addlist.PROGRESS)
+            if d.get("job"):
+                d["job"] = {**d["job"], "quiet_s": max(0, round(time.time() - at))}
+            with open(addlist.PROGRESS, encoding="utf-8") as f:
+                _, text, state, _ = (f.readline().rstrip("\n").split("|") + ["", "", "", ""])[:4]
+            if state in ("done", "error") and at > started:
+                d["result"] = {"id": int(at * 1000), "state": state, "text": text}
+        except (OSError, ValueError):
+            pass
+        return d
+
+    def act(path: str, d: dict) -> None:
+        sess = app["sess"]
+        if path == "/state":
+            if d.get("state") not in STATES:
+                raise _Reject(400, "state must be one of: " + ", ".join(STATES))
+            sess.set_state(d["state"])
+        elif path == "/pause":
+            sess.pause()
+        elif path == "/play":
+            sess.play()
+        elif path == "/next":
+            sess.next_song()
+        elif path == "/volume":
+            v = d.get("volume")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:       # (NaN fails this too)
+                raise _Reject(400, "volume must be a number from 0 to 1")
+            sess.set_volume(float(v))
+        elif path == "/playlist":
+            name = d.get("name")
+            if not isinstance(name, str) or name not in sess.lists:
+                raise _Reject(400, "There is no playlist with that name")
+            sess.set_playlist(name)
+        elif path == "/add":
+            url = _playlist_url(d["url"]) if isinstance(d.get("url"), str) else None
+            if not url:
+                raise _Reject(400, "That isn't a Spotify or YouTube Music playlist link")
+            sess.add(url)
+            if str(sess.msg).startswith("Already"):
+                raise _Reject(409, sess.msg)
+
+    POSTS = ("/state", "/pause", "/play", "/next", "/volume", "/playlist", "/add")
+
     class H(BaseHTTPRequestHandler):
+        timeout = 15                                    # a client that promises a body and never sends it
+
         def log_message(self, *a):
             pass
 
-        def _json(self, d):
-            b = json.dumps(d).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(b)))
+        def _send(self, code: int, body: bytes, kind: str):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")     # no other site can put the buttons under its own
             self.end_headers()
-            self.wfile.write(b)
+            self.wfile.write(body)
+
+        def _json(self, d, code: int = 200):
+            s = json.dumps(d, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+            if "NaN" in s or "Infinity" in s:           # not JSON: a browser would refuse the whole reply
+                s = json.dumps(json.loads(s, parse_constant=lambda c: None))
+            self._send(code, s.encode(), "application/json")
+
+        def _run(self, fn):
+            """fn() -> the reply; anything wrong becomes a JSON error, never a dropped connection."""
+            try:
+                host = self.headers.get("Host")
+                if host is not None and not _host_ok(host):
+                    raise _Reject(403, "Open Conductor by this PC's IP address or name")
+                d, code = fn(), 200
+            except _Reject as e:
+                code, d = e.args[0], {"error": e.args[1]}
+            except ConnectionError:
+                raise
+            except Exception:
+                traceback.print_exc()
+                d, code = {"error": "Something went wrong in Conductor - its window on the PC says what"}, 500
+            if d is not None:
+                self._json(d, code)
+
+        def _ready(self):
+            if app["sess"] is None:
+                self._json({"starting": True, "error": "Conductor is still starting"}, 503)
+            return app["sess"] is not None
 
         def do_GET(self):
-            if self.path.startswith("/status"):
-                return self._json(sess.status())
-            b = PAGE.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
+            path = self.path.split("?")[0]
+
+            def go():
+                if path in ("/", "/index.html"):
+                    return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+                if path == "/status":
+                    return status() if self._ready() else None
+                raise _Reject(404, "No such page")
+            self._run(go)
+
+        def _body(self) -> dict:
+            n = self.headers.get("Content-Length")
+            if n is None:
+                raise _Reject(411, "Content-Length is missing")
+            if not (n.isascii() and n.isdigit()):
+                raise _Reject(400, "Content-Length is not a number")
+            n = int(n)
+            try:
+                raw = self.rfile.read(min(n, 16 * MAX_BODY))     # (read it even if refused: else Windows resets the line)
+            except TimeoutError:
+                raise _Reject(408, "The request never finished") from None
+            if n > MAX_BODY:
+                raise _Reject(413, "That's too long")
+            try:
+                d = json.loads(raw or b"{}")
+            except (ValueError, RecursionError):
+                d = None
+            if not isinstance(d, dict):
+                raise _Reject(400, "The request must be a JSON object")
+            return d
 
         def do_POST(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                d = json.loads(self.rfile.read(n) or b"{}")
-            except ValueError:
-                d = {}
-            p = self.path
-            if p == "/state" and d.get("state") in STATES:
-                sess.set_state(d["state"])
-            elif p == "/pause":
-                sess.pause()
-            elif p == "/play":
-                sess.play()
-            elif p == "/next":
-                sess.next_song()
-            elif p == "/volume":
-                sess.set_volume(float(d.get("volume", 0.8)))
-            elif p == "/playlist":
-                sess.set_playlist(str(d.get("name", "")))
-            elif p == "/add":
-                sess.add(str(d.get("url", "")))
-            self._json(sess.status())
+            path = self.path.split("?")[0]
 
-    ThreadingHTTPServer((host, port), H).serve_forever()
+            def go():
+                d = self._body()
+                # browsers name the site a request comes from: only our own page may press buttons
+                origin, host = self.headers.get("Origin"), self.headers.get("Host") or ""
+                if (origin is not None and origin.lower().split("://")[-1] != host.lower()) or \
+                        self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    raise _Reject(403, "Only Conductor's own page can do that")
+                if path not in POSTS:
+                    raise _Reject(404, "No such action")
+                if not self._ready():
+                    return None
+                act(path, d)
+                return status()
+            self._run(go)
+
+    return _Server((host, port), H)
 
 
-def main(playlist: str | None = None, port: int = 8770, lan: bool = False, cache: str | None = None) -> None:
-    # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
-    # while the game ran); one thread is 3x faster even lightly loaded
+def _conductor_at(port: int) -> bool:
+    """Is it a Conductor page that already answers on this port?"""
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        import os as _os
-        _os.environ["OMP_NUM_THREADS"] = "1"
-        import sklearn.ensemble  # noqa: F401  (load OpenMP now so the limit applies)
-        from threadpoolctl import threadpool_limits as _tpl
-        _tpl(1)
-    except Exception:
-        pass
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    sess = Session(playlist, cache or os.path.join(here, "cache"))
-    threading.Thread(target=sess.run, daemon=True).start()
-    host = "0.0.0.0" if lan else "127.0.0.1"
-    print(f"Conductor standalone: {sess.msg or sess.playlist}. Open http://127.0.0.1:{port}"
-          + (" (or this PC's address on your network)" if lan else "") + " - close this window to stop.", flush=True)
-    try:
-        serve(sess, host, port)
-    except KeyboardInterrupt:
-        pass
+        c.request("GET", "/status")
+        d = json.loads(c.getresponse().read(1 << 20))
+        return isinstance(d, dict) and ("playlists" in d or "starting" in d)
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
     finally:
-        sess.player.close()
+        c.close()
+
+
+def _lan_ip() -> str | None:
+    """This PC's address on the network (asks Windows which way out it would use; sends nothing)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _run_session(sess: Session) -> None:
+    while True:                     # one bad tick must not end the music changes for the rest of the evening
+        try:
+            return sess.run()
+        except Exception:
+            traceback.print_exc()
+            time.sleep(1.0)
+
+
+def main(playlist: str | None = None, port: int = 8770, lan: bool = False, cache: str | None = None,
+         browser: bool = True) -> None:
+    import webbrowser
+    page = f"http://127.0.0.1:{port}"
+    app = {"sess": None}
+    try:                                                # before anything heavy: a second start ends here
+        srv = make_server(app, "0.0.0.0" if lan else "127.0.0.1", port)
+    except (OSError, OverflowError) as e:
+        if _conductor_at(port):
+            print(f"Conductor standalone is already running: {page}"
+                  + (" - to add --lan, close its window first." if lan else ""), flush=True)
+            if browser:
+                webbrowser.open(page)
+            return
+        print(f"Can't use port {port}: another program has it ({e}).\n"
+              f"Close that program, or start with another port: --port {port + 1 if port < 65535 else 8771}", flush=True)
+        raise SystemExit(1)
+    sess = None
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
+    try:
+        print(f"Conductor standalone: {page} - loading your songs...", flush=True)
+        if browser:
+            webbrowser.open(page)                       # the page says "starting" until the session is there
+        import conductor as _pkg
+        _pkg.LIVE_APP = True        # as the game app: read the finished beat grids, never fit them on the GPU while playing
+        # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
+        # while the game ran); one thread is 3x faster even lightly loaded
+        try:
+            os.environ["OMP_NUM_THREADS"] = "1"
+            import sklearn.ensemble  # noqa: F401  (load OpenMP now so the limit applies)
+            from threadpoolctl import threadpool_limits as _tpl
+            _tpl(1)
+        except Exception:
+            pass
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        sess = Session(playlist, cache or os.path.join(here, "cache"))
+        threading.Thread(target=_run_session, args=(sess,), daemon=True).start()
+        app["sess"] = sess
+        print(f"Ready: {sess.msg or sess.playlist}", flush=True)
+        if lan:
+            ip = _lan_ip()
+            print(f"On a phone or tablet on the same Wi-Fi: http://{ip or '<this PC IP address>'}:{port}", flush=True)
+        print("Close this window (or press Ctrl+C) to stop.", flush=True)
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("Stopping.", flush=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception as e:
+                print("closing the player:", e, flush=True)

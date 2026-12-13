@@ -32,8 +32,10 @@ ADD MUSIC
 
 REQUIREMENTS
   - Windows 10/11, 64-bit
-  - NVIDIA GPU (any recent GeForce) to process new songs in reasonable time. Playing songs
-    that are already processed works on any PC.
+  - NVIDIA GPU (GTX 16 series, RTX 20 series or newer) to process new songs in reasonable time.
+    Playing songs that are already processed works on any PC.
+  - For the neural net that chooses the music in missions: such a card with 8 GB or more. It switches
+    itself on; on any other PC the rule-based director plays.
   - ~6 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
   - Internet for the first start and for adding playlists
 

@@ -1,0 +1,345 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conductor net · self-training</title>
+<style>
+:root{--bg:#121417;--panel:#1a1d22;--fg:#e6e8eb;--muted:#9aa3ae;--line:#2c3139;--brass:#d9a648;--steel:#7fb0e0;--good:#6cc28e;--bad:#e07a6a;--grey:#7d8692;--violet:#b49ae6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI",system-ui,sans-serif;padding:24px max(16px,3vw)}
+main{max-width:1280px;margin:0 auto;display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.w12{grid-column:span 12}.w8{grid-column:span 8}.w4{grid-column:span 4}.w7{grid-column:span 7}.w5{grid-column:span 5}.w6{grid-column:span 6}
+@media (max-width:980px){.w8,.w4,.w7,.w5,.w6{grid-column:span 12}}
+h1{margin:0;font-size:1.6rem}h2{margin:0;font-size:1rem}
+.sub,.muted{color:var(--muted)}
+.mono{font-family:Consolas,monospace;font-variant-numeric:tabular-nums}
+.kpis{display:flex;flex-wrap:wrap;gap:10px}
+.kpi{flex:1 1 130px;border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.kpi b{display:block;font-size:1.3rem;font-family:Consolas,monospace}
+.kpi span{color:var(--muted);font-size:.8rem}
+.track{height:8px;background:var(--line);border-radius:4px;overflow:hidden}
+.track i{display:block;height:100%;background:var(--brass);width:0;transition:width .5s}
+.pipe{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap}
+.stage{flex:1 1 150px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;position:relative}
+.stage b{display:block;font-size:.92rem}.stage span{color:var(--muted);font-size:.78rem}
+.stage.active{border-color:var(--brass);box-shadow:0 0 0 1px var(--brass) inset}
+.stage.done b::before{content:"✓ ";color:var(--good)}
+.stage.failed{border-color:var(--bad)}
+.arrow{align-self:center;color:var(--grey)}
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--good);margin-right:6px;animation:p 1.4s infinite}
+.pulse.off{background:var(--grey);animation:none}.pulse.stale{background:var(--bad);animation:none}
+@keyframes p{50%{opacity:.25}}
+svg text{fill:var(--muted);font-size:11px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:.8rem;color:var(--muted)}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.log{font-family:Consolas,monospace;font-size:.78rem;color:var(--muted);max-height:220px;overflow:auto;white-space:pre-wrap}
+.bars{display:grid;grid-template-columns:150px 1fr 54px;gap:4px 10px;align-items:center;font-size:.8rem}
+.bars .b{height:10px;background:var(--line);border-radius:0 4px 4px 0;position:relative}
+.bars .b i{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0}
+.bars .lab{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bars .best{color:var(--fg)}
+.now{display:grid;grid-template-columns:1.1fr 1fr 1.1fr;gap:18px;align-items:start}
+@media (max-width:980px){.now{grid-template-columns:1fr}}
+.small{font-size:.78rem;margin-bottom:4px}
+.feed{font-family:Consolas,monospace;font-size:.76rem;color:var(--muted);max-height:190px;overflow:auto;white-space:pre-wrap}
+.feed div:first-child{color:var(--fg)}
+.tip{position:fixed;pointer-events:none;background:#0d0f12;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:.8rem;display:none;z-index:9}
+</style>
+<main>
+  <header class="w12" style="display:flex;flex-direction:column;gap:4px">
+    <h1>Conductor net · self-training</h1>
+    <div class="sub"><span class="pulse off" id="pulse"></span><span id="status">waiting for a training job…</span></div>
+  </header>
+
+  <section class="card w12">
+    <div class="pipe" id="pipe"></div>
+    <div class="track"><i id="bar"></i></div>
+    <div class="kpis" id="kpis"></div>
+  </section>
+
+  <section class="card w12" id="syscard">
+    <h2>Machine &amp; exactly what it's doing</h2>
+    <div style="font-size:1.15rem"><b id="syseta" style="color:var(--brass)">ETA –</b> <span class="muted small" id="sysetarest"></span></div>
+    <div class="sub"><b id="sysdoing" style="color:var(--fg)">–</b> <span id="syswhy"></span></div>
+    <div class="sub small" id="sysphase">–</div>
+    <div style="display:grid;grid-template-columns:minmax(260px,1fr) minmax(300px,1.3fr);gap:16px">
+      <div id="sysbars" class="bars" style="grid-template-columns:120px 1fr 120px"></div>
+      <div><div class="legend" id="sysleg"></div><svg id="sysspark" viewBox="0 0 520 130" style="width:100%;height:auto"></svg></div>
+    </div>
+    <div class="log" id="syschain" style="max-height:90px"></div>
+  </section>
+  <section class="card w12" id="nowcard">
+    <h2 id="nowtitle">Right now</h2>
+    <div class="sub" id="nowsub">–</div>
+    <div class="now">
+      <div><div class="muted small" id="barstitle"></div><div id="nowbars" class="bars"></div></div>
+      <div><div class="legend" id="sleg"></div><svg id="spark" viewBox="0 0 420 150" style="width:100%;height:auto"></svg></div>
+      <div><div class="muted small">Just now</div><div class="feed" id="feed"></div></div>
+    </div>
+  </section>
+
+  <section class="card w8">
+    <h2>The network, live</h2>
+    <div class="sub" id="netsub">Each column is a layer; brightness = how strongly that unit fires on the example below. Lines = learned weights.</div>
+    <svg id="net" viewBox="0 0 820 330" style="width:100%;height:auto"></svg>
+  </section>
+
+  <section class="card w4">
+    <h2>Networks in this job</h2>
+    <div id="models" class="bars" style="grid-template-columns:110px 1fr 70px"><span class="muted" style="grid-column:span 3">–</span></div>
+    <h2 style="margin-top:6px">Promotion gate</h2>
+    <div class="sub">Held-out moments you rated, never trained on. Goes live only if it beats the simple rules.</div>
+    <div id="gate" class="bars"><span class="muted" style="grid-column:span 3">runs at the end of the job</span></div>
+  </section>
+
+  <section class="card w7">
+    <h2>One moment it's deciding</h2>
+    <div class="sub" id="ssub">–</div>
+    <svg id="tele" viewBox="0 0 640 150" style="width:100%;height:auto"></svg>
+    <div class="legend"><span><i style="background:var(--steel)"></i>enemies within 20 m</span><span><i style="background:var(--brass)"></i>player intensity</span><span>band = game state</span></div>
+  </section>
+
+  <section class="card w5">
+    <h2>Teacher's score vs the net's pick</h2>
+    <div class="sub">Top moves for this moment. Bar = teacher's score; dot = net's probability.</div>
+    <div id="moves" class="bars"></div>
+  </section>
+
+  <section class="card w7">
+    <h2>Learning curves</h2>
+    <div class="legend" id="lleg"></div>
+    <svg id="loss" viewBox="0 0 640 220" style="width:100%;height:auto"></svg>
+  </section>
+
+  <section class="card w5">
+    <h2>Log</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+<div class="tip" id="tip"></div>
+<script>
+const $ = id => document.getElementById(id);
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const SERIES = ['--steel', '--brass', '--good', '--violet', '--grey', '--bad'];
+const STATE_COL = {calm: '#2a3a4a', fight: '#4a3a22', horde: '#4d2a26', boss: '#4a2440', rest: '#22382c', '': 'transparent'};
+const fmt = s => s == null ? '–' : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+const el = (tag, attrs = {}, text) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
+const tip = $('tip');
+function hover(node, html) { node.addEventListener('mousemove', e => { tip.innerHTML = html; tip.style.display = 'block'; tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; }); node.addEventListener('mouseleave', () => tip.style.display = 'none'); }
+
+function pipe(s) {
+  const p = $('pipe'); p.innerHTML = '';
+  s.phases.forEach((ph, i) => {
+    if (i) { const a = document.createElement('div'); a.className = 'arrow'; a.textContent = '→'; p.append(a); }
+    const d = document.createElement('div'); d.className = 'stage ' + ph.state;
+    d.innerHTML = `<b>${ph.name}</b><span>${ph.state === 'done' ? 'done in ' + fmt(ph.secs) : ph.detail || ph.state}</span>`;
+    p.append(d);
+  });
+  const pr = s.progress;
+  $('bar').style.width = pr && pr.total ? (100 * pr.done / pr.total).toFixed(1) + '%' : (s.running ? '0' : '100%');
+}
+
+function kpis(s) {
+  const k = $('kpis'); k.innerHTML = '';
+  const add = (v, l) => { const d = document.createElement('div'); d.className = 'kpi'; d.innerHTML = `<b>${v}</b><span>${l}</span>`; k.append(d); };
+  const pr = s.progress;
+  if (pr && pr.total) add(`${pr.done.toLocaleString()} / ${pr.total.toLocaleString()}`, pr.unit || 'progress');
+  if (pr) add(fmt(pr.eta_s), 'this stage: time left');
+  add(fmt((s.updated - s.started)), 'elapsed');
+  for (const [n, v] of Object.entries(s.kpis || {})) add(typeof v === 'number' ? v.toLocaleString() : v, n);
+  if (s.gpu) add(`${(s.gpu.this_job_mb / 1024).toFixed(1)} GB`, `GPU memory this job (card ${(s.gpu.used_mb / 1024).toFixed(0)}/${(s.gpu.total_mb / 1024).toFixed(0)} GB, ${s.gpu.util}% busy)`);
+}
+
+function net(s) {
+  const svg = $('net'); svg.innerHTML = '';
+  const N = s.net; if (!N) return;
+  $('netsub').textContent = `${N.params.toLocaleString()} weights. Each column is a layer; brightness = how strongly that unit fires on the example below. Lines = learned weights.`;
+  const L = N.layers.slice();
+  if (N.out) L.push({name: 'move', act: N.out, out: true});
+  const W = 820, H = 300, x0 = 40, dx = (W - 2 * x0) / Math.max(1, L.length - 1);
+  const pos = L.map((l, i) => l.act.slice(0, 12).map((_, j, a) => [x0 + i * dx, 20 + (j + 0.5) * (H - 20) / a.length]));
+  // edges: learned weights where we have them, faint full links elsewhere
+  L.forEach((l, i) => {
+    if (i === L.length - 1) return;
+    const A = pos[i], B = pos[i + 1], w = N.weights[i - 1];
+    A.forEach((a, ia) => B.forEach((b, ib) => {
+      const v = w && w[ib] && w[ib][ia] != null ? w[ib][ia] : 0.08;
+      if (v < 0.05) return;
+      svg.append(el('line', {x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: css('--steel'), 'stroke-opacity': (0.05 + 0.45 * v).toFixed(2), 'stroke-width': 0.6 + 1.2 * v}));
+    }));
+  });
+  L.forEach((l, i) => {
+    const mx = Math.max(1e-6, ...l.act);
+    l.act.slice(0, 12).forEach((v, j) => {
+      const [x, y] = pos[i][j], f = v / mx;
+      const c = el('circle', {cx: x, cy: y, r: l.out ? 5 + 7 * f : 7, fill: l.out ? css('--good') : css('--brass'), 'fill-opacity': (0.12 + 0.88 * f).toFixed(2), stroke: css('--line')});
+      hover(c, `<b>${l.name}</b> unit ${j + 1}<br>${l.out ? 'probability' : 'activation'} ${v.toFixed(3)}${l.out && s.sample ? '<br>' + (s.sample.actions[j] || '') : ''}`);
+      svg.append(c);
+    });
+    svg.append(el('text', {x: pos[i][0][0], y: H + 22, 'text-anchor': 'middle'}, l.name));
+  });
+}
+
+function tele(s) {
+  const svg = $('tele'); svg.innerHTML = '';
+  const S = s.sample; if (!S) return;
+  $('ssub').textContent = `${S.src} · song ${S.song}`;
+  const W = 640, H = 120, n = S.t.length, X = i => 30 + i * (W - 40) / Math.max(1, n - 1);
+  S.state.forEach((st, i) => { if (st) svg.append(el('rect', {x: X(i), y: 4, width: (W - 40) / n + 0.5, height: H - 4, fill: STATE_COL[st] || 'transparent'})); });
+  const mxC = Math.max(10, ...S.crowd), mxI = Math.max(1, ...S.intensity);
+  for (let g = 0; g <= 2; g++) svg.append(el('line', {x1: 30, x2: W - 10, y1: 4 + g * (H - 4) / 2, y2: 4 + g * (H - 4) / 2, stroke: css('--line')}));
+  const line = (arr, mx, col) => svg.append(el('polyline', {points: arr.map((v, i) => `${X(i)},${H - (v / mx) * (H - 8)}`).join(' '), fill: 'none', stroke: col, 'stroke-width': 2}));
+  line(S.crowd, mxC, css('--steel')); line(S.intensity, mxI, css('--brass'));
+  const m = 10 / 0.4; svg.append(el('line', {x1: X(m), x2: X(m), y1: 0, y2: H, stroke: css('--fg'), 'stroke-dasharray': '3 3'}));
+  svg.append(el('text', {x: X(m) + 4, y: 14}, 'decision'));
+  svg.append(el('text', {x: 26, y: H - 2, 'text-anchor': 'end'}, '0'));
+  svg.append(el('text', {x: 26, y: 12, 'text-anchor': 'end'}, Math.round(mxC)));
+  [0, 10, 20, 30].forEach(t => svg.append(el('text', {x: X(t / 0.4), y: H + 16, 'text-anchor': 'middle'}, t + ' s')));
+
+  const box = $('moves'); box.innerHTML = '';
+  const idx = S.teacher.map((v, i) => i).sort((a, b) => S.teacher[b] - S.teacher[a]).slice(0, 8);
+  const lo = Math.min(...S.teacher), hi = Math.max(...S.teacher), pick = S.net ? S.net.indexOf(Math.max(...S.net)) : -1;
+  idx.forEach((i, r) => {
+    const f = (S.teacher[i] - lo) / Math.max(1e-6, hi - lo);
+    const lab = document.createElement('div'); lab.className = 'lab' + (r === 0 ? ' best' : ''); lab.textContent = S.actions[i] + (i === pick ? '  ◀ net' : '');
+    const b = document.createElement('div'); b.className = 'b';
+    b.innerHTML = `<i style="width:${(4 + 96 * f).toFixed(1)}%;background:${r === 0 ? css('--good') : css('--steel')}"></i>` +
+      (S.net ? `<span style="position:absolute;top:-2px;left:calc(${(100 * S.net[i] / Math.max(...S.net)).toFixed(1)}% - 7px);width:14px;height:14px;border-radius:50%;background:var(--brass);border:2px solid var(--panel)"></span>` : '');
+    const v = document.createElement('div'); v.className = 'mono muted'; v.textContent = S.net ? (100 * S.net[i]).toFixed(0) + '%' : S.teacher[i].toFixed(2);
+    box.append(lab, b, v);
+  });
+}
+
+function losses(s) {
+  const svg = $('loss'); svg.innerHTML = ''; const leg = $('lleg'); leg.innerHTML = '';
+  const ser = Object.entries(s.losses || {}); if (!ser.length) return;
+  const all = ser.flatMap(([, p]) => p), W = 640, H = 190;
+  const mxS = Math.max(...all.map(p => p[0])), mn = Math.min(...all.map(p => p[1])), mx = Math.max(...all.map(p => p[1]));
+  const X = v => 40 + v / Math.max(1, mxS) * (W - 50), Y = v => 8 + (1 - (v - mn) / Math.max(1e-9, mx - mn)) * (H - 16);
+  for (let g = 0; g <= 3; g++) { const v = mn + g * (mx - mn) / 3; svg.append(el('line', {x1: 40, x2: W - 10, y1: Y(v), y2: Y(v), stroke: css('--line')})); svg.append(el('text', {x: 36, y: Y(v) + 4, 'text-anchor': 'end'}, v.toFixed(2))); }
+  svg.append(el('text', {x: W - 10, y: H + 20, 'text-anchor': 'end'}, 'training step →'));
+  ser.forEach(([name, pts], k) => {
+    const col = css(SERIES[k % SERIES.length]);
+    svg.append(el('polyline', {points: pts.map(p => `${X(p[0])},${Y(p[1])}`).join(' '), fill: 'none', stroke: col, 'stroke-width': 2}));
+    const last = pts[pts.length - 1]; const d = el('circle', {cx: X(last[0]), cy: Y(last[1]), r: 4, fill: col}); hover(d, `<b>${name}</b><br>step ${last[0]} · loss ${last[1]}`); svg.append(d);
+    leg.insertAdjacentHTML('beforeend', `<span><i style="background:${col}"></i>${name}</span>`);
+  });
+}
+
+function models(s) {
+  const M = s.models; if (!M) return;
+  const box = $('models'); box.innerHTML = '';
+  const mx = Math.log10(Math.max(...M.map(m => m.params)));
+  const num = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : (n / 1e3).toFixed(0) + ' k';
+  M.forEach(m => {
+    const ship = m.role === 'ships';
+    box.insertAdjacentHTML('beforeend', `<div class="lab ${ship ? 'best' : ''}" title="${m.note}">${m.name}</div>` +
+      `<div class="b" title="${m.note}"><i style="width:${(100 * Math.log10(m.params) / mx).toFixed(1)}%;background:${ship ? css('--brass') : css('--grey')}"></i></div>` +
+      `<div class="mono">${num(m.params)}</div>` +
+      `<div class="muted" style="grid-column:span 3;font-size:.74rem;margin:-2px 0 4px">${m.role} · ${m.note}</div>`);
+  });
+  box.insertAdjacentHTML('beforeend', `<div class="muted" style="grid-column:span 3;font-size:.74rem">bar length is log scale</div>`);
+}
+
+function gate(s) {
+  const G = s.gate; if (!G) return;
+  const box = $('gate'); box.innerHTML = '';
+  const rows = Object.entries(G).filter(([k, v]) => typeof v === 'number' && v <= 1 && !/^moments|you preferred/.test(k));
+  rows.sort((a, b) => b[1] - a[1]);
+  rows.forEach(([k, v]) => {
+    const net = /director|net/.test(k);
+    box.insertAdjacentHTML('beforeend', `<div class="lab ${net ? 'best' : ''}">${k}</div><div class="b"><i style="width:${(100 * v).toFixed(1)}%;background:${net ? css('--brass') : css('--grey')}"></i><span style="position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--fg);opacity:.5"></span></div><div class="mono">${(100 * v).toFixed(0)}%</div>`);
+  });
+  box.insertAdjacentHTML('beforeend', `<div class="muted" style="grid-column:span 3">${G.moments} moments · line = coin flip</div>`);
+}
+
+function now(s) {
+  const st = s.stage;
+  $('nowtitle').textContent = 'Right now' + (st && st.title ? ' · ' + st.title : s.phase ? ' · ' + s.phase : '');
+  $('nowsub').textContent = st && st.sub ? st.sub : (s.running ? '–' : 'idle');
+  const bx = $('nowbars'); bx.innerHTML = ''; $('barstitle').textContent = st && st.bars_title || '';
+  (st && st.bars || []).forEach(([l, f, v], i) => {
+    bx.insertAdjacentHTML('beforeend', `<div class="lab ${i === 0 ? 'best' : ''}" title="${l}">${l}</div><div class="b"><i style="width:${(2 + 98 * f).toFixed(1)}%;background:${css(i === 0 ? '--brass' : '--steel')}"></i></div><div class="mono">${v}</div>`);
+  });
+  const svg = $('spark'); svg.innerHTML = ''; const leg = $('sleg'); leg.innerHTML = '';
+  const ser = Object.entries(st && st.spark || {}).filter(([, p]) => p.length);
+  if (ser.length) {
+    const W = 420, H = 125;
+    ser.forEach(([name, pts], k) => {               // each line on its own 0..max scale; the legend gives the latest value
+      const col = css(SERIES[k % SERIES.length]);
+      const x0 = pts[0][0], x1 = Math.max(x0 + 1e-6, pts[pts.length - 1][0]);
+      const lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+      const X = v => 6 + (v - x0) / (x1 - x0) * (W - 12), Y = v => 6 + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * (H - 12);
+      svg.append(el('polyline', {points: pts.map(p => `${X(p[0])},${Y(p[1])}`).join(' '), fill: 'none', stroke: col, 'stroke-width': 2}));
+      const last = pts[pts.length - 1]; const d = el('circle', {cx: X(last[0]), cy: Y(last[1]), r: 4, fill: col});
+      hover(d, `<b>${name}</b><br>${last[1].toLocaleString()} (range ${lo.toLocaleString()}–${hi.toLocaleString()})`); svg.append(d);
+      leg.insertAdjacentHTML('beforeend', `<span><i style="background:${col}"></i>${name}: <b class="mono">${last[1].toLocaleString()}</b></span>`);
+    });
+    svg.append(el('line', {x1: 6, x2: W - 6, y1: H - 6, y2: H - 6, stroke: css('--line')}));
+    svg.append(el('text', {x: W - 6, y: H + 18, 'text-anchor': 'end'}, 'time →'));
+  }
+  $('feed').innerHTML = (st && st.feed || []).map(l => `<div>${l.replace(/</g, '&lt;')}</div>`).join('');
+}
+
+async function poll() {
+  try {
+    const r = await fetch('nn/status.json?' + Date.now(), {cache: 'no-store'});
+    if (r.ok) {
+      const s = await r.json();
+      const age = Date.now() / 1000 - s.updated;
+      const stale = s.running && age > 60;
+      $('pulse').className = 'pulse' + (stale ? ' stale' : s.running ? '' : ' off');
+      $('status').textContent = stale ? `${s.job}: no update for ${fmt(age)} — stopped?` : s.running ? `${s.job} · ${s.phase || ''}` : `${s.job} · finished ${new Date(s.updated * 1000).toLocaleTimeString()}`;
+      pipe(s); kpis(s); now(s); net(s); tele(s); losses(s); gate(s); models(s);
+      $('log').textContent = (s.log || []).slice().reverse().join('\n');
+    }
+  } catch (e) { $('status').textContent = 'no training job has run yet'; }
+  setTimeout(poll, 1000);
+}
+poll();
+
+async function sysPoll() {
+  try {
+    const r = await fetch('nn/sys.json?' + Date.now(), {cache: 'no-store'});
+    if (r.ok) {
+      const d = await r.json();
+      const age = Date.now() / 1000 - d.t;
+      const j = d.job, g = d.gpu || {};
+      $('sysdoing').textContent = age > 15 ? 'watcher stopped' : d.doing;
+      $('syswhy').textContent = age > 15 ? '' : '— ' + (d.doing_why || '');
+      const pr = d.progress;
+      $('sysphase').textContent = (d.phase ? `phase: ${d.phase}` : 'no phase') +
+        (pr && pr.total ? ` · ${pr.done.toLocaleString()}/${pr.total.toLocaleString()} ${pr.unit || ''}` + (pr.eta_s != null ? ` · ~${fmt(pr.eta_s)} left` : '') : '') +
+        (d.job_reported_s_ago != null ? ` · job last reported ${fmt(d.job_reported_s_ago)} ago` : '') +
+        (d.feed && d.feed.length ? ` · ${d.feed[0]}` : '');
+      const e = d.eta;
+      $('syseta').textContent = e ? `Done ~${e.at} (in ${fmt(e.total_s)}) · likely ${e.range[0]}–${e.range[1]} · ${e.conf}` : (j ? 'ETA – (no phase yet)' : 'no job running');
+      $('sysetarest').innerHTML = e ? '<br>' + e.lines.map(l => l.replace(/&/g, '&amp;').replace(/</g, '&lt;')).join('<br>') : '';
+      const rows = [
+        ['RAM (system)', d.ram.used_gb / d.ram.total_gb, `${d.ram.used_gb} / ${d.ram.total_gb} GB`, '--steel'],
+        ['RAM (this job)', j ? j.rss_mb / 1024 / d.ram.total_gb : 0, j ? `${(j.rss_mb / 1024).toFixed(1)} GB` : '–', '--brass'],
+        ['VRAM (all apps)', g.total_mb ? g.used_mb / g.total_mb : 0, g.total_mb ? `${(g.used_mb / 1024).toFixed(1)} / ${(g.total_mb / 1024).toFixed(0)} GB` : '–', '--violet'],
+        ['GPU load', (g.util || 0) / 100, g.util != null ? `${g.util}% · ${Math.round(g.power_w || 0)} W · ${Math.round(g.temp_c || 0)}°C` : '–', '--good'],
+        ['CPU (this job)', j ? j.cpu_cores / d.cores : 0, j ? `${j.cpu_cores} of ${d.cores} cores` : '–', '--grey'],
+        ['Disk (this job)', j ? Math.min(1, (j.read_mbs + j.write_mbs) / 500) : 0, j ? `${j.read_mbs} in · ${j.write_mbs} out MB/s` : '–', '--grey'],
+      ];
+      $('sysbars').innerHTML = rows.map(([l, f, v, c]) => `<span>${l}</span><div class="b"><i style="width:${(100 * Math.max(0, Math.min(1, f))).toFixed(1)}%;background:var(${c})"></i></div><span class="muted">${v}</span>`).join('');
+      const svg = $('sysspark'); svg.innerHTML = '';
+      const H = d.hist || [], W = 520, Ht = 110;
+      if (H.length > 1) {
+        const t0 = H[0][0], t1 = H[H.length - 1][0] || t0 + 1;
+        const ser = [[1, d.ram.total_gb, '--steel', 'RAM system'], [2, d.ram.total_gb, '--brass', 'RAM job'], [3, (g.total_mb || 24576) / 1024, '--violet', 'VRAM'], [4, 100, '--good', 'GPU %']];
+        $('sysleg').innerHTML = ser.map(s_ => `<span><span style="display:inline-block;width:10px;height:2px;background:var(${s_[2]});vertical-align:middle;margin-right:4px"></span>${s_[3]}</span>`).join('') + `<span>last ${fmt(t1 - t0)}</span>`;
+        for (const [k, mx, c] of ser) {
+          const pts = H.map(h => `${(W * (h[0] - t0) / Math.max(1, t1 - t0)).toFixed(1)},${(Ht - Ht * Math.min(1, h[k] / mx) + 4).toFixed(1)}`).join(' ');
+          svg.append(el('polyline', {points: pts, fill: 'none', stroke: css(c), 'stroke-width': 2}));
+        }
+        svg.append(el('line', {x1: 0, x2: W, y1: Ht + 4, y2: Ht + 4, stroke: css('--line')}));
+      }
+      $('syschain').textContent = (j ? `job pid ${j.pid} · ${j.cmd} · running ${fmt(j.running_s)} · ${j.threads} threads\n` : '') + (d.chain || []).slice().reverse().join('\n');
+    }
+  } catch (e) { $('sysdoing').textContent = 'machine watcher not running'; }
+  setTimeout(sysPoll, 2000);
+}
+sysPoll();
+</script>

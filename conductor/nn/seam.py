@@ -57,9 +57,44 @@ def _melspec(device="cuda"):
 
 
 # ── prep ─────────────────────────────────────────────────────────────────────
+def song_mel(key: str, mel):
+    """One stem-split song's (3, 80, T) fp16 magnitudes and its json (title, bar grid). ValueError: not usable."""
+    import torch
+    d = json.load(open(os.path.join(CACHE, key + ".json"), encoding="utf-8"))
+    if len(d.get("downbeats") or []) < 16 or not os.path.exists(d["path"]):
+        raise ValueError("no steady beat" if os.path.exists(d["path"]) else "the song file is gone")
+    mix = _decode(d["path"])
+    dr = _decode(os.path.join(CACHE, "stems", key + "_drums.flac"))
+    rh = _decode(os.path.join(CACHE, "stems", key + "_rhythm.flac"))
+    L = min(len(mix), len(dr), len(rh))
+    if L < SR * 30:
+        raise ValueError("under 30 s of song or stems")
+    if L < 0.95 * len(mix):
+        raise ValueError("its stems are shorter than the song (a split that was cut off): process it again")
+    parts = np.stack([dr[:L], rh[:L] - dr[:L], mix[:L] - rh[:L]])                # drums, bass, top
+    with torch.no_grad():
+        m = mel(torch.from_numpy(parts).cuda()).half().cpu().numpy()              # (3, 80, T)
+    fr = lambda ts: [int(round(t * SR / HOP)) for t in ts]
+    # "added": made by song processing - its title never takes over one the library already had (gpu_render.key_for)
+    return m, {"key": key, "title": d.get("title"), "tempo": d.get("tempo"), "key_name": d.get("key"),
+               "mode": d.get("mode"), "frames": int(m.shape[-1]), "downbeats": fr(d["downbeats"]),
+               "beats": fr(d.get("beats") or []),
+               "sections": fr([s["start"] for s in d.get("segments") or [] if s.get("start", 0) > 0]), "added": 1}
+
+
+def save_mel(key: str, m, info: dict) -> None:
+    """Each file in one step, the json last: a song is there once its json is."""
+    out = os.path.join(MEL_DIR, key)
+    with open(out + ".npy.tmp", "wb") as fh:
+        np.save(fh, m)
+    os.replace(out + ".npy.tmp", out + ".npy")
+    with open(out + ".json.tmp", "w", encoding="utf-8") as fh:
+        json.dump(info, fh)
+    os.replace(out + ".json.tmp", out + ".json")
+
+
 def prep() -> None:
     """Per-stem magnitude mels (fp16) + bar grid for every song that has stems. Resumable."""
-    import torch
     from ..tune import _game_running, _low_priority
     _low_priority()
     while _game_running():
@@ -70,33 +105,17 @@ def prep() -> None:
     keys = sorted(os.path.basename(p)[:-len("_drums.flac")] for p in glob.glob(os.path.join(CACHE, "stems", "*_drums.flac")))
     done = 0
     for n, key in enumerate(keys):
-        out = os.path.join(MEL_DIR, key + ".npy")
-        if os.path.exists(out):
+        if all(os.path.exists(os.path.join(MEL_DIR, key + e)) for e in (".npy", ".json")):
             done += 1
             continue
         try:
-            d = json.load(open(os.path.join(CACHE, key + ".json"), encoding="utf-8"))
-            if len(d.get("downbeats") or []) < 16 or not os.path.exists(d["path"]):
-                continue
             t0 = time.time()
-            mix = _decode(d["path"])
-            dr = _decode(os.path.join(CACHE, "stems", key + "_drums.flac"))
-            rh = _decode(os.path.join(CACHE, "stems", key + "_rhythm.flac"))
-            L = min(len(mix), len(dr), len(rh))
-            if L < SR * 30:
-                continue
-            parts = np.stack([dr[:L], rh[:L] - dr[:L], mix[:L] - rh[:L]])            # drums, bass, top
-            with torch.no_grad():
-                m = mel(torch.from_numpy(parts).cuda()).half().cpu().numpy()          # (3, 80, T)
-            np.save(out, m)
-            fr = lambda ts: [int(round(t * SR / HOP)) for t in ts]
-            json.dump({"key": key, "title": d.get("title"), "tempo": d.get("tempo"), "key_name": d.get("key"),
-                       "mode": d.get("mode"), "frames": int(m.shape[-1]), "downbeats": fr(d["downbeats"]),
-                       "beats": fr(d.get("beats") or []),
-                       "sections": fr([s["start"] for s in d.get("segments") or [] if s.get("start", 0) > 0])},
-                      open(os.path.join(MEL_DIR, key + ".json"), "w", encoding="utf-8"))
+            m, info = song_mel(key, mel)
+            save_mel(key, m, info)
             done += 1
-            print(f"[{n + 1}/{len(keys)}] {time.time() - t0:4.1f}s {d.get('title', key)[:50]}", flush=True)
+            print(f"[{n + 1}/{len(keys)}] {time.time() - t0:4.1f}s {(info['title'] or key)[:50]}", flush=True)
+        except ValueError:
+            continue
         except Exception as e:
             print(f"[{n + 1}/{len(keys)}] skip {key}: {e}", flush=True)
     print(f"prep done: {done} songs", flush=True)

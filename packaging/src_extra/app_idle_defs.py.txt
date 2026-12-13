@@ -3,13 +3,18 @@ def _idle(args, cfg, lock) -> bool:
     from the mod options, and come back with music once a playlist is ready. True = restart now."""
     from . import addlist
     tail = FileTail(args.events)
-    catching_up, last_check, started = True, time.monotonic(), False
+    catching_up, last_check, started, picked = True, time.monotonic(), False, None
     while True:
+        want = None
         for ev in tail.poll():
             if ev.kind == "user" and not catching_up and ev.data.get("action") == "add_playlist":
                 _handle_user(ev, None, None, None)
                 started = True
+            elif ev.kind == "volume" and ev.data.get("playlist"):      # the mod's choice: own files to process, or
+                want = ev.data["playlist"]                             # another playlist that is ready
         catching_up = False
+        if want and want != picked and _idle_pick(want, addlist):
+            started, picked = True, want
         try:                     # heartbeat with "idle" as the rating line: the mod keeps the game's own music
             with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
                 f.write("\nidle\n" + f"{int(time.time())}\n{_feedback['id']}|{_feedback['text']}\n")
@@ -28,6 +33,24 @@ def _idle(args, cfg, lock) -> bool:
             if not _game_running(cfg.get("game_process", "")):
                 return False
         time.sleep(0.5)
+
+
+def _idle_pick(name: str, addlist) -> bool:
+    """Play this playlist once it's ready: process it first if it isn't. False = nothing to do with it."""
+    from . import playlists as pls
+    folder = pls.all_playlists().get(name)
+    ready, total = pls.counts(folder) if folder else (0, 0)
+    if ready and pls._load().get("playlist") == name:       # we just came from there: nothing in it plays
+        return False
+    if total == 0 or not (ready or addlist.start("local:" + folder)):
+        return False
+    pls.set_current(name)
+    if ready:                                      # nothing to wait for
+        addlist.report(1.0, f"{name}: {ready} songs ready", "done", name)
+    _feedback["id"] += 1
+    _feedback["text"] = f"Playlist: {name}" if ready else f"Processing {name}: {total} songs - progress shows on screen"
+    print("*", _feedback["text"], flush=True)
+    return True
 
 
 def _restart(args) -> None:

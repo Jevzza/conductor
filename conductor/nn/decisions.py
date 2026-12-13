@@ -191,33 +191,78 @@ def net(F: int, d: int = 96):
     return Judge()
 
 
-def _fit(D, tr, steps=1500, seed=0):
+def _fit(D, tr, steps=600, seed=0, batch=256, cb=None, extra=None, crop=False):
+    """All data, indices and pair lists live on the GPU; each step is one forward over options + pair ends together
+    (2026-12-08: the old loop sampled 64 at a time in Python and spent most of its time on the CPU).
+    extra = (x, mask, pairs, weight): more rated (better, worse) pairs in the same timeline encoding, e.g. the
+    transition quads/pairs (training half) - plan stage R1. Pairs may carry a weight: (better, worse, w).
+    crop: SURF temporal cropping (plan stage R4) - each example sees a random window of 50-100 % of its ticks;
+    both ends of a pair get the same window."""
     import torch
     torch.manual_seed(seed)
-    rnd = random.Random(seed)
     x, m, y, tg = D["x"].cuda(), D["mask"].cuda(), D["y"].cuda(), D["tags"].cuda()
-    mu = x[tr][m[tr]].mean(0)
-    sd = x[tr][m[tr]].std(0) + 1e-3
+    tr_t = torch.tensor(tr, device="cuda")
+    mu = x[tr_t][m[tr_t]].mean(0)
+    sd = x[tr_t][m[tr_t]].std(0) + 1e-3
     xn = (x - mu) / sd * m[..., None]
     model = net(x.shape[-1]).cuda()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.05)
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=steps, pct_start=0.1)
     bce = torch.nn.functional.binary_cross_entropy_with_logits
     by_m = {}
     for i in tr:
         by_m.setdefault(D["moment"][i], []).append(i)
-    pairs = [(i, j) for ids in by_m.values() for i in ids for j in ids if D["y"][i] > D["y"][j] + 0.3]
+    yl = D["y"].tolist()
+    pairs = torch.tensor([(i, j) for ids in by_m.values() for i in ids for j in ids if yl[i] > yl[j] + 0.3] or [(0, 0)],
+                         device="cuda")
+    npair = batch // 2
+    if extra is not None:
+        ex_x, ex_m, ex_p, ex_w = extra
+        ex_m = ex_m.cuda()
+        ex_xn = torch.cat([((ex_x[k:k + 4096].cuda().float() - mu) / sd * ex_m[k:k + 4096, :, None]).half()
+                           for k in range(0, len(ex_x), 4096)]) if len(ex_x) else ex_x.cuda()
+        ex_p = torch.as_tensor([tuple(p) + (1.0,) * (3 - len(p)) for p in ex_p], dtype=torch.float32, device="cuda")
+    ar = torch.arange(m.shape[1], device="cuda")
+
+    def cropm(mm, n):
+        """Random windows (50-100 % of the live ticks) for n rows; mm (n, T) live masks."""
+        T = mm.sum(1).clamp_min(1).float()
+        L = (T * (0.5 + 0.5 * torch.rand(n, device="cuda"))).long().clamp_min(1)
+        s0 = (torch.rand(n, device="cuda") * (T - L.float() + 1)).long()
+        return mm & (ar[None] >= s0[:, None]) & (ar[None] < (s0 + L)[:, None])
     for step in range(steps):
-        b = rnd.sample(tr, min(64, len(tr)))
-        v, t = model(xn[b], m[b])
-        loss = bce(v, y[b]) + 0.5 * bce(t, tg[b])
-        if pairs:
-            pb = rnd.sample(pairs, min(32, len(pairs)))
-            vi, _ = model(xn[[p[0] for p in pb]], m[[p[0] for p in pb]])
-            vj, _ = model(xn[[p[1] for p in pb]], m[[p[1] for p in pb]])
-            loss = loss + bce(vi - vj, torch.ones_like(vi))
-        opt.zero_grad()
+        b = tr_t[torch.randint(len(tr_t), (batch,), device="cuda")]
+        pb = pairs[torch.randint(len(pairs), (npair,), device="cuda")]
+        idx = torch.cat([b, pb[:, 0], pb[:, 1]])
+        mi = m[idx]
+        if crop:
+            cw = cropm(mi[:batch], batch)
+            cp = cropm(mi[batch:batch + npair] & mi[batch + npair:], npair)
+            mi = torch.cat([cw, mi[batch:batch + npair] & cp | (mi[batch:batch + npair] & ~cp.any(1, keepdim=True)),
+                            mi[batch + npair:] & cp | (mi[batch + npair:] & ~cp.any(1, keepdim=True))])
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            v, t = model(xn[idx] * mi[..., None], mi)
+        v, t = v.float(), t.float()
+        vb, vi, vj = v[:batch], v[batch:batch + npair], v[batch + npair:]
+        loss = bce(vb, y[b]) + 0.5 * bce(t[:batch], tg[b]) + bce(vi - vj, torch.ones_like(vi))
+        if extra is not None and len(ex_p) and ex_w > 0:
+            qb = ex_p[torch.randint(len(ex_p), (npair,), device="cuda")]
+            qa_, qb_, qw = qb[:, 0].long(), qb[:, 1].long(), qb[:, 2]
+            ma, mb_ = ex_m[qa_], ex_m[qb_]
+            if crop:
+                cp = cropm(ma & mb_, npair)
+                has = cp.any(1, keepdim=True)
+                ma, mb_ = torch.where(has, ma & cp, ma), torch.where(has, mb_ & cp, mb_)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                va, _ = model(ex_xn[qa_].float() * ma[..., None], ma)
+                vb2, _ = model(ex_xn[qb_].float() * mb_[..., None], mb_)
+            loss = loss + ex_w * (qw * bce(va.float() - vb2.float(), torch.ones_like(va.float()), reduction="none")).mean()
+        opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
+        sched.step()
+        if cb is not None and step % 20 == 0:
+            cb(step, float(loss.detach()))
     model.eval()
     return model, mu, sd
 
@@ -255,9 +300,9 @@ def _metrics(D, idx, s):
     return out
 
 
-def cv(folds: int = 5, seeds: int = 3) -> dict:
+def cv(folds: int = 5, seeds: int = 3, D=None, save: bool = True) -> dict:
     import torch
-    D = torch.load(DATA, weights_only=False)
+    D = torch.load(DATA, weights_only=False) if D is None else D
     mids = sorted(set(D["moment"]))
     random.Random(42).shuffle(mids)
     fold = {mm: k % folds for k, mm in enumerate(mids)}
@@ -295,8 +340,10 @@ def cv(folds: int = 5, seeds: int = 3) -> dict:
            "JudgeNet (5-fold, unseen moments)": _metrics(D, idx, s_net),
            "baseline: option kind's average rating": _metrics(D, idx, s_kind + 1e-6 * np.random.RandomState(0).rand(len(idx))),
            "tag AUCs (JudgeNet)": dict(sorted(tag_auc.items(), key=lambda kv: -kv[1]))}
-    json.dump(rep, open(os.path.join(HERE, "cache", "nn", "judge_cv.json"), "w", encoding="utf-8"), indent=1)
-    np.savez(os.path.join(HERE, "cache", "nn", "judge_oof.npz"), verdict=s_net, tags=s_tags, kind=s_kind)
+    if save:
+        json.dump(rep, open(os.path.join(HERE, "cache", "nn", "judge_cv.json"), "w", encoding="utf-8"), indent=1)
+        np.savez(os.path.join(HERE, "cache", "nn", "judge_oof.npz"), verdict=s_net, tags=s_tags, kind=s_kind)
+    rep["_oof"] = {"verdict": s_net, "tags": s_tags}
     return rep
 
 
@@ -315,4 +362,8 @@ def train() -> dict:
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "cv"
-    print(json.dumps({"build": build, "cv": cv, "train": train}[cmd](), indent=1))
+    from .gpu import job
+    with job(f"judge {cmd}"):
+        r = {"build": build, "cv": cv, "train": train}[cmd]()
+    r.pop("_oof", None)
+    print(json.dumps(r, indent=1))

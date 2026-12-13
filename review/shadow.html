@@ -1,0 +1,343 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conductor net · shadow replay</title>
+<style>
+:root{--bg:#121417;--panel:#1a1d22;--fg:#e6e8eb;--muted:#9aa3ae;--faint:#5d6670;--line:#2c3139;--brass:#d9a648;
+  --k-jump:#56B4E9;--k-free:#F0E442;--k-stem:#CC79A7;--k-lead:#E69F00;--k-change:#3fcf9f;
+  --gate:rgba(63,207,159,.13)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 "Segoe UI",system-ui,sans-serif;padding:18px max(12px,2vw)}
+main{max-width:1500px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+h1{margin:0;font-size:1.4rem}.muted{color:var(--muted)}.faint{color:var(--faint)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+select,button{background:#0d0f12;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 11px;font:inherit}
+button{cursor:pointer}button.on{border-color:var(--brass);box-shadow:0 0 0 1px var(--brass) inset}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border:1px solid var(--line);border-radius:12px;font-size:.82rem;color:var(--muted)}
+.chip b{color:var(--fg);font-weight:600}
+.sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:.8rem;color:var(--muted)}
+.legend span{display:inline-flex;gap:5px;align-items:center}
+svg{display:block;width:100%;user-select:none}
+svg text{font:11px "Segoe UI",system-ui,sans-serif;fill:var(--fg)}
+svg .lab{fill:var(--muted);font-size:11.5px}
+svg .tick{fill:var(--faint);font-size:10.5px}
+#readout{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:4px 18px;font-size:.84rem;min-height:5.5em}
+#readout div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#readout .k{color:var(--muted);display:inline-block;width:82px}
+table{border-collapse:collapse;width:100%;font-size:.84rem}
+th{color:var(--muted);font-weight:500;text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+td{padding:4px 6px;border-bottom:1px solid #20242a;vertical-align:top}
+tr.mv{cursor:pointer}tr.mv:hover{background:#0d0f12}tr.now{background:#2a2410}
+.tbl{max-height:460px;overflow:auto}
+.kc{display:inline-block;padding:0 7px;border-radius:10px;font-size:.76rem;color:#111;font-weight:600;white-space:nowrap}
+.alts{color:var(--muted);font-size:.78rem}
+kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:.75rem;color:var(--muted)}
+</style>
+<main>
+  <div class="row" style="justify-content:space-between">
+    <h1>Shadow replay</h1>
+    <select id="pick"></select>
+  </div>
+  <div class="muted" style="font-size:.86rem">A real mission replayed offline. <b>A</b> = what actually played. <b>B</b> = what the Conductor net would have played, deciding every 2 s from the game so far. Both are on the same clock.</div>
+  <div class="row" id="sum"></div>
+
+  <section class="card">
+    <div class="row">
+      <button id="play">▶ Play</button>
+      <button id="ba">A · what played</button>
+      <button id="bb" class="on">B · Conductor net</button>
+      <span id="clock" style="font-variant-numeric:tabular-nums;min-width:90px">0:00</span>
+      <span class="faint" style="margin-left:auto;font-size:.8rem">zoom</span>
+      <button data-z="60">1 min</button><button data-z="180" class="on">3 min</button><button data-z="600">10 min</button><button data-z="0">all</button>
+      <button id="follow" class="on" title="keep the playhead in view">follow</button>
+    </div>
+    <svg id="ov" height="34"></svg>
+    <svg id="tl"></svg>
+    <div class="legend" id="legend"></div>
+    <div class="faint" style="font-size:.78rem"><kbd>space</kbd> play/pause · <kbd>A</kbd>/<kbd>B</kbd> switch side · <kbd>←</kbd><kbd>→</kbd> 5 s · click the timeline to jump there · drag the box in the overview strip · wheel on the timeline zooms</div>
+  </section>
+
+  <section class="card"><div id="readout" class="muted">Hover the timeline to read everything at that moment.</div></section>
+
+  <section class="card">
+    <div class="row" id="filt"></div>
+    <div class="tbl"><table><thead><tr><th>time</th><th>move</th><th>what it does</th><th>why allowed</th><th>where it was</th><th>runner-ups (score)</th></tr></thead><tbody id="rows"></tbody></table></div>
+  </section>
+</main>
+<audio id="A" preload="auto"></audio><audio id="B" preload="auto"></audio>
+<script>
+const $ = id => document.getElementById(id), NS = 'http://www.w3.org/2000/svg';
+const A = $('A'), B = $('B');
+let items = [], cur = null, side = 'B', view = [0, 180], zoom = 180, follow = true, hoverT = null, filt = new Set();
+const act = () => side === 'A' ? A : B, other = () => side === 'A' ? B : A;
+const mmss = s => s == null ? '–' : `${Math.floor(s / 60)}:${String(Math.floor(Math.abs(s) % 60)).padStart(2, '0')}`;
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+
+// --- vocabulary -------------------------------------------------------------------------------------------
+const KINDS = [   // fixed order: colour follows the kind, never its rank
+  ['jump', 'jump point (analysed)', 'var(--k-jump)'], ['free', 'free jump (net found it)', 'var(--k-free)'],
+  ['stem', 'stem remix', 'var(--k-stem)'], ['lead', 'own build-up / bridge', 'var(--k-lead)'],
+  ['change', 'song change', 'var(--k-change)']];
+const KCOL = Object.fromEntries(KINDS.map(k => [k[0], k[2]]));
+const kindOf = d => d.kind === 'jump point' ? (d.move.startsWith('free') ? 'free' : 'jump')
+  : d.kind === 'stem remix' ? 'stem' : d.kind === 'own build/bridge' ? 'lead' : d.kind === 'keep' ? 'keep' : 'change';
+const STATE = {calm: '#22303d', fight: '#2f557a', horde: '#4a86bf', boss: '#9fd0ff'};          // one hue, darker = calmer
+const ROLE = {explore: '#3d321c', skirmish: '#6e5524', horde: '#a5772b', peak: '#e2a93d', build: '#4b3f5e', bridge: '#4b3f5e', skip: '#24272c'};
+const OBJ = {hacking_event: 'hacking', fortification_event: 'fortification', scanning_event: 'scanning', collect_event: 'collect',
+  escape_event: 'escape', last_man_standing: 'last stand'};
+function moveWords(d) {
+  const m = d.move, s = x => mmss(+x);
+  let r;
+  if ((r = m.match(/^free jump (\d+)s -> (\d+)s/))) return `jumps from ${s(r[1])} to ${s(r[2])} of the song (${+r[2] < +r[1] ? 'back' : 'forward'} ${Math.abs(r[2] - r[1])} s)`;
+  if ((r = m.match(/^jump point (\d+)s -> (\d+)s \(~([\d.]+)\)/))) return `jump point ${s(r[1])} → ${s(r[2])} (match ${r[3]})`;
+  if ((r = m.match(/own (build-up|bridge) @(\d+)s -> (\w+)/))) return `blends into its own ${r[1]} at ${s(r[2])}, leading to ${r[3]}`;
+  if (d.kind === 'stem remix') return `remixes stems: ${m}`;
+  if (kindOf(d) === 'change') return `changes song to “${d.title}” · ${m}`;
+  return m;
+}
+
+// --- layout -------------------------------------------------------------------------------------------------
+const LW = 118, LANES = [
+  ['mission', 'Mission', 30], ['inten', 'Crowd level', 46], ['nsong', 'B · net song', 34], ['npart', 'B · song part', 14],
+  ['loud', 'Loudness', 52], ['stems', 'B · stem gains', 40], ['ppart', 'A · song part', 14], ['psong', 'A · played song', 34]];
+let LY = {}, H = 0;
+{ let y = 22; for (const [k, , h] of LANES) { LY[k] = [y, h]; y += h + 9; } H = y + 2; }
+const W = () => $('tl').clientWidth || 1200;
+const X = t => LW + (t - view[0]) / (view[1] - view[0]) * (W() - LW - 8);
+const T = x => view[0] + (x - LW) / (W() - LW - 8) * (view[1] - view[0]);
+const el = (tag, at, parent, txt) => { const n = document.createElementNS(NS, tag); for (const k in at) n.setAttribute(k, at[k]); if (txt != null) n.textContent = txt; parent.append(n); return n; };
+const dur = () => cur ? cur.minutes * 60 : 1;
+const at = (arr, t, i0 = 0, i1 = 1) => arr.find(r => r[i0] <= t && t < r[i1]);
+
+function draw() {
+  if (!cur) return;
+  const svg = $('tl'); svg.innerHTML = ''; svg.setAttribute('height', H);
+  const w = W(), [v0, v1] = view, clipW = w - LW - 8;
+  const defs = el('defs', {}, svg), cp = el('clipPath', {id: 'c'}, defs); el('rect', {x: LW, y: 0, width: clipW, height: H}, cp);
+  const pat = el('pattern', {id: 'hatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'}, defs);
+  el('rect', {width: 6, height: 6, fill: '#4b3f5e'}, pat); el('line', {x1: 0, y1: 0, x2: 0, y2: 6, stroke: '#7a6a90', 'stroke-width': 2}, pat);
+  const g = el('g', {'clip-path': 'url(#c)'}, svg);
+  // time grid
+  const step = [5, 10, 15, 30, 60, 120, 300].find(s => (v1 - v0) / s <= 14) || 600;
+  for (let t = Math.ceil(v0 / step) * step; t <= v1; t += step) {
+    el('line', {x1: X(t), x2: X(t), y1: 16, y2: H, stroke: '#23272e'}, g);
+    el('text', {x: X(t) + 3, y: 12, class: 'tick'}, svg, mmss(t));
+  }
+  for (const [k, name] of LANES) el('text', {x: 4, y: LY[k][0] + LY[k][1] / 2 + 4, class: 'lab'}, svg, name);
+  const vis = (a, b) => b >= v0 && a <= v1;
+  const box = (k, a, b, fill, extra = {}) => vis(a, b) && el('rect', Object.assign({x: X(a), y: LY[k][0], width: Math.max(.5, X(b) - X(a)), height: LY[k][1], fill}, extra), g);
+
+  // 1. mission: state band + objective bars
+  const tele = cur.tele || [];
+  let run = null;
+  const flush = r => r && box('mission', r[0], r[1], STATE[r[2]] || '#1b1f25', {y: LY.mission[0] + 12, height: LY.mission[1] - 12});
+  tele.forEach((q, i) => { const st = q[1] || 'none', t1 = (tele[i + 1] || [q[0] + 1])[0];
+    if (run && run[2] === st) run[1] = t1; else { flush(run); run = [q[0], t1, st]; } }); flush(run);
+  run = null;
+  const flushO = r => { if (!r || !r[2] || !vis(r[0], r[1])) return; const x0 = Math.max(X(r[0]), LW), x1 = Math.min(X(r[1]), w);
+    el('rect', {x: x0, y: LY.mission[0], width: x1 - x0, height: 10, fill: '#3a414b', rx: 2}, g);
+    el('text', {x: x0 + 3, y: LY.mission[0] + 8.5, style: 'font-size:9.5px'}, g, OBJ[r[2]] || r[2]); };
+  tele.forEach((q, i) => { const o = q[3], t1 = (tele[i + 1] || [q[0] + 1])[0];
+    if (run && run[2] === o) run[1] = t1; else { flushO(run); run = [q[0], t1, o]; } }); flushO(run);
+
+  // 2. intensity: gate shading, level area, surges
+  const gm = cur.game || [], [iy, ih] = LY.inten, mx = Math.max(4, ...gm.map(q => q[1]));
+  gm.forEach((q, i) => { const t1 = (gm[i + 1] || [q[0] + 2])[0]; if (q[3]) box('inten', q[0], t1, 'var(--gate)'); });
+  if (gm.length) {
+    let d = `M${X(gm[0][0])},${iy + ih}`; gm.forEach(q => d += `L${X(q[0])},${iy + ih - q[1] / mx * (ih - 4)}`);
+    d += `L${X(gm[gm.length - 1][0])},${iy + ih}Z`; el('path', {d, fill: 'rgba(230,232,235,.16)', stroke: '#c9cdd2', 'stroke-width': 1.4}, g);
+    [[3, 'full crowd'], [4, 'boss']].forEach(([v, n]) => { const y = iy + ih - v / mx * (ih - 4);
+      el('line', {x1: LW, x2: w, y1: y, y2: y, stroke: '#3a414b', 'stroke-dasharray': '2 4'}, g); el('text', {x: LW + 4, y: y + (v === 4 ? 10 : -2), class: 'tick'}, g, n); });
+    gm.filter(q => q[2] && vis(q[0], q[0])).forEach(q => el('path', {d: `M${X(q[0]) - 5},${iy + 8}L${X(q[0]) + 5},${iy + 8}L${X(q[0])},${iy}Z`, fill: '#fff'}, g));
+  }
+
+  // 3/7. songs + 4/6. parts
+  const songs = (k, lanes) => (lanes?.songs || []).forEach((s, i) => {
+    if (!vis(s[0], s[1])) return;
+    const prev = lanes.songs[i - 1], same = prev && prev[2] === s[2];
+    box(k, s[0], s[1], i % 2 ? '#262c34' : '#20252c', {stroke: '#3a414b'});
+    const x0 = Math.max(X(s[0]), LW) + 4, room = X(s[1]) - x0 - 4;
+    if (room > 40) {
+      el('text', {x: x0, y: LY[k][0] + 13}, g, same ? `@${mmss(s[4])}` : s[3]);
+      if (!same && room > 90) el('text', {x: x0, y: LY[k][0] + 27, class: 'tick'}, g, `from ${mmss(s[4])} of the song`);
+    } else if (same && room > 18) el('text', {x: x0, y: LY[k][0] + 13, class: 'tick'}, g, '@');
+  });
+  const parts = (k, lanes) => (lanes?.parts || []).forEach(p => box(k, p[0], p[1], p[2] === 'build' || p[2] === 'bridge' ? 'url(#hatch)' : (ROLE[p[2]] || '#24272c')));
+  // song-length budget: where each net song has played its own length (+-15 s window to blend out)
+  (() => { const S_ = cur.net_lanes?.songs || []; let st = null;
+    S_.forEach((s, i) => { if (!i || S_[i - 1][2] !== s[2]) st = s[0];
+      const nx = S_[i + 1]; if (nx && nx[2] === s[2]) return;            // last block of this song run
+      const L = s[5]; if (!L) return; const due = st + L, [yy, hh] = LY.nsong;
+      if (vis(due - 15, due + 15)) {
+        el('rect', {x: X(due - 15), y: yy, width: X(due + 15) - X(due - 15), height: hh, fill: 'rgba(240,228,66,.10)'}, g);
+        el('line', {x1: X(due), x2: X(due), y1: yy, y2: yy + hh, stroke: '#F0E442', 'stroke-dasharray': '3 3'}, g);
+        el('text', {x: X(due) + 3, y: yy + hh - 3, class: 'tick'}, g, `song length ${mmss(L)}`); }
+      if (due + 15 < s[1] && vis(due + 15, s[1])) el('rect', {x: X(due + 15), y: yy + hh - 3, width: X(s[1]) - X(due + 15), height: 3, fill: '#ef7b45'}, g);
+    }); })();
+  songs('nsong', cur.net_lanes); parts('npart', cur.net_lanes); parts('ppart', cur.played_lanes); songs('psong', cur.played_lanes);
+  (cur.played_changes || []).forEach(([t, nw]) => vis(t, t) && el('line', {x1: X(t), x2: X(t), y1: LY.psong[0] - 3, y2: LY.psong[0] + LY.psong[1] + 3, stroke: nw ? '#fff' : '#6b7480', 'stroke-width': nw ? 2 : 1}, g));
+
+  // net moves on the song lane
+  const [sy, sh] = LY.nsong;
+  cur.decisions.forEach(d => {
+    const k = kindOf(d); if (filt.size && !filt.has(k)) return; if (!vis(d.t, d.t)) return;
+    const x = X(d.t), c = KCOL[k] || '#fff', mk = el('g', {style: 'cursor:pointer'}, g);
+    el('line', {x1: x, x2: x, y1: sy - 4, y2: sy + sh + 4, stroke: c, 'stroke-width': k === 'change' ? 2.5 : 1.6}, mk);
+    if (k === 'change') el('rect', {x: x - 5, y: sy - 9, width: 10, height: 10, fill: d.forced ? 'none' : c, stroke: c, 'stroke-width': 2, rx: 2}, mk);
+    else if (k === 'lead') el('path', {d: `M${x - 6},${sy}L${x + 6},${sy}L${x},${sy - 9}Z`, fill: c}, mk);
+    else if (k === 'stem') el('circle', {cx: x, cy: sy - 4, r: 4, fill: c}, mk);
+    else el('path', {d: `M${x - 5},${sy - 9}L${x + 5},${sy - 4.5}L${x - 5},${sy}Z`, fill: c}, mk);
+    mk.onclick = e => { e.stopPropagation(); seek(d.t - 3); };
+  });
+
+  // 5. loudness: what you hear, net vs played (same unit, one axis)
+  const L = cur.loud, [ly, lh] = LY.loud;
+  if (L) {
+    const lo = -45, hi = -5, Y = v => ly + lh - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo) * lh;
+    const line = (arr, col, dash) => { const n = 4, pts = []; // 2 s smoothing
+      for (let i = 0; i < arr.length; i += n) { const t = i * L.hop; if (t < v0 - 4 || t > v1 + 4) continue;
+        const sl = arr.slice(i, i + n); pts.push(`${X(t + n * L.hop / 2)},${Y(sl.reduce((a, b) => a + b, 0) / sl.length)}`); }
+      if (pts.length) el('path', {d: 'M' + pts.join('L'), fill: 'none', stroke: col, 'stroke-width': 1.6, 'stroke-dasharray': dash || ''}, g); };
+    line(L.played, '#8b949e', '4 3'); line(L.net, '#e6e8eb');
+  }
+
+  // 5b. stem gains the net rides (drums / bass / top), 0..1
+  const SG = cur.stems || [], [gy, gh] = LY.stems;
+  if (SG.length) {
+    [[1, '#d9a648', ''], [2, '#8b949e', '4 3'], [3, '#e6e8eb', '']].forEach(([k, col, dash]) => {
+      const pts = SG.filter(q => q[0] >= v0 - 4 && q[0] <= v1 + 4).map(q => `${X(q[0])},${gy + gh - q[k] * (gh - 2)}`);
+      if (pts.length) el('path', {d: 'M' + pts.join('L'), fill: 'none', stroke: col, 'stroke-width': 1.6, 'stroke-dasharray': dash}, g); });
+  } else el('text', {x: LW + 6, y: gy + gh / 2 + 4, class: 'tick'}, g, 'this net has no stem output');
+  // playhead + hover line
+  el('line', {id: 'ph', x1: 0, x2: 0, y1: 16, y2: H, stroke: 'var(--brass)', 'stroke-width': 2}, svg);
+  el('line', {id: 'hv', x1: -9, x2: -9, y1: 16, y2: H, stroke: '#ffffff55', 'stroke-dasharray': '3 3'}, svg);
+  drawOverview(); tick(true);
+}
+
+function drawOverview() {
+  const svg = $('ov'); svg.innerHTML = ''; const w = svg.clientWidth || 1200, D = dur(), x = t => LW + t / D * (w - LW - 8);
+  el('text', {x: 4, y: 21, class: 'lab'}, svg, 'Whole mission');
+  const tele = cur.tele || [];
+  tele.forEach((q, i) => { const t1 = (tele[i + 1] || [q[0] + 1])[0]; if (q[1]) el('rect', {x: x(q[0]), y: 4, width: Math.max(.6, x(t1) - x(q[0])), height: 14, fill: STATE[q[1]] || '#1b1f25'}, svg); });
+  cur.decisions.forEach(d => { const k = kindOf(d); if (filt.size && !filt.has(k)) return;
+    el('rect', {x: x(d.t) - .5, y: k === 'change' ? 19 : 22, width: k === 'change' ? 2 : 1, height: k === 'change' ? 12 : 8, fill: KCOL[k] || '#fff'}, svg); });
+  el('rect', {id: 'win', x: x(view[0]), y: 1, width: Math.max(3, x(view[1]) - x(view[0])), height: 31, fill: 'rgba(217,166,72,.10)', stroke: 'var(--brass)', rx: 3}, svg);
+  el('line', {id: 'oph', x1: 0, x2: 0, y1: 0, y2: 34, stroke: 'var(--brass)', 'stroke-width': 1.5}, svg);
+}
+let drag = null;
+$('ov').onmousedown = e => { if (!cur) return; const svg = $('ov'), r = svg.getBoundingClientRect(), D = dur(), t = (e.clientX - r.left - LW) / (r.width - LW - 8) * D;
+  follow = false; $('follow').classList.remove('on');
+  if (t < view[0] || t > view[1]) setView(t - (view[1] - view[0]) / 2);
+  drag = {t0: t, v: view.slice()}; };
+window.addEventListener('mouseup', () => drag = null);
+window.addEventListener('mousemove', e => { if (!drag) return; const r = $('ov').getBoundingClientRect(), t = (e.clientX - r.left - LW) / (r.width - LW - 8) * dur();
+  setView(drag.v[0] + t - drag.t0); });
+
+function setView(v0) { const span = zoom || dur(); v0 = Math.max(0, Math.min(dur() - span, v0)); view = [v0, v0 + span]; draw(); }
+
+function tick(fromDraw) {
+  if (!cur) return;
+  const t = act().currentTime;
+  $('clock').textContent = `${mmss(t)} / ${mmss(dur())}`;
+  if (!fromDraw && follow && zoom && !act().paused && (t < view[0] || t > view[1] - (view[1] - view[0]) * .1)) { setView(t - zoom * .2); return; }
+  const ph = $('ph'); if (ph) { const x = X(t); ph.setAttribute('x1', x); ph.setAttribute('x2', x); ph.style.display = x < LW ? 'none' : ''; }
+  const ov = $('ov'), oph = $('oph'); if (oph) { const x = LW + t / dur() * ((ov.clientWidth || 1200) - LW - 8); oph.setAttribute('x1', x); oph.setAttribute('x2', x); }
+  if (hoverT == null) readout(t);
+  let now = null; document.querySelectorAll('#rows tr.mv').forEach(r => { r.classList.remove('now'); if (+r.dataset.t <= t + .01) now = r; });
+  if (now) now.classList.add('now');
+}
+
+function readout(t) {
+  if (!cur.tele) return;
+  const q = cur.tele.filter(r => r[0] <= t).pop(), g = (cur.game || []).filter(r => r[0] <= t).pop();
+  const lane = (L, t) => { const s = at(L?.songs || [], t), p = at(L?.parts || [], t);
+    return s ? `${esc(s[3])} <span class="faint">@${mmss(s[4] + (t - s[0]))}</span> · ${p ? p[2] + ' (' + p[3] + ')' : '–'}` : '–'; };
+  const d = cur.decisions.filter(d => d.t <= t).pop();
+  const li = cur.loud ? Math.floor(t / cur.loud.hop) : -1;
+  $('readout').classList.remove('muted');
+  $('readout').innerHTML = `
+    <div><span class="k">time</span><b>${mmss(t)}</b> ${hoverT != null ? '<span class="faint">(hover)</span>' : ''}</div>
+    <div><span class="k">mission</span>${q ? `<b>${q[1] || 'no state'}</b>${q[2] ? ' · ' + q[2] : ''} ${q[3] ? '· <b>' + (OBJ[q[3]] || q[3]) + '</b>' : ''}${q[6] ? ' · resting' : ''}` : '–'}</div>
+    <div><span class="k">enemies</span>${q ? `${q[4]} within 20 m · ${q[5]} kills` : '–'}</div>
+    <div><span class="k">crowd level</span>${g ? `${g[1]} of 3${g[1] >= 4 ? ' (boss)' : ''}${g[2] ? ' · <b>surge</b>' : ''} · song change ${g[3] ? '<b style="color:var(--k-change)">allowed</b>' : 'not allowed'}` : '–'}</div>
+    <div><span class="k">B · net</span>${lane(cur.net_lanes, t)}</div>
+    <div><span class="k">A · played</span>${lane(cur.played_lanes, t)}</div>
+    <div><span class="k">stems</span>${(() => { const s = (cur.stems || []).filter(r => r[0] <= t).pop(); return s ? `drums ${s[1].toFixed(2)} · bass ${s[2].toFixed(2)} · top ${s[3].toFixed(2)}` : '–'; })()}</div>
+    <div><span class="k">loudness</span>${li >= 0 && cur.loud.net[li] != null ? `net ${(+cur.loud.net[li]).toFixed(1)} dB · played ${(+cur.loud.played[li]).toFixed(1)} dB` : '–'}</div>
+    <div title="${esc(d ? moveWords(d) : '')}"><span class="k">last move</span>${d ? `${mmss(d.t)} ${esc(moveWords(d))}` : '–'}</div>`;
+}
+
+function table() {
+  const ds = cur.decisions.filter(d => !filt.size || filt.has(kindOf(d)));
+  $('rows').innerHTML = ds.map(d => { const k = kindOf(d), kc = KINDS.find(x => x[0] === k);
+    return `<tr class="mv" data-t="${d.t}"><td>${mmss(d.t)}</td>
+      <td><span class="kc" style="background:${KCOL[k] || '#ddd'}">${kc ? kc[1].split(' (')[0] : d.kind}</span>${d.forced ? ' <span class="faint">forced</span>' : ''}</td>
+      <td>${esc(moveWords(d))}</td>
+      <td class="muted">${esc(d.why || (d.gate_open ? 'change allowed' : 'in-song only'))}</td>
+      <td class="muted">${d.pos != null ? mmss(d.pos) + ' of the song' : ''}${d.part ? ' · ' + d.part : ''} · ${mmss(d.song_s)} into it</td>
+      <td class="alts">${(d.alts || []).filter(a => a[0] !== d.move).slice(0, 3).map(a => `${esc(a[0])} (${a[2]})`).join('<br>')}${d.keep_score != null ? `<br>keep (${d.keep_score})` : ''}</td></tr>`; }).join('');
+  document.querySelectorAll('#rows tr.mv').forEach(r => r.onclick = () => { seek(+r.dataset.t - 3); if (act().paused) toggle(); });
+}
+
+function filters() {
+  const n = k => cur.decisions.filter(d => kindOf(d) === k).length;
+  $('filt').innerHTML = '<span class="muted" style="font-size:.82rem">show:</span>' + KINDS.map(([k, name, c]) =>
+    `<button data-k="${k}" class="${filt.has(k) ? 'on' : ''}" style="font-size:.82rem;padding:3px 9px"><span class="sw" style="background:${c}"></span> ${name} · ${n(k)}</button>`).join('') +
+    `<button data-k="" style="font-size:.82rem;padding:3px 9px">all</button>`;
+  $('filt').querySelectorAll('button').forEach(b => b.onclick = () => { const k = b.dataset.k;
+    if (!k) filt.clear(); else filt.has(k) ? filt.delete(k) : filt.add(k); filters(); table(); draw(); });
+  $('legend').innerHTML = KINDS.map(([k, name, c]) => `<span><span class="sw" style="background:${c}"></span>${name}</span>`).join('') +
+    ' <span>□ forced change (song ran out)</span><span>▲ surge</span><span><span class="sw" style="background:var(--gate);outline:1px solid #3fcf9f55"></span>song change allowed</span>' +
+    Object.entries(STATE).map(([k, c]) => `<span><span class="sw" style="background:${c}"></span>${k}</span>`).join('') +
+    ['explore', 'skirmish', 'horde', 'peak'].map(k => `<span><span class="sw" style="background:${ROLE[k]}"></span>${k} part</span>`).join('') +
+    '<span><span class="sw" style="background:#4b3f5e;outline:1px dashed #7a6a90"></span>build / bridge part</span>' +
+    '<span style="color:#d9a648">━ drums</span><span style="color:#8b949e">┅ bass</span><span>━ top/melody</span> <span><span class="sw" style="background:rgba(240,228,66,.3)"></span>song-length window (±15 s)</span><span style="color:#ef7b45">▁ song overdue</span><span>━ net loudness</span><span style="color:#8b949e">┅ played loudness</span><span>│ white = played song change</span>';
+}
+
+function summary() {
+  const D = cur.minutes, ch = cur.decisions.filter(d => kindOf(d) === 'change'), n = k => cur.decisions.filter(d => kindOf(d) === k).length;
+  $('sum').innerHTML = [`<span class="chip">model <b>${esc(cur.model || '?')}</b></span>`, `<span class="chip">made <b>${cur.made}</b></span>`,
+    `<span class="chip"><b>${D}</b> min</span>`, `<span class="chip"><b>${cur.decisions.length}</b> moves</span>`,
+    `<span class="chip"><b>${(ch.length / D * 10).toFixed(1)}</b> song changes / 10 min (${ch.filter(d => d.forced).length} forced)</span>`,
+    `<span class="chip">jumps <b>${n('jump') + n('free')}</b> (${n('free')} free)</span>`, `<span class="chip">stem remixes <b>${n('stem')}</b></span>`,
+    `<span class="chip">builds/bridges <b>${n('lead')}</b></span>`,
+    `<span class="chip">played: <b>${(cur.played_changes || []).filter(c => c[1]).length}</b> song changes</span>`].join('');
+}
+
+function load(i) {
+  cur = items[i]; A.src = cur.played; B.src = cur.net; A.currentTime = B.currentTime = 0; filt.clear();
+  $('readout').innerHTML = cur.tele ? '' : '<span class="muted">This replay was made before the timeline data existed: re-run the shadow to see mission, song parts and loudness.</span>';
+  summary(); filters(); table(); setView(0);
+}
+function seek(t) { t = Math.max(0, Math.min(dur() - .1, t)); A.currentTime = B.currentTime = t; if (zoom && (t < view[0] || t > view[1])) setView(t - zoom * .2); tick(true); }
+function setSide(s) { const t = act().currentTime, playing = !act().paused; side = s; act().currentTime = t; other().pause(); if (playing) act().play();
+  $('ba').classList.toggle('on', s === 'A'); $('bb').classList.toggle('on', s === 'B'); }
+function toggle() { if (act().paused) { other().pause(); act().play(); $('play').textContent = '❚❚ Pause'; } else { act().pause(); $('play').textContent = '▶ Play'; } }
+$('ba').onclick = () => setSide('A'); $('bb').onclick = () => setSide('B'); $('play').onclick = toggle;
+document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => { zoom = +b.dataset.z; document.querySelectorAll('[data-z]').forEach(x => x.classList.toggle('on', x === b));
+  setView(zoom ? act().currentTime - zoom * .2 : 0); });
+$('follow').onclick = () => { follow = !follow; $('follow').classList.toggle('on', follow); };
+const tl = $('tl');
+tl.onclick = e => { const r = tl.getBoundingClientRect(), x = e.clientX - r.left; if (x > LW) seek(T(x)); };
+tl.onmousemove = e => { const r = tl.getBoundingClientRect(), x = e.clientX - r.left; if (x < LW || !cur) return;
+  hoverT = T(x); const hv = $('hv'); hv.setAttribute('x1', x); hv.setAttribute('x2', x); readout(hoverT); };
+tl.onmouseleave = () => { hoverT = null; const hv = $('hv'); if (hv) { hv.setAttribute('x1', -9); hv.setAttribute('x2', -9); } };
+tl.onwheel = e => { if (!cur) return; e.preventDefault(); const r = tl.getBoundingClientRect(), tc = T(e.clientX - r.left), span = view[1] - view[0];
+  const ns = Math.max(20, Math.min(dur(), span * (e.deltaY > 0 ? 1.25 : .8))); zoom = ns; document.querySelectorAll('[data-z]').forEach(x => x.classList.remove('on'));
+  const v0 = tc - (tc - view[0]) / span * ns; follow = false; $('follow').classList.remove('on'); setView(v0); };
+document.onkeydown = e => { if (e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); toggle(); } else if (e.key === 'a' || e.key === 'A') setSide('A');
+  else if (e.key === 'b' || e.key === 'B') setSide('B'); else if (e.key === 'ArrowLeft') seek(act().currentTime - 5);
+  else if (e.key === 'ArrowRight') seek(act().currentTime + 5); };
+window.onresize = () => draw();
+setInterval(() => tick(false), 200);
+fetch('shadow/index.json?' + Date.now()).then(r => r.json()).then(j => {
+  items = j.slice().reverse();
+  const nn = v => v === 'None' || v === '' ? null : v;   // the log writes missing values as the text None
+  items.forEach(it => (it.tele || []).forEach(q => { q[1] = nn(q[1]); q[2] = nn(q[2]); q[3] = nn(q[3]); }));
+  $('pick').innerHTML = items.map((it, i) => `<option value="${i}">mission ${it.mission + 1} · ${it.minutes} min · ${it.recording.replace('.jsonl', '')} · ${it.model || ''}</option>`).join('');
+  $('pick').onchange = e => load(+e.target.value); if (items.length) load(0);
+}).catch(() => { $('sum').textContent = 'No shadow replays yet.'; });
+</script>

@@ -444,13 +444,11 @@ def gen_name(p: dict) -> str:
 
 def register_gen(style: str) -> bool:
     """Make a generated style known to the renderer (LEAD_STYLES / LAYER_STYLES)."""
-    global LAYER_STYLES
     p = gen_parse(style)
     if p is None:
         return False
     LEAD_STYLES[style] = p["L"]
-    if style not in LAYER_STYLES:
-        LAYER_STYLES = LAYER_STYLES + (style,)
+    LAYER_STYLES.add(style)
     return True
 
 
@@ -564,6 +562,8 @@ RECIPE_STYLES = tuple(f"{r}{L}{h}" for r in RECIPES for L in (4, 8) for h in (""
 # 2026-12-03: "breakdown" and "hookover" were added to RECIPES after LAYER_STYLES was written, so they never took the
 # layered path - they rendered as the 1-bar drum fill (the lead-in branch's fallback). Every recipe is a layered blend.
 LAYER_STYLES = LAYER_STYLES + tuple(x for x in RECIPE_STYLES if x not in LAYER_STYLES)
+# 2026-12-11: only ever used for membership; a set, so register_gen stays O(1) (the growing tuple made pass 5 quadratic)
+LAYER_STYLES = set(LAYER_STYLES)
 RECIPE_NAMES = {"melfirst": "Melody first", "rhyfirst": "Rhythm first", "drumbridge": "Drum bridge",
                 "basscarry": "Bass carry", "hookover": "Hook over"}
 
@@ -1632,8 +1632,13 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
         ref_db = 20 * np.log10(np.sqrt(np.mean(buf[max(0, n - int(1.5 * SR)):] ** 2)) + 1e-9)
         _gp = gen_parse(style)
         loud = bool(_gp and _gp.get("loud"))                         # a loud tease: hook/sound at full level
+        # a hand-over (gpu_routes.handover): beats that can't lock - nothing of either song may play over the other's beat
+        hand = bool(_gp and min(_gp["b"][:2]) > max(_gp["a"][:2]) and _gp["a"][2] == _gp["b"][2] and not _gp["hook"][0]
+                    and not _gp["trail"] and not _gp.get("ramp"))
         plan, gap_at = _adapt_plan(layer_plan(style, lands_on_drop(B, t_new + m / SR)), layers, ref_db, L, m,
-                                   keep_beat=src is not None and not style.startswith("breakdown"))   # 2026-11-26: unlocked = never refill A's beat over B
+                                   keep_beat=src is not None and not style.startswith("breakdown") and not hand)   # 2026-11-26: unlocked = never refill A's beat over B
+        if hand:
+            gap_at = None
         plan0 = {p["lane"]: p["pts"] for p in plan}                      # as planned, before your tweak
         if TWEAKS:
             plan = _tw_plan(plan, L)
@@ -1648,6 +1653,8 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
         a_times = src if src is not None else t_old + np.arange(m) / SR * sp
         vg = _VoxGuard(A, a_times, B, t_new, m, period_at(B, t_new))
         duck = vg.duck_a(P["A melody"], P["B melody"])
+        if duck is not None:                                       # 2026-12-12 user: no channel popping out and back for a
+            duck = np.minimum.accumulate(duck, axis=0)             # beat - the song that's leaving stays ducked
         if duck is not None and SR_ is not None and "A melody" in SR_:
             SR_["A melody"][4] = duck                                  # A's singing ducked under B's: a multiplier
         a_raw = a_ml                                                   # uncut: the lane's picture, A's sound layer
@@ -1772,8 +1779,9 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
                 if a_acc is not None:
                     a_acc[g0:] += add
         nlanes = len(plan)
-        mix = _sprinkle_sounds(mix, A, B, a_ml, t_new, m, plan, L, loud=loud,    # user-isolated signature sounds
-                               vg=vg, pa=P["A melody"], pb=P["B melody"], a_acc=a_acc, ref_db=ref_db, raw=SR_)
+        if not hand:
+            mix = _sprinkle_sounds(mix, A, B, a_ml, t_new, m, plan, L, loud=loud,    # user-isolated signature sounds
+                                   vg=vg, pa=P["A melody"], pb=P["B melody"], a_acc=a_acc, ref_db=ref_db, raw=SR_)
         LAST_PLAN = LAST_PLAN + plan[nlanes:]                          # show them on the trainer too
         LAST_PLAN = [dict(p, **({"wave": WAVES[p["lane"]]} if p["lane"] in WAVES else {}))
                      for p in LAST_PLAN if p["lane"] not in SILENT          # silent lanes: not shown, not stored

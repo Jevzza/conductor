@@ -3,7 +3,9 @@
   1. points everything at the mod folder (data/, runtime/bin ffmpeg, HF models in data/hf)
   2. first launch (or a new requirements.lock): installs the Python packages into runtime/python,
      with progress in the game's on-screen bar (the same file "Add playlist" uses)
-  3. runs the app (python -m conductor run --background)
+  3. puts the shipped files in data/: starting models (seed, never over the user's own), and the Conductor net,
+     its calibration and the game profile (shipped, always this package's version)
+  4. runs the app (python -m conductor run --background), or the standalone page (boot standalone [--port N] [--lan])
 """
 from __future__ import annotations
 
@@ -76,9 +78,18 @@ def _lock_hash() -> str:
     return h + ("|" + torch_flavour() if LINUX and h else "")
 
 
+def _installed() -> bool:
+    """Are the packages really there? Replacing the mod folder but keeping data/ (as INSTALL.md says to update) removes
+    them and leaves the stamp in data/."""
+    import importlib.util
+    return not PORTABLE or importlib.util.find_spec("torch") is not None
+
+
 def needs_setup() -> bool:
     if not PORTABLE:
         return False
+    if not _installed():
+        return True
     try:
         return open(STAMP, encoding="utf-8").read().strip() != _lock_hash()
     except OSError:
@@ -129,7 +140,10 @@ def setup() -> bool:
     """pip install -r runtime/requirements.lock into runtime/python. ~3.5 GB download (CUDA torch)."""
     if LINUX:
         return setup_linux()
-    _report(0.0, "First start: getting Conductor ready (one-time download, ~3.5 GB)")
+    first = not _installed()                           # else an update: only what's new in the lock is fetched
+    what = "First start" if first else "Update"
+    _report(0.0, "First start: getting Conductor ready (one-time download, ~3.5 GB)" if first else
+            "Update: checking Conductor's Python packages")
     cmd = [sys.executable, "-m", "pip", "install", "--no-warn-script-location", "--progress-bar", "off",
            "--disable-pip-version-check", "--find-links", os.path.join(RUNTIME, "wheels"), "-r", LOCK_FILE]
     p = subprocess.Popen(cmd, cwd=RUNTIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -143,11 +157,11 @@ def setup() -> bool:
         if m:
             seen += 1
             last = re.split(r"[=<>!~;\[]", m.group(1))[0]
-            _report(0.75 * min(1.0, seen / EXPECTED), f"First start: finding {last} ({seen} packages)")
+            _report(0.75 * min(1.0, seen / EXPECTED), f"{what}: finding {last} ({seen} packages)")
         elif line.lstrip().startswith("Downloading "):
             d = re.match(r"\s*Downloading (?:\S*/)?([A-Za-z0-9_.]+?)-\d\S*\s*\(([\d.]+ [kMG]B)\)", line)
             if d:
-                _report(0.75 * min(1.0, seen / EXPECTED), f"First start: downloading {d.group(1)} ({d.group(2)})")
+                _report(0.75 * min(1.0, seen / EXPECTED), f"{what}: downloading {d.group(1)} ({d.group(2)})")
         elif line.startswith("Installing collected packages"):
             phase = "install"
             t_inst = time.time()
@@ -155,7 +169,7 @@ def setup() -> bool:
             def tick():          # pip is silent while it unpacks (torch alone ~ 5 GB on disk): keep the bar moving
                 while p.poll() is None:
                     mins = (time.time() - t_inst) / 60
-                    _report(0.8 + 0.18 * (1 - 0.5 ** (mins / 3)), f"First start: installing ({mins:.0f} min so far)")
+                    _report(0.8 + 0.18 * (1 - 0.5 ** (mins / 3)), f"{what}: installing ({mins:.0f} min so far)")
                     time.sleep(5)
             import threading
             threading.Thread(target=tick, daemon=True).start()
@@ -170,7 +184,7 @@ def setup() -> bool:
 
 
 def seed() -> int:
-    """Shipped models + profile (app/seed) -> data/ on first run. Never overwrites: data/ is the user's."""
+    """Shipped starting models (app/seed) -> data/ on first run. Never overwrites: data/ is the user's."""
     import shutil
     src_root, n = os.path.join(MOD, "app", "seed"), 0
     for root, _, files in os.walk(src_root):
@@ -182,6 +196,67 @@ def seed() -> int:
                 shutil.copy2(src, dst)
                 n += 1
     return n
+
+
+def shipped() -> int:
+    """The Conductor net, its calibration, the game profile (app/shipped) -> data/. Unlike seed() these are the package's, not the
+    user's: an updated package replaces them, and what an older package put there and this one doesn't have goes."""
+    import filecmp
+    import shutil
+    src_root, listing, n, rels = os.path.join(MOD, "app", "shipped"), os.path.join(HOME, ".shipped"), 0, []
+    for root, _, files in os.walk(src_root):
+        rels += [os.path.relpath(os.path.join(root, f), src_root).replace(os.sep, "/") for f in files]
+    try:
+        with open(listing, encoding="utf-8") as fh:
+            old = [l.strip() for l in fh if l.strip()]
+    except OSError:
+        old = []
+    try:
+        for rel in sorted(rels):
+            src, dst = os.path.join(src_root, rel), os.path.join(HOME, rel)
+            if os.path.exists(dst) and filecmp.cmp(src, dst, shallow=False):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if rel not in old and os.path.exists(dst):     # not put there by this: might be the user's own version
+                shutil.copy2(dst, dst + ".old")
+            shutil.copy2(src, dst + ".tmp")
+            os.replace(dst + ".tmp", dst)
+            n += 1
+        for rel in set(old) - set(rels):
+            if os.path.exists(os.path.join(HOME, rel)):
+                os.remove(os.path.join(HOME, rel))
+        if sorted(old) != sorted(rels):
+            with open(listing, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(sorted(rels)) + "\n")
+    except OSError as e:                               # another Conductor has one open: next start does it
+        print("shipped files:", e, flush=True)
+    return n
+
+
+def clear_interrupted() -> bool:
+    """A playlist job that died (PC switched off, process killed) leaves its lock and a "running" progress line behind,
+    and no playlist could be added again. Neither is touched while a job is running."""
+    lock = os.path.join(HOME, "cache", "ingest.lock")
+    try:
+        with open(PROGRESS, encoding="utf-8") as fh:
+            running = fh.readline().split("|")[2:3] == ["running"]
+    except (OSError, ValueError):
+        running = False
+    if not running and not os.path.exists(lock):
+        return False
+    try:
+        import psutil
+        for p in psutil.process_iter(["cmdline"]):
+            c = p.info["cmdline"] or []
+            if "conductor.addlist" in c or ("conductor" in c and "ingest" in c):
+                return False
+        if os.path.exists(lock):
+            os.remove(lock)
+    except (ImportError, OSError):
+        return False
+    if running:
+        _report(0.0, "A playlist was interrupted - add or pick it again and it carries on", "error")
+    return True
 
 
 class _Tee:
@@ -201,13 +276,21 @@ class _Tee:
     def flush(self):
         pass
 
+    def __getattr__(self, n):          # isatty, encoding, fileno...: the log file's
+        return getattr(self.fs[0], n)
+
 
 def main() -> int:
     _env()
     standalone = sys.argv[1:2] == ["standalone"]
     log = open(os.path.join(HOME, "boot.log"), "a", encoding="utf-8", buffering=1)
+    if standalone and sys.__stdout__:
+        try:
+            sys.__stdout__.reconfigure(errors="replace")     # a song title the console can't show must not eat the line
+        except (AttributeError, ValueError):
+            pass
     sys.stdout = sys.stderr = _Tee(log, sys.__stdout__) if standalone and sys.__stdout__ else log
-    if standalone and needs_setup():
+    if standalone and not _installed():
         print("First start: installing Conductor's Python packages (one time, about 3.5 GB). "
               "This takes a while - leave this window open.", flush=True)
     print(f"\n===== boot {time.strftime('%Y-%m-%d %H:%M:%S')}  home={HOME}  portable={PORTABLE}", flush=True)
@@ -217,11 +300,18 @@ def main() -> int:
         guard.bind(("127.0.0.1", 47390))     # one boot at a time: the mod relaunches every 60 s while setup runs
     except OSError:
         print("another boot is running (setup in progress); exiting", flush=True)
+        if standalone:
+            print("Conductor is already installing (started from the game, or another window). "
+                  "Try again when that's done.", flush=True)
+            return 1
         return 0
     if needs_setup() and not setup():
         return 1
     guard.close()
     seed()
+    if shipped():
+        print("installed this package's net and profile", flush=True)
+    clear_interrupted()
     from .__main__ import main as app_main
     if standalone:
         sys.argv = ["conductor"] + sys.argv[1:]

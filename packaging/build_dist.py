@@ -5,9 +5,10 @@ r"""Build the drop-in mod folder (build/conductor) and its zip from this repo.
 Needs build/conductor/runtime/ first (see packaging/README-build.md): the Windows embeddable Python 3.13
 with pip in runtime/python, ffmpeg.exe + ffprobe.exe in runtime/bin, and the wheels pip can't fetch
 (madmom, beat-this) in runtime/wheels. Regenerates app/conductor (made portable), app/natten (NATTEN
-shim), app/seed (trained models, if you have them in cache/) and scripts/ (the mod Lua).
+shim), app/seed (trained models, if you have them in cache/), app/shipped (the Conductor net) and scripts/ (the mod Lua).
 """
 import glob
+import json
 import os
 import re
 import shutil
@@ -19,9 +20,20 @@ PACK = os.path.join(DEV, "packaging")
 OUT = os.path.join(DIST, "conductor")
 EXTRA = os.path.join(PACK, "src_extra")
 DEV_ONLY = {"moments.py", "obs_record.py", "lab_watch.py", "review_server.py", "live_replay.py",
-            "mission_render.py", "generations.py"}
+            "mission_render.py", "generations.py", "plateau.py", "plateau_ctx.py", "sync_log.py"}   # trainer, capture
 SEED = ["taste_model.pkl", "join_model.pkl", os.path.join("live", "policy.json"),
         os.path.join("live", "model_styles.json")]
+
+# The Conductor net: code the live path and song processing reach (conductor/nn), and the files it opens. Training-only
+# teachers (judge, MERT, SeamNet, state teacher) and their modules stay here; check_app() fails when a shipped module
+# needs something that isn't on these lists.
+NN = ["__init__", "beatlock", "conductor_net", "decisions", "event_feats", "gpu", "gpu_render", "gpu_routes", "seam",
+      "selftrain", "shadow", "song_events", "song_prep", "stem_room", "thoughts", "wave"]
+# put in data/ by boot.shipped() at every start (seed files are only put there once): an updated package updates them
+NET = ["models/conductor_net.pt", "models/conductor_net.env.json", "cache/nn/gpu_render_check.json"]
+NET_KEYS = ("loudness", "low", "mid", "high", "flux")      # what selftrain._calib reads of the render check
+# function-level imports of modules that don't ship: training, trainer and review code paths the app never runs
+DEV_CALLS = {"tune.py", "net_director.py", "nn/conductor_net.py", "nn/selftrain.py", "nn/shadow.py"}
 
 H = '__import__("conductor._home", fromlist=["HOME"]).HOME'
 
@@ -30,6 +42,14 @@ def rep(s, a, b, name, count=1):
     n = s.count(a)
     assert n == count, f"{name}: expected {count} of {a[:70]!r}, found {n}"
     return s.replace(a, b)
+
+
+def _from_strip(m):
+    names = {n.split(" as ")[0].strip() for n in m.group(2).split(",")}
+    return f"from {m.group(1)}strip import {m.group(2)}" if names <= STRIP else m.group(0)
+
+
+STRIP = {"PRE_S", "POST_S", "STEP", "_presence", "_strip"}
 
 
 def build_app():
@@ -42,19 +62,28 @@ def build_app():
             shutil.copy2(f, pkg)
     for f in ("_home.py", "boot.py"):
         shutil.copy2(os.path.join(EXTRA, f), pkg)
-    for f in glob.glob(os.path.join(pkg, "*.py")):
-        name = os.path.basename(f)
+    os.makedirs(os.path.join(pkg, "nn"))
+    for m in NN:
+        shutil.copy2(os.path.join(DEV, "conductor", "nn", m + ".py"), os.path.join(pkg, "nn"))
+    for f in glob.glob(os.path.join(pkg, "*.py")) + glob.glob(os.path.join(pkg, "nn", "*.py")):
+        name = os.path.relpath(f, pkg).replace(os.sep, "/")
         if name in ("_home.py", "boot.py"):
             continue
         s = open(f, encoding="utf-8").read()
+        if name.startswith("nn/"):                 # one folder deeper: conductor/nn/x.py -> the repo folder
+            s = s.replace("os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))", H)
         s = s.replace("os.path.dirname(os.path.dirname(os.path.abspath(__file__)))", H)
+        # what the live net takes from moments.py (the trainer's clip maker, not shipped) is defined in strip.py
+        s = re.sub(r"from (\.+)moments import ([\w, ]+?)(?=\s*(?:#.*)?$)", _from_strip, s, flags=re.M)
         s = s.replace('os.path.join(HERE, ".venv-ml", "Scripts", "python.exe")', "sys.executable")
         s = s.replace("os.path.join(" + H + ', ".venv-ml", "Scripts", "python.exe")', "sys.executable")
+        if "sys.executable" in s and not re.search(r"^import sys$", s, re.M):       # livecritic.py
+            s = rep(s, "import os\n", "import os\nimport sys\n", name)
         if name == "addlist.py":
             # the game's mods path is ~100 chars; "all artists - title" overflowed Windows' 260-char limit
             # (os.stat failed on a 4-artist GTA VI track in testing). Main artist + capped filename.
-            s = rep(s, '"{list-name}", "{artists} - {title}.{output-ext}")]',
-                    '"{list-name}", "{artist} - {title}.{output-ext}"),\n                             "--max-filename-length", "80"]', name)
+            s = rep(s, '"{artists} - {title}.{output-ext}"', '"{artist} - {title}.{output-ext}"', name, 2)
+            s = rep(s, '*url_args, "--output", out_t]', '*url_args, "--output", out_t,\n                             "--max-filename-length", "80"]', name)
             # spotDL keeps its config + temp downloads in ~/.spotdl: keep them inside the mod folder
             s = rep(s, '''                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     info = {''', '''                            env={**os.environ, "PYTHONIOENCODING": "utf-8",
@@ -92,9 +121,72 @@ def build_app():
             continue
         os.makedirs(os.path.dirname(os.path.join(seed, rel)), exist_ok=True)
         shutil.copy2(os.path.join(DEV, "cache", rel), os.path.join(seed, rel))
-    prof = os.path.join(OUT, "app", "seed", "profiles")
+    old = os.path.join(OUT, "app", "seed", "profiles")         # a seed until 2026-12-12: updates never reached anybody
+    if os.path.isdir(old):
+        shutil.rmtree(old)
+    build_net()
+    # the game profile turns telemetry into the states the net and the director read: it belongs to the code
+    prof = os.path.join(OUT, "app", "shipped", "profiles")
     os.makedirs(prof, exist_ok=True)
     shutil.copy2(os.path.join(DEV, "profiles", "darktide.json"), prof)
+    check_app()
+
+
+def build_net():
+    """app/shipped: the Conductor net with the rules it was trained with and the renderer's calibration. All or nothing:
+    a net without its rules file plays by other rules than it learned."""
+    dst = os.path.join(OUT, "app", "shipped")
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    gone = [r for r in NET if not os.path.exists(os.path.join(DEV, r))]
+    if gone:
+        print("  no Conductor net in this build (missing", ", ".join(gone) + "): the state director plays")
+        return
+    for rel in NET:
+        out = os.path.join(dst, rel)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(os.path.join(DEV, rel), out)
+    # only the calibration of the render check; its test report stays home
+    p = os.path.join(dst, "cache", "nn", "gpu_render_check.json")
+    c = json.load(open(p, encoding="utf-8"))
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump({k: {"calibration": c[k]["calibration"]} for k in NET_KEYS}, fh, indent=1)
+    print("  Conductor net:", ", ".join(f"{r} ({os.path.getsize(os.path.join(dst, r)) / 1e3:.0f} KB)" for r in NET))
+
+
+def check_app():
+    """Every conductor.* import of the built code must be in the build (training-only paths excepted: DEV_CALLS), and
+    nothing may name a folder of the machine it was built on."""
+    import ast
+    pkg = os.path.join(OUT, "app", "conductor")
+    have = {os.path.relpath(p, pkg).replace(os.sep, "/")[:-3] for p in
+            glob.glob(os.path.join(pkg, "*.py")) + glob.glob(os.path.join(pkg, "nn", "*.py"))}
+    bad = []
+    for m in sorted(have):
+        src = open(os.path.join(pkg, m + ".py"), encoding="utf-8").read()
+        tree = ast.parse(src, m)
+        inside = {id(n) for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                  for n in ast.walk(fn)}
+        here = ["nn"] if m.startswith("nn/") else []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and n.level:
+                base = here[:len(here) - n.level + 1] if n.level <= len(here) + 1 else None
+                full = "/".join((base or []) + (n.module.split(".") if n.module else []))
+            elif isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "conductor":
+                full = "/".join(n.module.split(".")[1:])
+            else:
+                continue
+            want = [full] if full not in ("", "nn") else [(full + "/" if full else "") + a.name for a in n.names]
+            for w in want:
+                if w in have or w == "nn" or w + "/__init__" in have or not os.path.exists(os.path.join(DEV, "conductor", w + ".py")):
+                    continue                       # shipped, or a name from a package's __init__
+                name = m + ".py"
+                if id(n) not in inside or name not in DEV_CALLS:
+                    bad.append(f"{name}:{n.lineno} imports {w}, which doesn't ship")
+        if "os.path.abspath(__file__)" in src and m not in ("_home", "ingest"):
+            bad.append(f"{m}.py works out its folder from __file__: the builder didn't make it portable")
+    if bad:
+        raise SystemExit("build stopped:\n  " + "\n  ".join(bad))
 
 
 def build_linux():
@@ -118,7 +210,7 @@ def build_mod():
     dst = os.path.join(OUT, "scripts")
     if os.path.isdir(dst):
         shutil.rmtree(dst)
-    shutil.copytree(os.path.join(LIVE_MOD, "scripts"), dst)
+    shutil.copytree(os.path.join(LIVE_MOD, "scripts"), dst, ignore=shutil.ignore_patterns("*.bak*"))
     rt = os.path.join(OUT, "runtime")
     os.makedirs(rt, exist_ok=True)
     for f in ("requirements.lock", "requirements.top.txt"):
@@ -128,9 +220,9 @@ def build_mod():
 STANDALONE_CMD = r"""@echo off
 rem Conductor standalone - no game needed (tabletop / D&D): a page with Calm / Tension / Fight / Horde / Boss.
 rem Leave this window open while you play; close it to stop. Add --lan to control it from a phone or tablet.
+rem The page (http://127.0.0.1:8770) opens by itself once Conductor is up.
 cd /d "%~dp0"
 title Conductor standalone
-start "" http://127.0.0.1:8770
 "runtime\python\python.exe" -m conductor.boot standalone %*
 if errorlevel 1 pause
 """

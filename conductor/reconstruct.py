@@ -82,9 +82,11 @@ def _apply(g, rec) -> dict | None:
     elif op == "scoop":
         g.set_scoop(rec["depth"], rec["seconds"])
     elif op == "melody":
-        g.set_melody(rec["level"], rec["seconds"])
+        g.set_melody(rec["level"], rec["seconds"], ease=bool(rec.get("ease")))
     elif op == "layer":
-        g.set_layer(rec["level"], rec["seconds"])
+        g.set_layer(rec["level"], rec["seconds"], ease=bool(rec.get("ease")))
+    elif op == "drums":                                  # 2026-12-11: DJ moves + the drums ride (was not rebuilt)
+        g.set_drums(rec["level"], rec["seconds"], ease=bool(rec.get("ease")))
     elif op == "loop":
         g.set_loop(tuple(rec["loop"]) if rec["loop"] else None, rec["xfade"])
     elif op == "stinger":
@@ -113,6 +115,9 @@ def rebuild(stamp: str, folder: str = SESS, out_dir: str | None = None, write: b
     import soundfile as sf
     acts, blocks = load(stamp, folder)
     g = LocalPlayer(stream=False, log=False)
+    plan = deque(bool(a["has"]) for a in acts if a["op"] == "deck_rhythm")
+    if plan:                                          # sessions from 2026-12-08 on log whether each deck had its stems
+        g._rhythm_plan = plan
     SR = g.SR
     out_dir = out_dir or os.path.join(OUTD, stamp)
     if write:

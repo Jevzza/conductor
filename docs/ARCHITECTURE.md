@@ -1,5 +1,7 @@
 # Learning architecture (December 2026)
 
+> **Update, v0.5:** the Conductor net (the "director network" in the plan below) is live in missions. See `conductor/nn/conductor_net.py` (the net), `conductor/nn/selftrain.py` (self-training) and `conductor/net_director.py` (the live director). The rest of this page is the plan as it was written at v0.4.
+
 Conductor is moving from hand-tuned rules and small tree models to **GPU-trained neural networks that improve themselves**. Human ratings are no longer the fuel. They are the anchor that checks the system and keeps it honest.
 
 The trainer ratings collected so far (around 1,150 rating records covering 3,500+ clips) are reused as they are. Every new component maps those ratings onto its own data type, so nothing has to be re-rated.
@@ -125,4 +127,4 @@ python -m conductor.nn.reward                                   # automatic rewa
 python -m conductor.tune nightly 240 100 60                     # rule-parameter search (never auto-applied)
 ```
 
-Trained weights (`models/`) and all data (`cache/`, `review/`, `recordings/`) stay local and are git-ignored.
+Trained weights (`models/`) and all data (`cache/`, `review/`, `recordings/`) are git-ignored. The release zip includes the trained Conductor net.

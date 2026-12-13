@@ -21,7 +21,24 @@ The build copies `packaging/runtime/requirements.lock` next to them. On the play
 
 ## Trained models
 
-If `cache/` holds trained models, the build ships them as the starting point in `app/seed`. Those models are `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`, which the trainer and `python -m conductor.ab nightly` produce. Without them the app still works, just untrained. Release zips include the maintainer's trained models.
+If `cache/` holds trained models, the build ships them as the starting point in `app/seed`. Those models are `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`. They belong to the state director, which plays in the hub and on PCs that can't run the net. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained. Release zips include the maintainer's trained models.
+
+## The Conductor net
+
+The build ships the net when these three files exist. If one is missing, the build says so and ships without the net.
+
+| File | What |
+|---|---|
+| `models/conductor_net.pt` | The net, about 1.5 MB |
+| `models/conductor_net.env.json` | The rules it was trained with. A net must never ship without its own. |
+| `cache/nn/gpu_render_check.json` | The GPU renderer's calibration. Only the calibration numbers are copied. |
+
+They go to `app/shipped`, together with the game profile. `boot.py` copies that folder to `data/` at every start, so an updated package replaces an older net. It also removes files that an older package put there and the new one no longer has.
+
+- **Code:** the `NN` list in `build_dist.py` names the `conductor/nn` modules that ship. The build stops if a shipped module needs one that isn't on the list, or if one still works out its folder from `__file__`.
+- **Teachers never ship:** the judge, MERT, SeamNet and the state teacher are only used in training. Song processing doesn't need them.
+- **Per-song data** (`cache/nn/mel`, `song_struct.pkl`, `song_profiles.pt`, `song_events.pkl`) is made on the player's PC by `conductor.nn.song_prep`, the last step of song processing.
+- **Switching on:** `config.json` has `"net_director": "auto"` by default. `app.net_fits()` asks the NVIDIA driver for the card's memory and chip generation. `true` and `false` force it.
 
 ## Linux
 

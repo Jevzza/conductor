@@ -29,6 +29,13 @@ def _rms_db(x: np.ndarray, hop: int) -> np.ndarray:
     return 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-6)
 
 
+def _flac(path, audio):
+    """A whole stem as it is, in one step: a run stopped half way leaves no cut-off file behind."""
+    import soundfile as sf
+    sf.write(path + ".tmp", audio, SR, subtype="PCM_16", format="FLAC")
+    os.replace(path + ".tmp", path)
+
+
 def _write(path, audio):
     import soundfile as sf
     fade = min(len(audio), int(0.25 * SR))
@@ -159,8 +166,8 @@ def main(folder: str) -> None:
             st = (st * sd + mu).cpu().numpy()
             stems = {name: st[k].T for k, name in enumerate(model.sources)}      # (n, 2) each
         rhythm = stems["drums"] + stems["bass"]
-        sf.write(os.path.join(OUT, key + "_rhythm.flac"), rhythm, SR, subtype="PCM_16")
-        sf.write(os.path.join(OUT, key + "_drums.flac"), stems["drums"], SR, subtype="PCM_16")   # bass = rhythm - drums
+        _flac(os.path.join(OUT, key + "_rhythm.flac"), rhythm)
+        _flac(os.path.join(OUT, key + "_drums.flac"), stems["drums"])   # bass = rhythm - drums
         calls = find_callouts(stems, d.get("downbeats", []), d.get("beats", []), key)
         json.dump({"path": path, "title": d["title"], "callouts": calls}, open(meta, "w", encoding="utf-8"), indent=1)
         counts = {}
@@ -199,7 +206,7 @@ def backfill_drums(paths: list[str]) -> None:
             st = apply_model(model, (wav - mu) / sd, device="cuda", split=True, overlap=0.25)[0]
         st = (st * sd + mu).cpu().numpy()
         drums = st[model.sources.index("drums")].T
-        sf.write(os.path.join(OUT, cache_key(path) + "_drums.flac"), drums, SR, subtype="PCM_16")
+        _flac(os.path.join(OUT, cache_key(path) + "_drums.flac"), drums)
         print(f"[{i}/{len(todo)}] {time.time() - t0:4.1f}s {os.path.basename(path)[:50]}  ({time.time() - t00:.0f}s)", flush=True)
         wav = st = None
         torch.cuda.empty_cache()

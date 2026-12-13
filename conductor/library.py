@@ -161,11 +161,23 @@ class Track:
 
 
 def scan(folder: str) -> list[str]:
+    """Audio files in a playlist folder, plus songs it links to in other folders (playlist_sync: a song you
+    already had is linked, not downloaded or processed again)."""
     out = []
     for root, _dirs, files in os.walk(folder):
         for f in sorted(files):
             if os.path.splitext(f)[1].lower() in AUDIO_EXTS:
                 out.append(os.path.join(root, f))
+    try:
+        import json as _json
+        links = _json.load(open(os.path.join(folder, ".conductor_links.json"), encoding="utf-8"))
+        seen = {os.path.normcase(os.path.abspath(p)) for p in out}
+        for p in links:
+            if isinstance(p, str) and os.path.exists(p) and os.path.normcase(os.path.abspath(p)) not in seen:
+                out.append(p)
+                seen.add(os.path.normcase(os.path.abspath(p)))
+    except (OSError, ValueError):
+        pass
     return out
 
 

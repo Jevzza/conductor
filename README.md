@@ -29,12 +29,10 @@ There's also a **standalone mode** that needs no game. You get a web page with C
   - cuts, crossfades and DJ-style blends;
   - multi-bar **layered blends** that hand drums, bass and melody across separately, beat-locked;
   - a vocal guard (`conductor/vocals.py`), so two singers never overlap and lyrics are never chopped mid-phrase.
-- **Learning** is moving to self-trained neural networks. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the plan and current results.
-  - **What runs live today:** the taste model (`conductor/ab.py`), trained on your trainer ratings from `review/ab.html`.
-  - **In progress:**
-    - SeamNet, which hears whether a join is seamless (`conductor/nn/seam*.py`);
-    - JudgeNet, which judges whether a move suited the moment (`conductor/nn/decisions.py`);
-    - a self-play loop over recorded missions, in which the real player engine renders candidate moves offline (`conductor/reconstruct.py`) and the judges score them.
+- **The Conductor net** (`conductor/nn/conductor_net.py`, `conductor/net_director.py`) chooses the music in missions: one small neural network that reads the game's telemetry and the song playing. It picks the next section or song, the blend into it, and how the drums, bass and melody react to the fight.
+  - It needs an NVIDIA card with 8 GB or more. Otherwise, and in the hub, the state director plays.
+  - **It trains itself:** it replays recorded missions, proposes moves, renders them on the GPU, and learns from teacher networks that score them. The teachers are used in training only and don't ship.
+  - The goals it is checked against are in **[docs/goals.md](docs/goals.md)**. The background is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
   - **Action log:** the live player logs every input it gets, stamped to the audio sample, so any session can be rebuilt bit-exact from the logs. Nothing is recorded.
 
 Nothing in the core is Darktide-specific. A game plugs in with a bridge that writes JSON lines, plus a profile (`profiles/darktide.json`) that maps the game's states to musical intent.

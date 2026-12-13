@@ -138,6 +138,12 @@ def _live_stop():
         import subprocess
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)   # replay + the app it runs
     LIVE["proc"] = None
+    try:                                        # a hard kill skips the replay's own "stopped" write
+        st = os.path.join(LIVE_DIR, "status.json")
+        if os.path.exists(st):
+            json.dump({"state": "stopped", "updated": time.time()}, open(st, "w", encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
     if LIVE.get("saved"):                       # the app saved the live run's playlist as yours: undo
         try:
             from conductor import playlists
@@ -146,7 +152,7 @@ def _live_stop():
             pass
 
 
-def _live_start(video_from: float, playlist: str = "Darktide II"):
+def _live_start(video_from: float, playlist: str = "Darktide II", job: dict | None = None):
     import subprocess
     _live_stop()
     try:
@@ -159,9 +165,49 @@ def _live_start(video_from: float, playlist: str = "Darktide II"):
         os.remove(os.path.join(LIVE_DIR, "status.json"))
     except OSError:
         pass
-    LIVE["proc"] = subprocess.Popen([sys.executable, "-m", "conductor.live_replay", str(video_from), playlist], cwd=HERE,
+    args = ["--json", json.dumps(dict(job, **{"from": video_from}))] if job else [str(video_from), playlist]
+    LIVE["proc"] = subprocess.Popen([sys.executable, "-m", "conductor.live_replay"] + args, cwd=HERE,
                                     env={k: v for k, v in dict(os.environ, PYTHONIOENCODING="utf-8").items() if k != "CONDUCTOR_LIVE_PLAYER"},
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+_SONGV = {}
+
+
+def _song_view(path: str) -> dict:
+    """2026-12-11 watch page: one song, whole: its stem envelopes (drums / bass / top, 8 per second, 0..1) from the
+    decoded-stem cache, its sections with the state machine's tier + energy, its downbeats and hooks."""
+    if path in _SONGV:
+        return _SONGV[path]
+    import numpy as np
+    sys.path.insert(0, HERE)
+    from conductor.analysis import cache_key
+    from conductor.nn import gpu_routes as GR
+    from conductor.nn.wave import WAV_DIR, SR
+    key = cache_key(path)
+    out = {"path": path, "key": key, "title": os.path.splitext(os.path.basename(path))[0]}
+    f = os.path.join(WAV_DIR, key + ".npy")
+    if os.path.exists(f):
+        a = np.load(f, mmap_mode="r")
+        hop = SR // 8
+        n = a.shape[1] // hop
+        env = []
+        for i in range(3):                          # drums, bass, top (other)
+            x = np.asarray(a[i, :n * hop], np.float32).reshape(n, hop)
+            r = np.sqrt((x * x).mean(1) + 1e-9)
+            env.append(r)
+        top = max(float(np.percentile(np.concatenate(env), 99.5)), 1e-6)
+        out["env"] = [[round(float(v), 3) for v in np.clip(e / top, 0, 1)] for e in env]
+        out["hz"] = 8
+        out["len"] = round(n / 8, 2)
+    st = GR.struct().get(key)
+    if st:
+        out["sec"] = [[round(float(x[0]), 2), round(float(x[1]), 2), x[2], round(float(x[3]), 3)] for x in st["sec"]]
+        out["db"] = [round(float(x), 2) for x in st["db"]]
+        out["hooks"] = [[round(float(h[0]), 2), round(float(h[1]), 2)] for h in st.get("hooks") or []]
+        out.setdefault("len", round(float(st.get("len") or 0), 2))
+    _SONGV[path] = out
+    return out
 
 
 class H(SimpleHTTPRequestHandler):
@@ -187,6 +233,9 @@ class H(SimpleHTTPRequestHandler):
                     start = int(m.group(1))
                 if m.group(2):
                     end = min(int(m.group(2)), size - 1)
+                if start >= size:                        # nothing new yet (the page reads the growing trace this way)
+                    self.send_response(416); self.send_header("Content-Length", "0"); self.end_headers()
+                    return
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         else:
@@ -216,11 +265,44 @@ class H(SimpleHTTPRequestHandler):
             except (OSError, ValueError):
                 st = {"state": "starting" if LIVE["proc"] is not None and LIVE["proc"].poll() is None else "idle"}
             try:
-                st["log"] = open(os.path.join(LIVE_DIR, "app.log"), encoding="utf-8").read().splitlines()[-400:]
+                st["log"] = open(os.path.join(LIVE_DIR, "app.log"), encoding="utf-8").read().splitlines()[-(60 if "few" in self.path else 400):]
             except OSError:
                 st["log"] = []
             st["now"] = time.time()
             body = json.dumps(st).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        if self.path.split("?")[0] == "/live_audio":     # 2026-12-12: the live sound for a browser on another computer
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            pcm, body, meta = os.path.join(LIVE_DIR, "audio.pcm"), b"", {}
+            try:
+                meta = json.load(open(pcm + ".json", encoding="utf-8"))
+                a, n = max(0, int((q.get("from") or ["0"])[0])), min(44100 * 6, int((q.get("n") or ["44100"])[0]))
+                with open(pcm, "rb") as f:
+                    f.seek(a * 4)
+                    body = f.read(n * 4)
+                body = body[:len(body) // 4 * 4]
+                if q.get("opus"):                        # slow links: about a tenth of the size; whole segments only
+                    import subprocess
+                    body = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "-",
+                                           "-c:a", "libopus", "-b:a", "128k", "-f", "ogg", "-"], input=body, capture_output=True,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout if len(body) == n * 4 else b""
+            except (OSError, ValueError):
+                body = b""
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-T0", str(meta.get("t0", 0))); self.send_header("X-SR", str(meta.get("sr", 0)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        if self.path.split("?")[0] == "/song_view":
+            from urllib.parse import parse_qs, urlparse
+            want = (parse_qs(urlparse(self.path).query).get("path") or [""])[0]
+            try:
+                body = json.dumps(_song_view(want) if os.path.isfile(want) else {"error": "no such song"}).encode()
+            except Exception as e:
+                body = json.dumps({"error": str(e)}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             return
@@ -246,9 +328,15 @@ class H(SimpleHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             return
-        p = os.path.join(ROOT, self.path.split("?")[0].lstrip("/"))
+        p = self.translate_path(self.path)               # decodes %20 and stays inside review/
         if os.path.isfile(p) and self.headers.get("Range"):
             return self._send_file(p, mimetypes.guess_type(p)[0] or "application/octet-stream")
+        if p.endswith(".json") and os.path.isfile(p) and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            import gzip
+            body = gzip.compress(open(p, "rb").read(), 5)
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
         return super().do_GET()
 
     def do_POST(self):
@@ -262,7 +350,13 @@ class H(SimpleHTTPRequestHandler):
             if route == "/live_volume":
                 self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
                 return
-            _live_start(float(body.get("from", 0)), str(body.get("playlist") or "Darktide II")) if route == "/live_start" else _live_stop()
+            job = None
+            if body.get("rec"):                    # the watch page (2026-12-11): which recording / video / net
+                rec = os.path.join(HERE, "recordings", os.path.basename(str(body["rec"])))
+                mdl = os.path.join(HERE, "models", os.path.basename(str(body.get("model") or "conductor_net.pt")))
+                job = {"rec": rec, "vt0": float(body.get("vt0", 0)), "model": mdl, "playlist": str(body.get("playlist") or ""),
+                       "stream": bool(body.get("stream"))}
+            _live_start(float(body.get("from", 0)), str(body.get("playlist") or "Darktide II"), job) if route == "/live_start" else _live_stop()
             self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
             return
         if route == "/ab_tweak":

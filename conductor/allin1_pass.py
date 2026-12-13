@@ -24,9 +24,11 @@ def demix_dir(path: str) -> str:
 
 
 def main(folder: str) -> None:
-    import allin1
     from .library import scan
     files = [p for p in scan(folder) if not os.path.exists(json_path(p))]
+    if not files:
+        return                                  # nothing new: skip importing / loading All-In-One
+    import allin1
     for i, p in enumerate(files, 1):
         t = time.time()
         try:

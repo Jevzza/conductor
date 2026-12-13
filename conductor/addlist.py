@@ -27,7 +27,7 @@ NOWIN = 0x08000000 if os.name == "nt" else 0
 AUDIO = (".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav")
 # share of the bar each stage gets
 STAGES = {"list": (0.0, 0.03), "download": (0.03, 0.35), "analysis": (0.35, 0.55), "gpu": (0.55, 0.85),
-          "merge": (0.85, 1.0)}
+          "merge": (0.85, 0.95), "net": (0.95, 1.0)}
 
 
 def report(frac: float, text: str, state: str = "running", name: str = "") -> None:
@@ -51,27 +51,56 @@ def _safe(name: str) -> str:
 
 
 def _songs(folder: str) -> int:
-    return sum(1 for p in glob.glob(os.path.join(folder, "*")) if p.lower().endswith(AUDIO))
+    from .playlist_sync import read_links
+    return sum(1 for p in glob.glob(os.path.join(folder, "*")) if p.lower().endswith(AUDIO)) + \
+        sum(1 for p in read_links(folder) if os.path.exists(p))
+
+
+def _sync(url: str, youtube: bool):
+    """Read the track list and fetch only what's missing (playlist_sync). Returns (folder, urls to download,
+    playlist name) or None to fall back to downloading the whole playlist."""
+    from . import playlist_sync as PS
+    report(0.0, "Reading the playlist")
+    try:
+        name, tracks = PS.youtube_tracks(url) if youtube else PS.spotify_tracks(url)
+    except Exception as e:
+        print("track list:", repr(e)[:200], flush=True)
+        return None
+    if not tracks:
+        return None
+    name = _safe(name or ("YouTube playlist" if youtube else "Spotify playlist"))
+    folder = os.path.join(DATA, name)
+    os.makedirs(folder, exist_ok=True)
+    p = PS.plan(tracks, folder)
+    if p["link"]:
+        PS.write_links(folder, p["link"])
+    msg = (f"{name}: {len(tracks)} songs - {len(p['have'])} already here, {len(p['link'])} from your other "
+           f"playlists, {len(p['download'])} to download")
+    report(0.03, msg, name=name)
+    return folder, p["download"], name, len(tracks)
 
 
 def is_youtube(url: str) -> bool:
     return bool(re.search(r"(^|//|\.)(music\.)?youtube\.com/|youtu\.be/", url))
 
 
-def _ytm_download(url: str):
+def _ytm_download(url: str, only: list | None = None, folder: str | None = None, total: int | None = None):
     """YouTube Music (or YouTube) playlist -> DATA/<playlist title>/<artist> - <title>.mp3 via yt-dlp.
-    Returns the folder, or None."""
+    only: just these video URLs (the ones playlist_sync found missing). Returns the folder, or None."""
     import yt_dlp
-    report(0.0, "Reading the YouTube Music playlist")
-    try:
-        with yt_dlp.YoutubeDL({"quiet": True, "extract_flat": "in_playlist", "skip_download": True}) as y:
-            info = y.extract_info(url, download=False)
-    except Exception as e:
-        report(0.0, f"Couldn't read that YouTube link ({str(e)[:80]})", "error")
-        return None
-    title = _safe((info.get("title") or "").replace("Album - ", "") or "YouTube playlist")
-    total = len(info.get("entries") or []) or 1
-    folder = os.path.join(DATA, title)
+    if folder is None:
+        report(0.0, "Reading the YouTube Music playlist")
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "extract_flat": "in_playlist", "skip_download": True}) as y:
+                info = y.extract_info(url, download=False)
+        except Exception as e:
+            report(0.0, f"Couldn't read that YouTube link ({str(e)[:80]})", "error")
+            return None
+        title = _safe((info.get("title") or "").replace("Album - ", "") or "YouTube playlist")
+        total = len(info.get("entries") or []) or 1
+        folder = os.path.join(DATA, title)
+    title = os.path.basename(folder)
+    total = total or 1
     os.makedirs(folder, exist_ok=True)
     st = {"done": 0}
 
@@ -92,7 +121,7 @@ def _ytm_download(url: str):
     stage("download", 0, total, f"{title}: downloading 0/{total}", title)
     try:
         with yt_dlp.YoutubeDL(opts) as y:
-            y.download([url])
+            y.download(only or [url])
     except Exception as e:
         print("yt-dlp:", e)
     for p in glob.glob(os.path.join(folder, "*")):       # "Artist - Topic - Song" -> "Artist - Song"
@@ -103,8 +132,9 @@ def _ytm_download(url: str):
     return folder if _songs(folder) else None
 
 
-def process_folder(f: str) -> int:
-    """Get every song in an existing folder ready (local files pasted in, or a finished download)."""
+def process_folder(f: str, missing: int = 0) -> int:
+    """Get every song in an existing folder ready (local files pasted in, or a finished download).
+    missing: songs of the playlist that couldn't be downloaded, for the closing message."""
     name = os.path.basename(os.path.normpath(f))
     from . import ingest
     from .playlists import all_playlists
@@ -125,8 +155,9 @@ def process_folder(f: str) -> int:
     if ready == 0:
         report(1.0, f"{name}: processing failed - see the app log", "error", name)
         return 1
-    report(1.0, f"{name}: ready - {ready} songs" + (f" ({tot - ready} couldn't be processed)" if tot > ready else ""),
-           "done", name)
+    bad = ([f"{missing} not found"] if missing > 0 else []) + \
+        ([f"{tot - ready} couldn't be processed"] if tot > ready else [])
+    report(1.0, f"{name}: ready - {ready} songs" + (f" ({', '.join(bad)})" if bad else ""), "done", name)
     return 0
 
 
@@ -135,22 +166,44 @@ def main(url: str) -> int:
     if url.startswith("local:"):
         return process_folder(url[6:])
     if is_youtube(url):
+        s = _sync(url, youtube=True)
+        if s is not None:
+            folder, todo, name, total = s
+            had = _songs(folder)
+            if todo:
+                f = _ytm_download(url, only=todo, folder=folder, total=len(todo))
+                f = f or (folder if _songs(folder) else None)
+            else:
+                f = folder
+            if f:
+                return process_folder(f, len(set(todo)) - (_songs(f) - had))
         f = _ytm_download(url)
         if f is None:
             report(0.0, "Couldn't download that playlist - is the YouTube Music link right (and public)?", "error")
             return 1
         return process_folder(f)
-    report(0.0, "Warming up spotDL")
     os.makedirs(DATA, exist_ok=True)
+    s = _sync(url, youtube=False)
+    if s is not None:
+        folder, todo, name, total = s
+        if not todo:
+            return process_folder(folder)
+        url_args = todo if len(todo) <= 400 else [url]    # only the missing tracks go to spotDL (Windows
+                                                          # command lines cap ~32k chars: huge lists fall back)
+    else:
+        url_args = [url]
+    report(0.03, "Warming up spotDL")
     before = {d: os.path.getmtime(os.path.join(DATA, d)) for d in os.listdir(DATA)}
     # one pass: spotDL names the folder after the playlist ({list-name}) and skips songs already there,
     # so re-adding a playlist only fetches what's new. ("spotdl save" first took 3.5 min for 50 songs.)
-    proc = subprocess.Popen([sys.executable, "-m", "spotdl", "download", url, "--output",
-                             os.path.join(DATA, "{list-name}", "{artists} - {title}.{output-ext}")],
+    out_t = os.path.join(folder, "{artists} - {title}.{output-ext}") if s is not None else \
+        os.path.join(DATA, "{list-name}", "{artists} - {title}.{output-ext}")
+    proc = subprocess.Popen([sys.executable, "-m", "spotdl", "download", *url_args, "--output", out_t],
                             cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", creationflags=NOWIN,
                             env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    info = {"name": "", "total": 0, "phase": "Warming up spotDL", "last": "", "failed": 0}
+    info = {"name": s[2] if s else "", "total": len(url_args) if s else 0, "phase": "Warming up spotDL", "last": "",
+            "failed": 0}
 
     def read():
         for line in proc.stdout:
@@ -171,15 +224,18 @@ def main(url: str) -> int:
     threading.Thread(target=read, daemon=True).start()
 
     def folder():
+        if s is not None:
+            return s[0]
         if info["name"] and os.path.isdir(os.path.join(DATA, _safe(info["name"]))):
             return os.path.join(DATA, _safe(info["name"]))      # re-added playlist: its folder already exists
         dirs = [d for d in os.listdir(DATA) if os.path.isdir(os.path.join(DATA, d))]
         new = [d for d in dirs if d not in before or os.path.getmtime(os.path.join(DATA, d)) > before[d]]
         return os.path.join(DATA, max(new, key=lambda d: os.path.getmtime(os.path.join(DATA, d)))) if new else None
 
+    base = _songs(s[0]) if s is not None else 0          # songs it already had: the bar counts new ones
     while proc.poll() is None:
         f = folder()
-        n = _songs(f) if f else 0
+        n = max(0, (_songs(f) if f else 0) - base)
         name, total = info["name"] or "playlist", info["total"]
         if n == 0 and not info["last"]:
             text = f"{name}: {info['phase']}" if info["name"] else info["phase"]
@@ -196,22 +252,51 @@ def main(url: str) -> int:
         report(0.0, "Couldn't download that playlist - is the Spotify link right (and public)?", "error")
         return 1
     # 2. the usual ingest, with progress
-    return process_folder(f)
+    return process_folder(f, len(set(todo)) - (_songs(f) - base) if s is not None else info["failed"])
+
+
+def _job_alive(path: str) -> bool:
+    """Does the process that wrote this pid file still run? A file left behind by a killed one is removed."""
+    try:
+        pid = int(open(path, encoding="utf-8").read().strip() or 0)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    try:
+        import psutil
+        alive = psutil.pid_exists(pid) and any("conductor" in a for a in psutil.Process(pid).cmdline())
+    except ImportError:
+        return True
+    except Exception:                                       # gone meanwhile, or not ours to look at
+        alive = False
+    if not alive:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return alive
 
 
 def start(url: str) -> bool:
-    """From the app: run it in its own process (heavy; keeps the music smooth)."""
+    """From the app: run it in its own process (heavy; keeps the music smooth). One job at a time, from the first
+    second: 2026-12-12 a second Enter during the download started a twin that then reported its playlist "ready"."""
     lock = os.path.join(HERE, "cache", "ingest.lock")
-    if os.path.exists(lock):
-        report(0.0, "Already adding a playlist - wait for it to finish", "error")
-        return False
+    job = os.path.join(HERE, "cache", "addlist.pid")
+    if _job_alive(lock) or (os.path.exists(job) and _job_alive(job)):
+        return False                                        # the caller says so; the running job's progress stays
     report(0.0, "Starting")
     log = open(os.path.join(HERE, "cache", "addlist.log"), "a", encoding="utf-8")
     # python.exe (not the app's pythonw): a console process with CREATE_NO_WINDOW gets a hidden console that
     # spotDL's ffmpeg children share; under pythonw every ffmpeg opened its own window and tabbed you out
     exe = sys.executable.replace("pythonw.exe", "python.exe").replace("pythonw3", "python3")
-    subprocess.Popen([exe, "-m", "conductor.addlist", url], cwd=HERE, stdout=log, stderr=log,
-                     creationflags=NOWIN, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    p = subprocess.Popen([exe, "-m", "conductor.addlist", url], cwd=HERE, stdout=log, stderr=log,
+                         creationflags=NOWIN, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    try:
+        with open(job, "w", encoding="utf-8") as f:
+            f.write(str(p.pid))
+    except OSError:
+        pass
     return True
 
 
@@ -260,4 +345,10 @@ def hold(in_mission: bool, now: float) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    try:
+        raise SystemExit(main(sys.argv[1]))
+    except Exception as e:              # else the bar stands at its last step for ever
+        import traceback
+        traceback.print_exc()
+        report(0.0, f"Adding the playlist stopped with an error ({type(e).__name__}) - see cache/addlist.log", "error")
+        raise SystemExit(1)
