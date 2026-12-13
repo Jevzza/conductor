@@ -119,6 +119,9 @@ PRESENCE_UP_S, PRESENCE_DOWN_S = 1.5, 6.0
 # a special/monster showing up: duck and cut it hard for a few seconds (their spawn/attack cues).
 COMBAT_SCOOP = 0.45          # ~-5 dB at 2.7 kHz
 DANGER_DB, DANGER_SCOOP, DANGER_HOLD_S = -6.0, 0.7, 3.5
+# 2026-12-12 user: "the audio randomly ducks when there's no voice lines" - this was 28 % of a mission, for specials up
+# to 60 m away that can't be heard yet. In full up to DANGER_NEAR m, nothing from DANGER_FAR m on.
+DANGER_NEAR, DANGER_FAR = 15.0, 40.0
 # 2026-12-03 micro-lulls (user: "react to the micro moments" in a horde): you've just cut down the crowd around you
 # (within 20 m down to <= 30 % of its 10 s peak, peak >= 8, kills in the last 5 s) -> strip the song to drums + bass
 # at once; when the next wave closes in, the rest comes back over ~4 s. 40-70 of these an hour, median 10-12 s.
@@ -674,20 +677,20 @@ def run(args) -> None:
         resting = bool(mix.get("rest"))
         story = time.monotonic() < mix["story_until"]
         if mix["dialogue"] or story:
-            db = min(db, DUCK_DIALOGUE_DB)
+            db = min(db, DUCK_DIALOGUE_DB * (1.0 if story else mix.get("amount", 1.0)))
         if mix["voice"]:
             db = min(db, DUCK_VOICE_DB)
         if mix["cinematic"]:
             db = min(db, DUCK_CINEMATIC_DB)
         danger = time.monotonic() < mix.get("danger_until", 0.0)
         if danger:
-            db = min(db, DANGER_DB)
+            db = min(db, DANGER_DB * mix.get("danger", 1.0))
         p = mix["presence"]
         target = 10 ** ((db + PRESENCE_MIN_DB * (1 - p)) / 20)
         mix["open"] = target                      # the level without the rest (the player jumps to it on a switch)
         if resting:
             target = 0.0
-        flags = (mix["dialogue"], story, mix["voice"], mix["cinematic"], resting, danger)
+        flags = (mix["dialogue"] and mix.get("amount", 1.0), story, mix["voice"], mix["cinematic"], resting, danger)
         if mix["flags"] is not None and flags[4] != mix["flags"][4]:
             secs = mix.get("rest_secs", REST_OUT_S)   # the rest starting / ending
         elif flags != mix["flags"]:               # a duck starting / ending: fast
@@ -702,7 +705,7 @@ def run(args) -> None:
             player.set_tone(PRESENCE_TONE * max(0.0, 1 - p / 0.5), PRESENCE_UP_S if p > 0.5 else PRESENCE_DOWN_S)
         if hasattr(player, "set_scoop"):
             fight = state.states.get("music_combat") not in (None, "None") or p >= 0.75
-            player.set_scoop(DANGER_SCOOP if danger else COMBAT_SCOOP if fight else 0.0, 0.1 if danger else 1.5)
+            player.set_scoop(max(DANGER_SCOOP * mix.get("danger", 1.0), COMBAT_SCOOP if fight else 0.0) if danger else COMBAT_SCOOP if fight else 0.0, 0.1 if danger else 1.5)
 
     import random as _random
     rest = {"mission": False, "until": 0.0, "wait": None, "last_end": -1e9, "since": 0.0}
@@ -860,6 +863,10 @@ def run(args) -> None:
                     mix["focus_muted"] = bool(ev.data.get("muted"))
                     apply_mix()
                 elif ev.kind == "duck":
+                    if "amount" in ev.data:            # a mod that follows every line itself: how near, and when it ends
+                        mix["live_vo"] = True
+                        if ev.data["amount"] > 0:      # on the way out the last one holds through DUCK_HOLD_S
+                            mix["amount"] = float(ev.data["amount"])
                     for k in ("dialogue", "voice"):
                         if ev.data.get(k):
                             mix[k] = True
@@ -886,7 +893,7 @@ def run(args) -> None:
                 elif ev.kind == "cutscene":           # the mod's cinematic-manager check (mid-mission stories)
                     mix["cutscene_mod"] = bool(ev.data.get("on"))
                 elif ev.kind == "vo":
-                    if not catching_up and str(ev.data.get("category", "")).startswith(STORY_CATS):
+                    if not catching_up and not mix.get("live_vo") and str(ev.data.get("category", "")).startswith(STORY_CATS):
                         mix["story_until"] = now + STORY_HOLD_S
                         apply_mix()
                 else:
@@ -896,7 +903,9 @@ def run(args) -> None:
                     if ev.kind == "game" and ev.data.get("event") == "mission":
                         mix["level_name"] = ev.data.get("name")
                     if (ev.kind == "game" and ev.data.get("event") == "enemy_near" and not catching_up
-                            and ev.data.get("kind") in ("special", "monster") and (ev.data.get("dist") or 0) <= 60):
+                            and ev.data.get("kind") in ("special", "monster") and (ev.data.get("dist") or 0) < DANGER_FAR):
+                        near_ = min(1.0, (DANGER_FAR - (ev.data.get("dist") or 0)) / (DANGER_FAR - DANGER_NEAR))
+                        mix["danger"] = max(near_, mix.get("danger", 0.0) if mix.get("danger_until") else 0.0)
                         mix["danger_until"] = time.monotonic() + DANGER_HOLD_S
                         apply_mix()
             catching_up = False

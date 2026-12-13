@@ -1041,6 +1041,53 @@ mod:hook_safe("DialogueSystem", "update", function(self)
 	_vo_playing = ok and playing or false
 end)
 
+-- Every spoken line the game has running right now, with how near its speaker is (2026-12-12 user: "there needs to be a
+-- distance check, or at least we duck it relative to your distance to the sound source"). The game keeps that list for
+-- its subtitles and takes a line off when it ends. Radio and loudspeaker lines count in full; a person talking counts
+-- in full close by and not at all from HEAR_M on.
+local HEAR_M = 25
+local STORY_CATS = { "vox_", "conversations_", "npc_", "mission_giver" }
+local _subs, _subs_at = nil, -1
+mod:hook_safe("DialogueSystemSubtitle", "update", function(self)
+	_subs, _subs_at = self, now_unix() or 0
+end)
+
+local function is_story(dialogue)
+	local cat = tostring(dialogue.category or "")
+	for i = 1, #STORY_CATS do
+		if cat:sub(1, #STORY_CATS[i]) == STORY_CATS[i] then return true end
+	end
+	return cat == "" and _last_state.music_game_state == "mission_briefing"   -- the briefing on the Valkyrie screen
+end
+
+local function nearness(dialogue, px, py, pz)
+	if dialogue.is_audible == false then return 0 end
+	local route, unit = dialogue.wwise_route, dialogue.currently_playing_unit
+	if route == 1 or route == 21 or tostring(dialogue.category or ""):sub(1, 4) == "vox_" then return 1 end   -- radio
+	if not unit then return 1 end
+	if not px or not ALIVE[unit] then return 0 end
+	local x, y, z = mod._xyz(unit)
+	if not x then return 0 end
+	local max = dialogue.subtitle_distance or HEAR_M
+	local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+	return math.max(0, math.min(1, (max - d) / (0.6 * max)))
+end
+
+local function story_amount()
+	if not _subs or (now_unix() or 0) - _subs_at > 1 then return 0 end   -- left over from the last level
+	local list = _subs:playing_localized_dialogues_array()
+	if not list or #list == 0 then return 0 end
+	local px, py, pz
+	local player = _safe_local_player()
+	if player and player.player_unit and ALIVE[player.player_unit] then px, py, pz = mod._xyz(player.player_unit) end
+	local most = 0
+	for i = 1, #list do
+		if is_story(list[i]) then most = math.max(most, nearness(list[i], px, py, pz)) end
+	end
+	return most
+end
+mod._story_amount = story_amount
+
 -- Voice chat: other players speaking (not your own mic).
 local _speakers = {}
 local _voice_listener = {}
@@ -1062,12 +1109,18 @@ local function duck_tick(dt)
 	if _duck_timer < 0.1 then return end
 	_duck_timer = 0
 	local voice = next(_speakers) ~= nil
-	local vo = _vo_playing and mod:get("duck_dialogue") and true or false
+	local amount = 0
+	if mod:get("duck_dialogue") then
+		local ok, a = pcall(story_amount)
+		amount = _vo_playing and 1 or (ok and a or 0)
+		amount = math.floor(amount * 5 + 0.5) / 5          -- steps of a fifth: walking past somebody isn't 100 events
+	end
+	local vo = amount > 0
 	voice = voice and mod:get("duck_voice_chat") and true or false
-	local key = tostring(vo) .. tostring(voice)
+	local key = tostring(amount) .. tostring(voice)
 	if key ~= _duck_sent then
 		_duck_sent = key
-		emit("duck", { dialogue = vo, voice = voice })
+		emit("duck", { dialogue = vo, voice = voice, amount = amount })
 	end
 end
 mod.duck_tick = duck_tick
