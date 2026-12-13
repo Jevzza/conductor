@@ -3,6 +3,8 @@
 The reference for deciding what to work on next. It records the evidence, the research it rests on, the stages,
 and the acceptance test for each stage. Update the "Status" lines and the results log as stages land.
 
+> **Status, v0.5.1:** the net is live in missions (pass 11). [ARCHITECTURE.md](ARCHITECTURE.md) describes the system as it is now. This page keeps the plan, the research and the results of the passes up to 2026-12-10.
+
 ## 1. What we are building
 
 - ONE network ships: the **Conductor net**. It reads the game telemetry timeline, what is playing now, and candidate

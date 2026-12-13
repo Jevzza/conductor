@@ -1,130 +1,130 @@
-# Learning architecture (December 2026)
+# Architecture (v0.5.1, December 2026)
 
-> **Update, v0.5:** the Conductor net (the "director network" in the plan below) is live in missions. See `conductor/nn/conductor_net.py` (the net), `conductor/nn/selftrain.py` (self-training) and `conductor/net_director.py` (the live director). The rest of this page is the plan as it was written at v0.4.
+Conductor is an app with **one neural network** in it, the **Conductor net**. In missions the net chooses the music. Around it sits ordinary code: song processing, the player that renders the blends, and a rule-based director that covers everything the net doesn't.
 
-Conductor is moving from hand-tuned rules and small tree models to **GPU-trained neural networks that improve themselves**. Human ratings are no longer the fuel. They are the anchor that checks the system and keeps it honest.
+The net trains itself. It replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teacher networks that score them. The teachers are used in training only and never ship.
 
-The trainer ratings collected so far (around 1,150 rating records covering 3,500+ clips) are reused as they are. Every new component maps those ratings onto its own data type, so nothing has to be re-rated.
+- What it should sound like, and how that is checked: [goals.md](goals.md)
+- The training plan, the research behind it and the results of earlier passes: [self_training_plan.md](self_training_plan.md)
+
+## At runtime
 
 ```
- recorded missions ──▶ director proposes moves ──▶ player renders them ──▶ judge scores them ──▶ train
- (telemetry, 51)        (many candidates per         (the real engine,        (JudgeNet + SeamNet)     │
-                          moment)                      offline, bit-exact)                            │
-        ▲                                                                                               │
-        └──────────────────────── promotion gate: held-out trainer ratings ◀───────────────────────────┘
+ Darktide ─▶ Lua mod ─▶ events.jsonl ─▶ GameState + profile ─┐
+                                                             ▼
+                          ┌── in a mission ───────▶ NetDirector ── Conductor net: every 2 s
+                          │                             │  (any error, an unknown song, no suitable card)
+ app.py (main loop) ──────┤                             ▼
+                          ├── same mission, net off ▶ StateDirector (rules)
+                          └── hub, menus, loading ──▶ Director (picks the song) + the same long blends
+                                                        │
+                                                        ▼  Cue: song, position, blend, beat
+                                              LocalPlayer ─▶ routes.py renders the blend ─▶ speakers
+                                                        ▲
+                                              mix layer (app.py): ducking, rests, volume
 ```
 
-## Data
+### Who decides
 
-| Source | What it is | Used for |
+| Where | Decides | Code |
 |---|---|---|
-| `review/ab/answers.json` (moments) | Rated options on real mission moments. Each comes with the telemetry strip, the option's action timeline, the rendered clip, a verdict and tags. | JudgeNet. Its held-out part is the promotion test. |
-| `review/ab/answers.json` (quads, pairs) | Rated blends: Good, Close or Bad, plus A/B choices | SeamNet fine-tuning, and the taste model |
-| `cache/game_joins/` | Darktide's own transitions, rendered from the game's Wwise rules, plus graded wrong versions | SeamNet: real "good blend" examples |
-| `cache/stems/`, song analyses | 866 stem-split songs with beat and section grids | SeamNet pretraining. Every real bar line is a seamless transition, which gives millions of examples for free. |
-| `recordings/*.jsonl` | Mission telemetry | The replay harness, and later self-play |
-| `cache/live/sessions/` | Every input the live player received, stamped with its audio sample (from 2026-12-08) | Exact offline rebuild of what was heard in game |
+| Missions, NVIDIA card with 8 GB or more | the Conductor net | `conductor/net_director.py` |
+| Missions otherwise, the first seconds of every mission, and after repeated net errors | the state director: calm / fight / horde / boss rules | `conductor/states.py` |
+| Hub, menus, loading screens | the first director picks the song. `StateDirector._long_blend` turns its changes into 4 or 8-bar layered blends. | `conductor/director.py`, `conductor/states.py` |
+| Cutscenes | nobody: the music pauses and the game's own plays | `conductor/app.py` |
+| Standalone (tabletop) page | the net, fed made-up telemetry for the button pressed, or the state director | `conductor/standalone.py`, `conductor/standalone_net.py` |
 
-In-game thumbs up/down (`cache/live/change_ratings.jsonl`) are **not** used for training. They are rated mid-fight and are too noisy.
+### One decision by the net
 
-## Components
+Every 2 seconds, with only the past 10 seconds of the game to go on:
 
-### 1. Action log and exact rebuild: `conductor/players.py` (`ActionLog`), `conductor/reconstruct.py`
+1. **Candidates.** Keep going, change the stems, move inside the song (its own jump points and build-ups, or a blend to a bigger part, a calmer part or a loop of this one), or blend into another song of the playing playlist.
+2. **Filters** (`beatlock.py`, `stem_room.py`, and the switches below). A layered blend is only offered when both beat grids are steady and the tempos meet. A stem is only cut when the song isn't already dropping it.
+3. **Render.** Each candidate is composed on the GPU from the songs' stem spectrograms, so the net judges how it would sound.
+4. **Score.** The net returns three things from one pass:
+   - a score per candidate;
+   - whether the game calls for a move now;
+   - live gains for drums, bass and everything else.
+5. **Act.** If the "move now" output clears its threshold and 8 seconds have passed since the last move, the best candidate becomes a `Cue`. The stem gains ride between moves.
 
-The live player logs every input it receives:
+**The network** (`conductor/nn/conductor_net.py`) is small: about 380,000 weights in a 1.5 MB file. It is a convolution, a 3-layer transformer over 0.4 s ticks, and three output heads. Its inputs per tick are the game's telemetry, the move, the rendered sound, and where the song is in its own structure. On top of those come six numbers on how well the two songs match and how due a change is.
 
-- each switch, with its final cue and whether its blend was built in time;
-- layer, melody, trim, tone, scoop, loop, stinger and volume changes.
+**Switches.** The rules a net was trained with are saved next to it in `<model>.env.json` and loaded with it (`app.net_switches`), so a net never plays by rules it didn't learn.
 
-Each entry is stamped with the output sample it takes effect at. The log also stores each audio block's RMS as a fingerprint; no audio is recorded.
+"Intensity" always means the crowd: enemies within 20 m against their recent peak, eased. The game's own state label is not used for it. A boss is the one exception and always gets the most intense music.
 
-`reconstruct.py` runs the same player code offline on those actions and checks every block against the fingerprint. In the self-test, 1,616 of 1,616 blocks matched exactly, and the rebuild ran about 50× faster than real time.
+### Blends
+
+`conductor/routes.py` renders every change into audio ahead of the beat it starts on. A layered blend hands the drums, bass and melody over separately, locked to the beat. A vocal guard keeps two singers from overlapping. When a blend can't be built in time, the player moves it to a later bar before it falls back to something simpler.
+
+### The mix layer
+
+Ducking is done in `app.py`. It is not part of any model. The mod sends how near each speaker is, and the dip follows that distance: radio lines count in full, and a voice out of earshot does nothing. Specials and monsters duck the music the same way.
+
+### Action log and exact rebuild
+
+The live player logs every input it receives, stamped with the output sample it takes effect at, plus a loudness fingerprint of each audio block. No audio is recorded. `conductor/reconstruct.py` runs the same player code on that log and checks every block against its fingerprint.
+
+## Song processing
+
+`conductor/ingest.py` runs once per song. `addlist.py` starts it when a playlist is added.
+
+1. Loudness and energy analysis (librosa, in parallel)
+2. Beats, downbeats and stems on the GPU (`ml_pass.py`)
+3. Sections (`allin1_pass.py`)
+4. Loops, hits, jump points, call-outs and one beat grid per song, fitted to its drums (`beatgrid.py`)
+5. What the net needs: stem spectrograms, timbre, structure and an event map of every bar (`nn/song_prep.py`)
+
+Without an NVIDIA card the GPU steps run on the processor, more slowly. Worker processes go through `jitcache.py`: one process fills numba's compile cache and the others only read it, and a worker that dies can't hang the job.
+
+## Training
 
 ```
-python -m conductor.reconstruct rebuild [session]   # clips around every in-game switch -> review/ingame_recon/
-python -m conductor.reconstruct selftest
+ recorded missions ─▶ the net proposes moves ─▶ GPU renders them ─▶ teachers score them ─▶ the net learns
+        ▲                                                                                      │
+        └───────────────── gate: held-out trainer ratings + goal check in the real app ◀───────┘
 ```
 
-### 2. SeamNet: does this audio sound like a real song or a join? (`conductor/nn/seam.py`, `seam_ft.py`)
+### Teachers (never shipped)
 
-SeamNet is a CNN followed by a transformer, working on log-mel windows of about 6 s.
-
-**Pretraining** tells real windows from 819 songs apart from synthetic joins built on the GPU from stem spectrograms. The joins come in five kinds: cuts, same-song jumps, off-beat entries, crossfades and stem swaps.
-
-**Fine-tuning** uses:
-
-- the rated blends;
-- the A/B choices, with a pairwise loss;
-- Darktide's own transitions;
-- the graded sets.
-
-Held-out results, where 0.5 is chance:
-
-| | v1 (synthetic only) | v2 (fine-tuned) |
+| Teacher | What it knows | Code |
 |---|---|---|
-| Good vs Bad blends | 0.49 | 0.61 |
-| Preferred blend of a pair | 49% | 61% |
-| Darktide's own transition vs a splice | 0.44 | 0.89 |
+| Judge | what the trainer's ratings call Good and Bad, with the reasons. An ensemble of five. | `nn/decisions.py`, `nn/judge_bench.py` |
+| MERT and its student | what music sounds like. The student reproduces MERT's description from the rendered spectrograms. | `nn/mert.py`, `nn/mert_student.py` |
+| SeamNet | whether audio sounds like a real song or like a join | `nn/seam.py`, `nn/seam_ft.py` |
+| Song event map | the moves songs already make inside themselves: builds, drops, fills, breakdowns | `nn/song_events.py`, `nn/move_catalogue.py` |
 
-SeamNet is not live. Combining it with the deployed taste model scored **73%** on clean held-out pairs, against **77%** for the taste model alone, so it was not promoted (`conductor/nn/compare.py`).
+On top of these come reward terms for matching the crowd's level, looping at the right time, and changing song when it is due.
 
-### 3. JudgeNet: was this the right move at this moment? (`conductor/nn/decisions.py`)
+### Data
 
-Every rated trainer option is rebuilt as a decision made of three timelines on a 0.4 s grid:
-
-- **game:** state, crowd within 20 m, arrival ETA, kills, intensity, tension, rest;
-- **action:** option kind, active layer moves, song changes;
-- **heard:** loudness, low/mid/high energy and flux of the rendered clip.
-
-A small transformer predicts the verdict and 22 tags.
-
-Results are 5-fold cross-validated, with folds split by moment so no moment appears in both training and testing:
-
-| | JudgeNet | Baseline (option type's average) |
-|---|---|---|
-| Good vs Bad | 0.66 | 0.58 |
-| Ranks options within a moment like the user | 0.56 | 0.58 |
-
-Tag predictions on unseen moments are strong:
-
-| Tag | AUC |
+| Source | Used for |
 |---|---|
-| clunky transition | 0.94 |
-| clearly reacts | 0.92 |
-| overdone / gimmicky | 0.86 |
-| blended too quickly | 0.84 |
+| `recordings/*.jsonl`: mission telemetry | self-training and the goal check |
+| `review/ab/answers.json`: trainer ratings | the judge and the gate. They are an anchor and are never asked for twice. |
+| Stem-split songs | rendering candidates, SeamNet, the event map |
+| Darktide's own music rules, decoded from your own copy of the game | real "good blend" examples |
 
-### 4. Automatic reward: `conductor/nn/reward.py`
+In-game thumbs up/down are **not** used. They are given mid-fight and are too noisy.
 
-Tested rule: react a lot (a big audible change from the original song) without sounding clunky, and count that as an automatic success.
+### Before a net goes live
 
-On the existing ratings, these auto-success options were rated Good or Close 38–43% of the time, against a 45% base rate. **On its own, this rule is not yet a usable reward.** Verdicts also depend on energy, timing and song choice, so the reward has to model those too. See the plan below.
-
-## Plan
-
-1. **Judge first.** Learn the verdict from the predicted tags (clunky, late, too calm, wrong energy, reacts …) rather than directly. Add a pretrained music backbone (MERT) and an ensemble. The target is to beat the baseline on within-moment ranking, because that is the decision the live system makes.
-2. **Self-play on recorded missions.** For each moment in the 51 recorded missions:
-   - the director proposes many candidate moves;
-   - the real player renders them offline;
-   - the judge scores them;
-   - the director learns from the scores.
-
-   No human rating is needed in this loop.
-3. **Promotion gate.** A new model goes live only if it beats the current one on held-out trainer moments it has never seen.
-4. **Scale data without people.** Use real DJ mixes, aligned to their source tracks, as thousands of human-made blends. Use pseudo-labels from the judge ensemble on unrated renders. Use ensemble disagreement to choose the few clips worth a human ear.
-5. **Director network.** It takes the game state and music state, and scores candidate moves. It replaces the hand-made picks once it passes the gate.
-
-Heavy and long runs are scheduled after midnight and during weekday working hours, never while the machine is in active use.
+1. **Paired gate** (`nn/gate_compare.py`): both nets answer the same held-out rated pairs. Only the pairs where they disagree count.
+2. **Goal check in the real app** (`nn/live_eval.py`): a recorded mission plays through the unmodified app in real time, and the goals in [goals.md](goals.md) are ticked from what it did.
+3. **Listening.** The gate is small and doesn't hear everything, so the ear has the last word. The current net, pass 11, was chosen that way.
 
 ## Commands
 
 ```
-python -m conductor.nn.seam prep | train [steps] | eval         # SeamNet pretraining
-python -m conductor.nn.seam_ft build | train [steps] | report   # SeamNet fine-tuning on ratings + game joins
-python -m conductor.nn.compare                                  # SeamNet vs/with the deployed taste model
-python -m conductor.nn.decisions build | cv | train             # JudgeNet
-python -m conductor.nn.reward                                   # automatic reward rules vs your verdicts
-python -m conductor.tune nightly 240 100 60                     # rule-parameter search (never auto-applied)
+python -m conductor.nn.teacher_check all                        # are the teachers fit to teach? run before a pass
+python -m conductor.nn.conductor_net run all <songs> <steps> <copies> <every_s> <fold|-> <rounds> <polite|full|live>
+python -m conductor.nn.gate_compare <model A> <model B>         # is B really better than A?
+python -m conductor.nn.live_eval <model.pt> <recording> <mission>     # goal ticks from the real app, silent, in real time
+python -m conductor.net_director snippet <recording> [mission] [start_s] [minutes]
+python -m conductor.nn.goal_check [snippet.json]                # print the ticks
+python -m conductor.reconstruct rebuild [session]               # rebuild what a session played
 ```
 
-Trained weights (`models/`) and all data (`cache/`, `review/`, `recordings/`) are git-ignored. The release zip includes the trained Conductor net.
+Training is batched PyTorch on CUDA. Each job loads its models, runs, and frees them (`nn/gpu.py`).
+
+Trained weights (`models/`) and all data (`cache/`, `review/`, `recordings/`) are git-ignored. The release zip includes the trained Conductor net and no teachers.

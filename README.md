@@ -12,11 +12,12 @@ There's also a **standalone mode** that needs no game. You get a web page with C
 ## How it works
 
 ```
- Darktide ─▶ Lua mod (mod/) ─▶ events.jsonl ─▶ GameState + profile ─▶ Intent ─▶ State director ─▶ Player
-            hooks the game's                    (scene, combat,        (calm / tension /   picks the song,     local engine,
-            Wwise music states                   intensity, health)     fight / horde / boss) section and join   renders the blend
-                                                                                                ▲
-                                     your playlist ─▶ ingest: beats, sections, stems, hooks ─▶ Library
+ Darktide ─▶ Lua mod (mod/) ─▶ events.jsonl ─▶ GameState + profile ─▶ Conductor net ─────▶ Player
+            music states,                       (scene, combat,        (missions)           renders the blend,
+            enemies, voices                      crowd, health)        State director       ducks under voices
+                                                                       (everything else)
+                                                                              ▲
+                          your playlist ─▶ ingest: beats, sections, stems, song map ─▶ Library
 ```
 
 - **Ingest** (`conductor/ingest.py`) runs once per song. It analyses:
@@ -24,7 +25,7 @@ There's also a **standalone mode** that needs no game. You get a web page with C
   - song sections ([All-In-One](https://github.com/mir-aidj/all-in-one));
   - drums / bass / vocals / other stems ([Demucs](https://github.com/facebookresearch/demucs));
   - loudness and energy curves, loops, hits and "call-out" sounds.
-- **The state director** (`conductor/states.py`) is a Darktide-style state machine. It decides *when* to change and *to what*: which song, and which section of it.
+- **The state director** (`conductor/states.py`) is a Darktide-style state machine. It decides *when* to change and *to what* whenever the net isn't in charge: in the hub, on loading screens, and on PCs that can't run the net.
 - **Routes and joins** (`conductor/routes.py`, `conductor/grid.py`) render the change:
   - cuts, crossfades and DJ-style blends;
   - multi-bar **layered blends** that hand drums, bass and melody across separately, beat-locked;
@@ -32,7 +33,7 @@ There's also a **standalone mode** that needs no game. You get a web page with C
 - **The Conductor net** (`conductor/nn/conductor_net.py`, `conductor/net_director.py`) chooses the music in missions: one small neural network that reads the game's telemetry and the song playing. It picks the next section or song, the blend into it, and how the drums, bass and melody react to the fight.
   - It needs an NVIDIA card with 8 GB or more. Otherwise, and in the hub, the state director plays.
   - **It trains itself:** it replays recorded missions, proposes moves, renders them on the GPU, and learns from teacher networks that score them. The teachers are used in training only and don't ship.
-  - The goals it is checked against are in **[docs/goals.md](docs/goals.md)**. The background is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+  - The goals it is checked against are in **[docs/goals.md](docs/goals.md)**. How it all fits together is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
   - **Action log:** the live player logs every input it gets, stamped to the audio sample, so any session can be rebuilt bit-exact from the logs. Nothing is recorded.
 
 Nothing in the core is Darktide-specific. A game plugs in with a bridge that writes JSON lines, plus a profile (`profiles/darktide.json`) that maps the game's states to musical intent.
@@ -92,9 +93,9 @@ See [packaging/README-build.md](packaging/README-build.md). Running `python pack
 
 | Path | What |
 |---|---|
-| `conductor/` | the app: ingest, library, state director, routes and joins, players (with the action log), trainer back end, standalone |
-| `conductor/nn/` | neural networks: SeamNet, JudgeNet, reward checks, comparison against the deployed model |
-| `docs/` | architecture and plan |
+| `conductor/` | the app: ingest, library, the directors, routes and joins, players (with the action log), trainer back end, standalone |
+| `conductor/nn/` | the Conductor net, its GPU renderer and self-training, the teachers (training only), the gate and the goal check |
+| `docs/` | architecture, goals and the training plan |
 | `mod/` | the Darktide mod (Lua, for the Darktide Mod Framework) |
 | `profiles/` | game profiles: game music states mapped to intent |
 | `review/` | trainer and review pages (served by `conductor.review_server`) |
