@@ -15,7 +15,7 @@ It comes in two forms, from the same folder:
 - An NVIDIA GPU (GeForce GTX 16 series, RTX 20 series or newer) to get new songs ready in reasonable time. Playing songs that are already processed works on any PC.
   - **AMD on Windows:** Conductor works, but new songs are processed on the CPU, several minutes each, and the neural net stays off.
   - **AMD on Linux:** Radeon RX 7000 / 9000 cards process songs on the card. The neural net stays off.
-- For Conductor's neural net: one of those cards with **8 GB of memory or more**. See [The neural net](#the-neural-net). Without it everything still works, with the simpler rule-based director choosing the music.
+- For Conductor's neural net: one of those cards with **8 GB of memory or more**. See [The neural net](#the-neural-net). Without it everything still works, with simpler built-in rules choosing the music.
 - About 6 GB of free disk space, plus about 10 MB per song.
 - An internet connection for the first start and for adding playlists.
 - **In-game only:** the Darktide Mod Framework (DMF) and the Darktide Mod Loader, the same as any other Darktide mod.

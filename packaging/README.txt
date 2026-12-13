@@ -37,7 +37,7 @@ REQUIREMENTS
     RX 7000/9000 does it. The neural net needs NVIDIA.
     Playing songs that are already processed works on any PC.
   - For the neural net that chooses the music in missions: such a card with 8 GB or more. It switches
-    itself on; on any other PC the rule-based director plays.
+    itself on; on any other PC simpler built-in rules play.
   - ~6 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
   - Internet for the first start and for adding playlists
 

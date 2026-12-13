@@ -21,7 +21,7 @@ The build copies `packaging/runtime/requirements.lock` next to them. On the play
 
 ## Trained models
 
-If `cache/` holds trained models, the build ships them as the starting point in `app/seed`. Those models are `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`. They belong to the state director, which plays in the hub and on PCs that can't run the net. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained. Release zips include the maintainer's trained models.
+If `cache/` holds trained models, the build ships them as the starting point in `app/seed`. Those models are `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`. They belong to the rule-based fallback, which plays in the hub and on PCs that can't run the net. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained. Release zips include the maintainer's trained models.
 
 ## The Conductor net
 

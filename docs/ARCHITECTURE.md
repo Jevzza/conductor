@@ -1,6 +1,6 @@
 # Architecture (v0.5.1, December 2026)
 
-Conductor is an app with **one neural network** in it, the **Conductor net**. In missions the net chooses the music. Around it sits ordinary code: song processing, the player that renders the blends, and a rule-based director that covers everything the net doesn't.
+Conductor is an app with **one neural network** in it, the **Conductor net**. In missions the net chooses the music. Around it sits ordinary code: song processing, the player that renders the blends, and a simple rule-based fallback for where the net doesn't run.
 
 The net trains itself. It replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teacher networks that score them. The teachers are used in training only and never ship.
 
@@ -15,8 +15,8 @@ The net trains itself. It replays recorded missions, proposes moves, hears them 
                           ┌── in a mission ───────▶ NetDirector ── Conductor net: every 2 s
                           │                             │  (any error, an unknown song, no suitable card)
  app.py (main loop) ──────┤                             ▼
-                          ├── same mission, net off ▶ StateDirector (rules)
-                          └── hub, menus, loading ──▶ Director (picks the song) + the same long blends
+                          ├── same mission, net off ▶ rule-based fallback
+                          └── hub, menus, loading ──▶ rule-based fallback, same long blends
                                                         │
                                                         ▼  Cue: song, position, blend, beat
                                               LocalPlayer ─▶ routes.py renders the blend ─▶ speakers
@@ -29,10 +29,10 @@ The net trains itself. It replays recorded missions, proposes moves, hears them 
 | Where | Decides | Code |
 |---|---|---|
 | Missions, NVIDIA card with 8 GB or more | the Conductor net | `conductor/net_director.py` |
-| Missions otherwise, the first seconds of every mission, and after repeated net errors | the state director: calm / fight / horde / boss rules | `conductor/states.py` |
-| Hub, menus, loading screens | the first director picks the song. `StateDirector._long_blend` turns its changes into 4 or 8-bar layered blends. | `conductor/director.py`, `conductor/states.py` |
+| Missions otherwise, the first seconds of every mission, and after repeated net errors | the rule-based fallback | `conductor/states.py` |
+| Hub, menus, loading screens | the rule-based fallback picks the song. Changes are 4 or 8-bar layered blends. | `conductor/director.py`, `conductor/states.py` |
 | Cutscenes | nobody: the music pauses and the game's own plays | `conductor/app.py` |
-| Standalone (tabletop) page | the net, fed made-up telemetry for the button pressed, or the state director | `conductor/standalone.py`, `conductor/standalone_net.py` |
+| Standalone (tabletop) page | the net, fed made-up telemetry for the button pressed, or the fallback | `conductor/standalone.py`, `conductor/standalone_net.py` |
 
 ### One decision by the net
 
