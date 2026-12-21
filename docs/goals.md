@@ -35,6 +35,17 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 - **Silence (2026-12-19):** long silence is fine in a real lull (3 or fewer near for 10 s, no boss), as long as it stays
   a lull. The music comes back when enemies arrive. No music usually sits right at the start of a mission and between
   airlocks / checkpoints. All music out anywhere else, and above all with a crowd or a boss, is a miss (G7b).
+- **Hub (2026-12-20, user order):** in the Mourningstar, always calm: only calm songs;
+  the net picks parts itself. Live: the hub song pool is cut to calm songs (net_director `_hub_ok`, at least 75 %
+  calm parts), the one rule besides cutscenes and voice ducking, until a pass is trained on the hub (training still skips it).
+  Music out in the hub only as part of a song change (out, then the next song), the way the game does it (2026-12-20).
+- **Change before the song does (2026-12-20 user + interview):** when the song's own next part won't fit (calm with a
+  crowd of 8+ or a boss, intense in a real lull) judged by the crowd when that part arrives (a foreseen horde makes an
+  intense part right: build, then drop), the move lands before that part: another fitting part of this song, a
+  beat-matched loop of the part playing (intense parts may loop in a fight too), or another song only if this one has
+  nothing that fits. Running into the misfit part and jumping away after it is a miss, worth far less than moving in time.
+- **In-song jumps with no moment behind them (2026-12-20 user: "change positions a little too often"):** the limit is
+  set after measuring the 21:42 mission on a live-path render; until then G1's proposed line stands.
 
 ## What it should sound like (checked on every render)
 
@@ -67,5 +78,10 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 - **Larger changes get a long blend, always:** a song change, or going from a high-intensity situation to slow.
   Exception (2026-12-19): the first horde after calm is a build, then a drop as it hits (straight to a drop if unforeseen).
 - **Deep in a horde:** short moves, in-song only, and sometimes no move at all, just a remix of the playing song.
+  **2026-12-20 user (replaces "short moves" for crowd moments):** a crowd moment (+/-12) never moves the song's position.
+  Its answers: a short remix / ducking on the bar, an inserted drop (1-2 bars, then back where the song was), a layer, or
+  a short blend that returns. **The song's position only moves to keep the intensity, or to change it** (2026-12-20 user):
+  the part playing doesn't fit (G7), the song is about to run into a part that doesn't ("change before the song
+  does"), or a major moment changes what fits (first horde, cleared, boss). Any other in-song jump is a miss.
 - **Genuine events only:** things happening to the player, close by. Never things spawning off screen.
 - **Mission anatomy:** lobby and walk-in are calm, building up toward the first fight. Moment-to-moment play comes first.

@@ -49,7 +49,10 @@ LINUX (Steam + Proton)
        <your options> "<path>/launch.sh" %command%
   5. Start the game. The first start downloads Python + PyTorch for your graphics card:
      NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm, untested) ~4 GB, otherwise CPU-only ~1 GB
-     (CPU-only is too slow for Conductor's net: it stays off).
+     (no usable graphics card: the net runs on the processor if it is fast enough, and the AI strip
+     shows "CPU"; otherwise Conductor stays off and the game's own music plays).
+  "Permission denied" when the game starts? Your unzip tool dropped the script's run permission:
+       chmod +x "<your Darktide folder>/mods/conductor/linux/launch.sh"
   The launch script starts Darktide directly (skipping Fatshark's launcher): with mods on, the
   launcher's empty window otherwise covers the game in Steam Big Picture / gamescope (black screen
   while the game runs). Set CONDUCTOR_KEEP_LAUNCHER=1 in the launch options to keep the launcher.

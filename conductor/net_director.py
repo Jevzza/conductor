@@ -254,7 +254,12 @@ class NetDirector:
         return self._key_track[1]
 
     def _track(self, key):
-        return self._keys().get(key)
+        t = self._keys().get(key)
+        if t is None and key is not None:                  # 2026-12-20: after a playlist switch the song still playing is
+            np_ = self.track                               # in the old list only - every move off it was dropped
+            if np_ is not None and _known_key(np_) == key:
+                t = np_
+        return t
 
     def _end_net(self) -> bool:
         """The net in charge was trained on the mission end (MISSION_END): it plays on through victory + results."""
@@ -310,6 +315,8 @@ class NetDirector:
         cur = self.player.now_playing() if self.player is not None else None
         dv = self.downvotes
         pool = [t for t in self.lib.tracks if (cur is None or t.path != cur.path) and not (dv is not None and dv.has(t))]
+        if self._stretch() == "hub":                       # 2026-12-20 user: only calm songs in the hub
+            pool = [t for t in pool if self._calm_song(t)] or pool
         if not pool:                                       # no other song: a calm part of the one playing, if it has one
             if cur is None or position is None:
                 return None
@@ -366,8 +373,50 @@ class NetDirector:
             out.append(None if l is None or l[0] is None else kind(l[0], l[1] + 0.3))
         return np.array(out, object)
 
+    # 2026-12-20 user: "always calm in the hub, play only calm songs" (the net was never trained on the hub)
+    HUB_CALM_SHARE = 0.75                                    # a calm song: at least this share of it is calm parts
+
+    def _calm_song(self, t) -> bool:
+        from .song_roles import serves
+        segs = getattr(t, "segments", None) or []
+        tot = sum(s.end - s.start for s in segs)
+        return tot > 0 and sum(s.end - s.start for s in segs if serves(s, "calm")) >= self.HUB_CALM_SHARE * tot
+
+    def _hub_calm(self, m) -> bool:
+        """The hub with nobody near (nn/feedback.hub_calm: the same test the training uses)."""
+        zone = self._stretch() == "hub"
+        if not zone:
+            return False
+        try:
+            from .nn.feedback import hub_calm
+        except ImportError:                                # a tree without it: the same test, here (keep in step)
+            try:
+                from .nn.decisions import TICK
+                g, d = m["game"], int(10.0 / TICK)
+                w = g[max(0, d - int(10.0 / TICK)):d + 1]
+                return not len(w) or bool(float(w[:, 10].max()) * 30.0 <= 3.0 and not ((w[:, 3] > 0.5) | (w[:, 8] > 0.5)).any())
+            except Exception:
+                return True
+        try:
+            return bool(hub_calm(m, zone=True))
+        except Exception:
+            return True
+
+    def _hub_ok(self, c, m) -> bool:
+        """In the hub: is this move's song a calm song? (2026-12-20 user: restrict the song pool; parts are the net's call)"""
+        last = c[1][-1] if c[1] else {}
+        t = self._track(last.get("key") or m["key"])
+        return t is not None and self._calm_song(t)
+
     def _ask(self, m, cands):
         """(which candidates are on offer, whether one of them must be played now); None = all of them."""
+        if getattr(self, "_leave", None) is None and self._hub_calm(m):   # the hub, nobody near (a Psykhanium fight is no hub)
+            hub = np.array([self._hub_ok(c, m) for c in cands])
+            if hub.all():
+                return None, False
+            if not hub.any():
+                return None, False                          # nothing calm to go to: it plays on (logged once by the caller)
+            return hub, not hub[0]                         # a crowd song playing (back from a mission): move to a calm song
         if getattr(self, "_leave", None) is None:              # stubs in the parity tests have no _leave
             return None, False
         # leaving a downvoted song: only song changes, to songs that are not downvoted, never a cut (always a blend)
@@ -809,6 +858,7 @@ class NetDirector:
         if m is None:
             return None
         m["since_move"] = now - self._last_move
+        m["hub"] = self._hub_calm(m)                       # 2026-12-20: the "in the hub" input (nets trained with HUB_TRAIN)
         if CN.CUT_BLEND:                                   # is one of its blends still playing? (the "land now" move)
             m["blend"] = self._blend_now(m, now)
         if getattr(net, "tiers", False):                   # the moments of the last seconds and its last layer / insert
