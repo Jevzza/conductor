@@ -18,6 +18,15 @@ export TEMP="$PFX/drive_c/users/steamuser/AppData/Local/Temp"
 mkdir -p "$TEMP"
 export CONDUCTOR_HOME="$DATA" PYTHONPATH="$MOD/app" PYTHONIOENCODING=utf-8
 
+# "launch.sh check": can the music net use this PC's graphics card? Prints the report and writes data/gpu_check.txt.
+if [ "${1:-}" = "check" ]; then
+    if [ ! -x "$RT/venv/bin/python" ]; then
+        echo "Start the game once with Conductor first (it installs its Python and PyTorch), then run this again."
+        exit 1
+    fi
+    cd "$MOD/app" && exec "$RT/venv/bin/python" -m conductor.gpu_check
+fi
+
 (
     exec >>"$DATA/launch.log" 2>&1
     echo "== $(date '+%F %T') launch  TEMP=$TEMP"

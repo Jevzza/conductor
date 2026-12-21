@@ -59,7 +59,7 @@ def track(path: str):
 
 
 def _cue(d: dict):
-    from .director import Cue
+    from .cue import Cue
     tup = lambda v: tuple(v) if isinstance(v, list) else v
     return Cue(track(d["track"]), d["start"], d["fade"], d["delay"], d["reason"], action=d.get("action") or "play",
                loop=tup(d.get("loop")), at=d.get("at"), curve=d.get("curve") or "power", style=d.get("style") or "punch",
@@ -70,6 +70,8 @@ def _cue(d: dict):
 def _apply(g, rec) -> dict | None:
     """Replay one logged action on the ghost player. Returns switch info for a commit."""
     op = rec["op"]
+    if op == "init":
+        g._raw_stems = not rec.get("stem_level")          # logs from before 2026-12-13: stems without the song's level
     if op in ("init", "volume"):
         g._volume = rec.get("volume", rec.get("value"))
     elif op == "rest_release":
@@ -90,7 +92,9 @@ def _apply(g, rec) -> dict | None:
     elif op == "loop":
         g.set_loop(tuple(rec["loop"]) if rec["loop"] else None, rec["xfade"])
     elif op == "stinger":
-        g.stinger(rec["path"], rec["duck"], rec["gain"])
+        g.stinger(rec["path"], rec["duck"], rec["gain"], bar=rec.get("bar", False))
+    elif op == "accent":
+        g.accent(rec["shots"], rec["pts"], rec["cut"])
     elif op == "commit":
         cue = _cue(rec["cue"])
         data = g._decode(cue.track.path)
@@ -189,10 +193,10 @@ def selftest(seconds: float = 75.0) -> dict:
     import random
     import threading
     from .players import LocalPlayer, ActionLog
-    from .director import Cue
+    from .cue import Cue
     from .analysis import cache_key
-    from . import ab
-    lib = ab.training_library()
+    from .train_libs import training_library
+    lib = training_library()
     ok = [t for t in lib.tracks if t.duration > 150 and len(getattr(t, "downbeats", []) or []) > 40
           and os.path.exists(os.path.join(HERE, "cache", "stems", cache_key(t.path) + "_rhythm.flac"))]
     rng = random.Random(3)
@@ -209,7 +213,7 @@ def selftest(seconds: float = 75.0) -> dict:
         if os.path.exists(f):
             os.remove(f)
     p._act_log = lg
-    p._act("init", volume=p._volume, sr=p.SR, cache_size=p._cache_size)
+    p._act("init", volume=p._volume, sr=p.SR, cache_size=p._cache_size, stem_level=1)
     stop = threading.Event()
     buf = np.zeros((2048, 2), np.float32)
 
@@ -234,6 +238,13 @@ def selftest(seconds: float = 75.0) -> dict:
     if stings:
         p.stinger(stings[0], 0.8, 1.0)
     wait(3)
+    if stings:                                     # moment accents: a thinned stretch, a hit, everything back
+        f = p._frames + p.SR // 2
+        p.accent([(stings[0], f, 0.0, 0.8), (stings[0], f + p.SR, 0.3, 0.8)],
+                 [(f, (1, 0, 0, 1, 0, 0, 0.8), 0.05), (f + p.SR, (0.6, 1, 0, 0, 0, 0, 1), 0.2), (f + 2 * p.SR, p.LANE_OPEN, 0.5)])
+        wait(1.8)
+        p.accent((), [(p._frames + 3000, p.LANE_OPEN, 0.3)], cut=True)
+        wait(1)
     p.set_trim(0.5, 1.0); wait(2); p.set_trim(1.0, 0.5)
     p.volume = 0.7
     p.play(Cue(B, 60.0, 2.0, 0.0, "test:route", at=at_bar(A, 4.0), style="blend",

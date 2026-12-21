@@ -19,21 +19,23 @@ DIST = os.path.join(DEV, "build")
 PACK = os.path.join(DEV, "packaging")
 OUT = os.path.join(DIST, "conductor")
 EXTRA = os.path.join(PACK, "src_extra")
-DEV_ONLY = {"moments.py", "obs_record.py", "lab_watch.py", "review_server.py", "live_replay.py",
-            "mission_render.py", "generations.py", "plateau.py", "plateau_ctx.py", "sync_log.py"}   # trainer, capture
-SEED = ["taste_model.pkl", "join_model.pkl", os.path.join("live", "policy.json"),
-        os.path.join("live", "model_styles.json")]
+DEV_ONLY = {"moments.py", "review_server.py", "live_replay.py", "mark_audition.py",     # trainer, capture, marks audition
+            # 2026-12-20: the old rule director and its taste / join models: training-data tools only, the app never runs them
+            "states.py", "director.py", "ab.py", "planmodel.py", "joinmodel.py", "ratedjoins.py"}
+SEED = [os.path.join("live", "policy.json"), os.path.join("live", "model_styles.json")]   # the live player's join styles
 
 # The Conductor net: code the live path and song processing reach (conductor/nn), and the files it opens. Training-only
 # teachers (judge, MERT, SeamNet, state teacher) and their modules stay here; check_app() fails when a shipped module
 # needs something that isn't on these lists.
-NN = ["__init__", "beatlock", "conductor_net", "decisions", "event_feats", "gpu", "gpu_render", "gpu_routes", "seam",
-      "selftrain", "shadow", "song_events", "song_prep", "stem_room", "thoughts", "wave"]
+NN = ["__init__", "airlock", "beatlock", "conductor_net", "decisions", "event_feats", "feedback", "foresee", "gpu",
+      "gpu_render", "gpu_routes", "mission_end", "seam", "selftrain", "shadow", "song_events", "song_prep", "state_in",
+      "stem_room", "thoughts", "tiers", "wave"]      # 2026-12-20: + what the live net reads since passes 14-22
 # put in data/ by boot.shipped() at every start (seed files are only put there once): an updated package updates them
 NET = ["models/conductor_net.pt", "models/conductor_net.env.json", "cache/nn/gpu_render_check.json"]
 NET_KEYS = ("loudness", "low", "mid", "high", "flux")      # what selftrain._calib reads of the render check
 # function-level imports of modules that don't ship: training, trainer and review code paths the app never runs
-DEV_CALLS = {"tune.py", "net_director.py", "nn/conductor_net.py", "nn/selftrain.py", "nn/shadow.py"}
+DEV_CALLS = {"net_director.py", "nn/conductor_net.py", "nn/selftrain.py", "nn/shadow.py", "nn/airlock.py", "nn/mission_end.py",
+             "nn/tiers.py", "routes.py"}      # routes: candidates() / features() feed the training sets only
 
 H = '__import__("conductor._home", fromlist=["HOME"]).HOME'
 
@@ -77,7 +79,7 @@ def build_app():
         s = re.sub(r"from (\.+)moments import ([\w, ]+?)(?=\s*(?:#.*)?$)", _from_strip, s, flags=re.M)
         s = s.replace('os.path.join(HERE, ".venv-ml", "Scripts", "python.exe")', "sys.executable")
         s = s.replace("os.path.join(" + H + ', ".venv-ml", "Scripts", "python.exe")', "sys.executable")
-        if "sys.executable" in s and not re.search(r"^import sys$", s, re.M):       # livecritic.py
+        if "sys.executable" in s and not re.search(r"^import sys$", s, re.M):
             s = rep(s, "import os\n", "import os\nimport sys\n", name)
         if name == "addlist.py":
             # the game's mods path is ~100 chars; "all artists - title" overflowed Windows' 260-char limit
@@ -107,7 +109,7 @@ def build_app():
                     open(os.path.join(EXTRA, "app_idle_defs.py.txt"), encoding="utf-8").read() + "def _taper(slider: float) -> float:", name)
         left = [l for l in s.splitlines() if re.search(r'r"[A-Z]:\\(programs|Music)', l) and not l.lstrip().startswith(("#", "main(", "files =", "lib =", "FOLDERS"))]
         open(f, "w", encoding="utf-8").write(s)
-        if left and name not in ("ab.py", "changelog.py", "critic.py", "distill.py", "joinmodel.py", "checks.py"):
+        if left and name not in ("ab.py", "changelog.py", "joinmodel.py"):
             print("  note:", name, "still has", left[:2])
     nat = os.path.join(OUT, "app", "natten")
     if os.path.isdir(nat):
@@ -140,7 +142,7 @@ def build_net():
         shutil.rmtree(dst)
     gone = [r for r in NET if not os.path.exists(os.path.join(DEV, r))]
     if gone:
-        print("  no Conductor net in this build (missing", ", ".join(gone) + "): the state director plays")
+        print("  no Conductor net in this build (missing", ", ".join(gone) + "): Conductor stays off (the game's music plays)")
         return
     for rel in NET:
         out = os.path.join(dst, rel)
@@ -167,6 +169,8 @@ def check_app():
         tree = ast.parse(src, m)
         inside = {id(n) for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
                   for n in ast.walk(fn)}
+        inside |= {id(n) for blk in tree.body if isinstance(blk, ast.If) and "__main__" in ast.unparse(blk.test)
+                   for n in ast.walk(blk)}                 # a module's own command line: dev use, like a function
         here = ["nn"] if m.startswith("nn/") else []
         for n in ast.walk(tree):
             if isinstance(n, ast.ImportFrom) and n.level:
@@ -181,9 +185,12 @@ def check_app():
                 if w in have or w == "nn" or w + "/__init__" in have or not os.path.exists(os.path.join(DEV, "conductor", w + ".py")):
                     continue                       # shipped, or a name from a package's __init__
                 name = m + ".py"
+                if os.path.basename(w) + ".py" in DEV_ONLY and not (id(n) in inside and name in DEV_CALLS):
+                    bad.append(f"{name}:{n.lineno} imports {w}, a DEV_ONLY module (old director / trainer code)")
+                    continue
                 if id(n) not in inside or name not in DEV_CALLS:
                     bad.append(f"{name}:{n.lineno} imports {w}, which doesn't ship")
-        if "os.path.abspath(__file__)" in src and m not in ("_home", "ingest"):
+        if "os.path.abspath(__file__)" in src and m not in ("_home", "ingest", "nn/conductor_net"):   # (it hashes its own source)
             bad.append(f"{m}.py works out its folder from __file__: the builder didn't make it portable")
     if bad:
         raise SystemExit("build stopped:\n  " + "\n  ".join(bad))

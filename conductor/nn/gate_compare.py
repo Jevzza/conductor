@@ -6,6 +6,8 @@ information. A bootstrap over rated moments / transition sets (pairs from one mo
 that B beats A on the pooled pairs.
 
   python -m conductor.nn.gate_compare A.pt B.pt        -> cache/nn/gate_compare.json (appends)
+  python -m conductor.nn.gate_compare guard OLD.pt NEW.pt   2026-12-19: the gate as a guard - exit 2 when it blocks the new
+                                                            net (the old one is clearly better), else 0. Not progress.
 """
 from __future__ import annotations
 
@@ -70,9 +72,8 @@ def scores(path, D, Q):
 
     def fit_e(e):
         e = torch.as_tensor(e, dtype=torch.float32, device="cuda")
-        if e.shape[-1] < ne:
-            e = torch.cat([e, torch.full((len(e), ne - e.shape[-1]), -2.0, device="cuda")], -1)
-        return e[:, :ne]
+        from .conductor_net import pad_e
+        return pad_e(e, ne)
     Dx, Dm, De = D["x"].cuda(), D["mask"].cuda(), fit_e(np.array(_rated_match(D), np.float32))
     Qx, Qe = Q["x"].cuda(), fit_e(Q["e"])
     Qm = torch.zeros(len(Qx), TMAX, dtype=torch.bool, device="cuda")
@@ -83,7 +84,8 @@ def scores(path, D, Q):
     return sd_.cpu().numpy(), sq_.cpu().numpy()
 
 
-def compare(a_path: str, b_path: str, boot: int = 5000) -> dict:
+def compare(a_path: str, b_path: str, boot: int = 5000, log: bool = True) -> dict:
+    """log=False: nothing is appended to cache/nn/gate_compare.jsonl (tests, the guard inside another job's own log)."""
     D, Q, mp, tp = gate_pairs()
     out = {"A": os.path.basename(a_path), "B": os.path.basename(b_path)}
     ok = {}
@@ -111,13 +113,43 @@ def compare(a_path: str, b_path: str, boot: int = 5000) -> dict:
     out["chance B is really better (gate mean, bootstrap)"] = round(wins_mean / boot, 3)
     out["chance B is really better (pooled pairs, bootstrap)"] = round(wins_pool / boot, 3)
     out["verdict"] = ("B better" if wins_mean / boot >= 0.9 else "A better" if wins_mean / boot <= 0.1 else "no clear difference")
-    with open(OUT, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(out) + "\n")
+    if log:
+        with open(OUT, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(out) + "\n")
     return out
+
+
+# 2026-12-19 training fix, A3 (user decision 4): the gate stays in promotion as a GUARD only. It is about 40 rated moments
+# of the old move types and moves +-5 to 9 points by chance, so it cannot show that a new net is better; it can still
+# show that the old net is clearly better, and then it blocks. Progress is read from nn/scoreboard.py.
+GUARD_AT = 0.1            # blocks when the chance that the new net is really better is this low: compare()'s "A better"
+
+
+def guard_of(out: dict) -> dict:
+    """The guard's answer from one compare() result (A = the old net, B = the new one). Pure: no GPU, no file."""
+    p = float(out["chance B is really better (gate mean, bootstrap)"])
+    blocks = out["verdict"] == "A better" if "verdict" in out else p <= GUARD_AT   # (the verdict is cut on the unrounded chance)
+    if out.get("pairs where they disagree") == 0:        # the two nets order every pair the same way: compare() counts "B > A"
+        blocks = False                                   # never, so its chance is 0 and its verdict "A better" - nothing is worse
+    return {"old": out.get("A"), "new": out.get("B"), "blocks": bool(blocks),
+            "chance the new net is really better": p,
+            "says": "blocks: the old net is clearly better on the held-out ratings" if blocks
+                    else "does not block (a guard, not a measure of progress)"}
+
+
+def guard(old_path: str, new_path: str, boot: int = 5000, log: bool = True) -> dict:
+    """Does the paired gate block the new net? {"old", "new", "blocks", "chance the new net is really better", "says"}."""
+    return guard_of(compare(old_path, new_path, boot, log))
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     from .gpu import job
+    a = sys.argv[1:]
+    if a and a[0] == "guard":                             # python -m conductor.nn.gate_compare guard OLD.pt NEW.pt -> exit 2 = blocks
+        with job("gate_compare guard", need_mb=1500):
+            g = guard(a[1], a[2])
+            print(json.dumps(g, indent=1), flush=True)
+        sys.exit(2 if g["blocks"] else 0)
     with job("gate_compare", need_mb=1500):
         print(json.dumps(compare(sys.argv[1], sys.argv[2]), indent=1), flush=True)

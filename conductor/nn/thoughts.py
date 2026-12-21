@@ -126,6 +126,7 @@ def say(tr: dict, rows, states, params, boss, rode=None, room=None, song=None, d
         act = _move(tr["pick"], tr["kind"], song, bool(tr.get("fight")))
         why = {"ending": "This song is running out, so it has to move on.",
                "overdue": "This song has been on longer than its own length, so it's time for another.",
+               "ease": "The fight let go: the peak lost its drums, and this leads on from there.",
                "peak": "A boss needs the biggest part of a song, and this wasn't it.",
                "fit": "This song has no intense part, and the fight needs one.",
                "asked": f"The music has to match the button that was pressed, and this scored best of {tr['n']} options."}.get(rule) or \

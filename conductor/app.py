@@ -5,7 +5,9 @@ Lifecycle
   * settings come from config.json next to the package, so the mod needs no arguments
   * writes %TEMP%\\conductor_status.txt every couple of seconds:
         line 1 now-playing title, line 2 its rating, line 3 unix time (heartbeat)
-    the bridge uses the heartbeat to know the app is alive (and only then mutes game music)
+    the bridge uses the heartbeat to know the app is alive (and only then mutes game music); line 2 "idle" = the app is
+    alive but Conductor is out (no supported graphics card, or the net is restarting): the game's own music plays
+  * the Conductor net (net_director.NetDirector) is the only thing that picks music
   * exits when the game process is gone, so nothing is left running
   * bridge `volume` events set the playback level: master × music × level, all 0..100
 """
@@ -19,11 +21,10 @@ import subprocess
 import sys
 import time
 
-from .director import Director
 from .events import DEFAULT_EVENT_PATH, FileTail
 from .library import Library
 from .profile import GameState, Profile
-from .ratings import BAN, LIKE, NEUTRAL, Ratings
+from .downvotes import DEFAULT_PATH, Downvotes, MIN_LEFT, migrate
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -46,6 +47,16 @@ def _eval_row(state, player, intent, game_t) -> None:
            "dr": float(getattr(player, "_drums_target", 1.0) or 0), "boss": boss}
     with open(_EVAL, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\n")
+
+
+def _eval_moment(name, move, delay, game_t) -> None:
+    """A game moment and how the music answered it (reflex.py); move None = left alone."""
+    if game_t is None or not _EVAL:
+        return
+    t_ = float(game_t) + (time.monotonic() - _EVAL_GT["mono"] if _EVAL_GT.get("gt") == game_t else 0.0)
+    with open(_EVAL, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"k": "moment", "t": round(t_, 2), "name": name, "move": move,
+                             "delay": None if delay is None else round(delay, 2)}) + "\n")
 
 
 def _eval_cue(cue, director, cur, game_t) -> None:
@@ -71,6 +82,7 @@ def _eval_cue(cue, director, cur, game_t) -> None:
 
 _VIEW = os.environ.get("CONDUCTOR_PLAYER_VIEW")       # 2026-12-11 watch page: what the player is doing, 4x a second
 _view_cues: list = []
+_view_moments: list = []
 _view_t = [0.0]
 
 
@@ -89,7 +101,7 @@ def _cue_view(cue, prev_track, prev_pos) -> dict:
 def _view_write(player, cues) -> None:
     try:
         snap = player.snapshot()
-        snap.update(wall=round(time.time(), 3), cues=cues[-40:])
+        snap.update(wall=round(time.time(), 3), cues=cues[-40:], moments=_view_moments[-400:])
         tmp = _VIEW + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(snap, fh, default=str)
@@ -109,47 +121,22 @@ DUCK_CINEMATIC_DB = -16.0   # (unused since 2026-12-08: cutscenes now fade Condu
 # 2026-12-08 user: "autodetect cutscenes and pause the conductor and let the game's music play". The mod un-mutes the
 # game's music in these states (and while its cinematic manager plays a story); the app fades fully out meanwhile.
 # "mission_briefing" is the Valkyrie LOADING screen, not a cutscene: the music plays on there (user 2026-12-12).
-CUTSCENE_STATES = ("cinematic", "cinematic_pot", "mission_intro", "victory", "defeat")
+# 2026-12-18 user: the mission intro walk-in (mission_intro) is not a cutscene: the music plays over it.
+CUTSCENE_STATES = ("cinematic", "cinematic_pot", "victory", "defeat")
 CUTSCENE_FADE_S = 1.0
-# 2026-12-01 user: lower the music when no enemies are around. presence 0 (nobody near) .. 1 (in a fight)
-PRESENCE_MIN_DB = -5.0      # level with nobody near
-PRESENCE_TONE = 0.7         # how much of the soft high-cut with nobody near (0 = none)
-PRESENCE_UP_S, PRESENCE_DOWN_S = 1.5, 6.0
-# 2026-12-02 user: the music covered the game's hit warnings. Fights: cut the warning band a little;
-# a special/monster showing up: duck and cut it hard for a few seconds (their spawn/attack cues).
-COMBAT_SCOOP = 0.45          # ~-5 dB at 2.7 kHz
-DANGER_DB, DANGER_SCOOP, DANGER_HOLD_S = -6.0, 0.7, 3.5
-# 2026-12-12 user: "the audio randomly ducks when there's no voice lines" - this was 28 % of a mission, for specials up
-# to 60 m away that can't be heard yet. In full up to DANGER_NEAR m, nothing from DANGER_FAR m on.
-DANGER_NEAR, DANGER_FAR = 15.0, 40.0
-# 2026-12-03 micro-lulls (user: "react to the micro moments" in a horde): you've just cut down the crowd around you
-# (within 20 m down to <= 30 % of its 10 s peak, peak >= 8, kills in the last 5 s) -> strip the song to drums + bass
-# at once; when the next wave closes in, the rest comes back over ~4 s. 40-70 of these an hour, median 10-12 s.
-LULL_PEAK, LULL_FRAC, LULL_FLOOR, LULL_KILLS = 15.0, 0.3, 3.0, 3.0   # peak 8 -> 15 (2026-12-05 ratings: 13->3 wrong)
-LULL_ETA = 5.0    # 2026-12-05: not when the next 5 are < 5 s out (21->6, wave 1 s later: "too calm")
-LULL_LEFT = 9.0                                                      # never a lull with 10+ still near (70->13 wrong)
-LULL_DUCK, LULL_IN_S, LULL_OUT_S, LULL_MIN_S, LULL_MAX_S = 0.15, 0.5, 4.0, 2.0, 25.0
-# 2026-12-01 user: "it's relentless". The game's own score is silent 54% of a mission (only hordes, bosses and
-# objective events have music; missions start silent ~86 s). Conductor rests too, less often: calm, nobody near.
-REST_AFTER_CALM_S = 40.0     # calm this long, nobody near -> the music fades out
-REST_QUIET = 0.15            # presence below this counts as "nobody near"
-REST_BACK = 0.4              # enemies closing in (presence) -> the music swells back
-REST_MAX_S = (90.0, 120.0)   # never silent longer than this (random in range)
-REST_START_MAX_S = 60.0      # mission start: silent until the first action or this long
-REST_GAP_S = 60.0            # at least this much music between rests
-REST_OUT_S = 5.0             # fade out
+# 2026-12-15 user: "zero hard-coded anything" - the hub level, presence, scoop / danger ducks, micro-lulls and silent
+# rests that lived here are gone. Only speech ducking and cutscene / alt-tab / closed-game fades remain.
 DUCK_ATTACK_S = 0.12
 DUCK_RELEASE_S = 0.6
 FOCUS_FADE_S = 0.25
 DUCK_HOLD_S = 1.5        # the mission-giver flag drops out between words; stay ducked through gaps
-RATING_WORD = {LIKE: "liked", NEUTRAL: "neutral", BAN: "banned"}
 
 DEFAULT_CONFIG = {
     "music": "",              # none until a playlist is added
     "profile": os.path.join(HERE, "profiles", "darktide.json"),
     "game_process": "Darktide.exe",
     "player": "local",
-    "net_director": "auto",   # true / false, or auto: on when the net is installed and the graphics card can run it
+    "net_director": "auto",   # auto: on when the net is installed and the graphics card can run it; false: Conductor off
 }
 
 
@@ -207,6 +194,16 @@ def archive_sessions(game: str = "darktide") -> None:
             pass
 
 
+def file_last_session(path: str = DEFAULT_EVENT_PATH) -> None:
+    """The game has closed: file its session now, not when the mod next starts (2026-12-13 user)."""
+    try:
+        if os.path.getsize(path) > 0:
+            os.replace(path, os.path.join(os.path.dirname(path), f"conductor_events_{int(os.path.getmtime(path))}.jsonl"))
+    except OSError:
+        return                       # still held or not there: the mod files it at the next start, as before
+    archive_sessions()
+
+
 def _single_instance():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -247,31 +244,75 @@ def _taper(slider: float) -> float:
 
 
 _feedback = {"id": 0, "text": ""}     # last confirmed user action, shown in game chat by the bridge
+_status_extra = {"victory_through": False}   # status line 5 (CONDUCTOR_MISSION_END nets only)
 
 
-def _write_status(track, ratings: Ratings) -> None:
-    """line 1 title, 2 rating, 3 heartbeat (unix), 4 '<id>|<feedback text>' for the game chat."""
+def _write_status(track, downvotes: Downvotes, idle: bool = False) -> None:
+    """line 1 title, 2 'dv <stamp>' (the downvote list's stamp: the mod re-reads conductor_downvotes.txt when it changes)
+    or 'idle' (Conductor is out: the mod lets the game's own music play), 3 heartbeat (unix), 4 '<id>|<feedback text>'
+    for the game chat, 5 'victory_through=1' while the net in charge plays the mission end (the bridge keeps the game's
+    music off in victory)."""
     try:
         tmp = STATUS_PATH + ".tmp"
-        title = track.title if track else ""
-        rating = ratings.get(track.path) if track else 0
+        title = track.title if track and not idle else ""
+        dv = "idle" if idle else f"dv {downvotes.stamp()}" if downvotes is not None else "dv 0"
+        vt = "victory_through=1" if _status_extra.get("victory_through") else ""
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"{title}\n{rating}\n{int(time.time())}\n{_feedback['id']}|{_feedback['text']}\n")
+            f.write(f"{title}\n{dv}\n{int(time.time())}\n{_feedback['id']}|{_feedback['text']}\n{vt}\n")
         os.replace(tmp, STATUS_PATH)
     except OSError:
         pass
 
 
-def _handle_user(ev, player, director, ratings: Ratings) -> None:
-    if ev.data.get("action") in ("rate_change", "rate_timing"):   # 👍/👎 the last change's join / its timing
-        from . import changelog
-        v = 1 if (ev.data.get("value") or 0) > 0 else -1
-        msg = (changelog.rate if ev.data["action"] == "rate_change" else changelog.rate_timing)(v, ev.data.get("t"))
-        print("★ " + msg, flush=True)
-        _feedback["id"] += 1
-        _feedback["text"] = msg
-        return
-    if ev.data.get("action") == "add_playlist":                  # mod options text field (2026-11-22)
+def _say(text: str) -> None:
+    _feedback["id"] += 1
+    _feedback["text"] = text
+
+
+def _leave_song(director) -> None:
+    """Leave the playing song at once, as a blend: the net must pick another song (net_director.leave)."""
+    fn = getattr(director, "leave", None)
+    if fn is not None:
+        fn()
+
+
+def _playlist_for(track, playlist, director) -> str | None:
+    """The playlist a downvote belongs to: the playing one, unless the track is not in the library and its folder
+    belongs to another registered playlist."""
+    if track is None or playlist is None:
+        return playlist
+    lib = getattr(director, "lib", None)
+    if lib is not None and any(t.path == track.path for t in lib.tracks):
+        return playlist
+    try:
+        from . import playlists as pls
+        here = os.path.normcase(os.path.abspath(os.path.dirname(track.path)))
+        for name, folder in pls.all_playlists().items():
+            f = os.path.normcase(os.path.abspath(folder))
+            if here == f or here.startswith(f + os.sep):
+                return name
+    except Exception:
+        pass
+    return playlist
+
+
+_SNAP_N = ("_last_move", "_busy_until", "_blend")
+
+
+def _snap(director) -> dict:
+    """What a net decision may change when it commits a move: taken before the tick."""
+    return {k: director.__dict__.get(k) for k in _SNAP_N}
+
+
+def _restore(director, snap) -> None:
+    """A cue was dropped: the net's last move and its busy time go back to what they were before the tick."""
+    for k, v in snap.items():
+        object.__setattr__(director, k, v)
+
+
+def _handle_user(ev, player, director, downvotes, playlist=None) -> None:
+    action = ev.data.get("action")
+    if action == "add_playlist":                                 # mod options text field (2026-11-22)
         from . import addlist
         url = str(ev.data.get("url") or "").strip()
         if "spotify.com" not in url and not url.startswith("spotify:") and not addlist.is_youtube(url):
@@ -279,52 +320,49 @@ def _handle_user(ev, player, director, ratings: Ratings) -> None:
         else:
             msg = "Adding the playlist - progress shows on screen" if addlist.start(url) else "Already adding a playlist - add the next one when it's done"
         print("★ " + msg, url, flush=True)
-        _feedback["id"] += 1
-        _feedback["text"] = msg
+        _say(msg)
         return
-    if ev.data.get("action") != "rate":
+    if downvotes is None:
         return
-    value = ev.data.get("value")
+    if action == "undownvote":
+        e = downvotes.remove(str(ev.data.get("id") or ""))
+        downvotes.write_mirror()
+        if e is None:
+            _say("That song isn't on the downvoted list any more.")
+        else:
+            print(f"★ back in {e['playlist']}: {e['title']}", flush=True)
+            _say(f'"{e["title"]}" is back in {e["playlist"]}.')
+        return
+    if action != "downvote":
+        return
     track = player.now_playing() or director.track
-    if track is None or value not in (LIKE, BAN):
+    if track is None:
+        _say("Nothing is playing, so there is nothing to downvote.")
         return
-    new = ratings.rate(track.path, track.title, value)
-    print(f"★ {RATING_WORD[new]}: {track.title}")
-    word = {LIKE: "Liked", NEUTRAL: "Back to neutral", BAN: "Banned, skipping"}[new]
-    _feedback["id"] += 1
-    _feedback["text"] = f"{word}: {track.title}"
-    if new == BAN:
-        director.skip()
+    pl = _playlist_for(track, playlist if playlist is not None else downvotes.playlist, director)
+    if pl is None:
+        _say("Nothing is playing, so there is nothing to downvote.")
+        return
+    if downvotes.has(track, pl):
+        _say(f'"{track.title}" is already downvoted.')
+        _leave_song(director)
+        return
+    lib = getattr(director, "lib", None)
+    if lib is not None and downvotes.left_after(pl, track, lib.tracks) < MIN_LEFT:
+        _say(f'Can\'t downvote "{track.title}": {pl} would have fewer than {MIN_LEFT} songs left.')
+        return
+    downvotes.add(pl, track)
+    downvotes.write_mirror()
+    print(f"★ downvoted ({pl}): {track.title}", flush=True)
+    _say(f'"{track.title}" has been downvoted and will no longer be played.')
+    _leave_song(director)
 
 
+_dropped: dict = {}      # downvoted songs a director tried to start (log once)
 STALE_S = 20.0         # seconds without any event from the game mod = the game is gone (or hung): fade out
 STINGER_EVENTS = {"knocked_down": ("downed", 0.92), "dead": ("died", 0.88)}   # event, music level under it (≈ no duck)
 _last_player_state = {"v": None}
 
-
-def _player_event(value, player, director, feed, cfg) -> None:
-    """You got downed / died: play the current song's own dramatic moment over the music."""
-    prev, _last_player_state["v"] = _last_player_state["v"], value
-    if value == prev or value not in STINGER_EVENTS or not hasattr(player, "stinger"):
-        return
-    event, duck = STINGER_EVENTS[value]
-    track = player.now_playing() or director.track
-    if track is None:
-        return
-    from .stingers import load as load_stingers
-    bank = load_stingers(track.path)
-    st = bank.get(event) or bank.get("died" if event == "downed" else "downed")   # a song's other stinger stands in
-    try:                                    # your own pick (e.g. Miasma ~97 s) wins for every song
-        user = json.load(open(os.path.join(HERE, "cache", "stingers", "user.json"), encoding="utf-8")).get("global", {})
-        if user.get(event) and os.path.exists(user[event]):
-            st = {"file": user[event]}
-    except (OSError, ValueError):
-        pass
-    if st and st.get("file") and not cfg.get("rejected", {}).get(f"{track.path}|{event}")             and player.stinger(st["file"], duck=duck):
-        feed.say(f"{'Downed' if event == 'downed' else 'Died'}: stinger from {track.title}")
-    else:
-        player.stinger_duck_only = True
-        feed.say(f"{'Downed' if event == 'downed' else 'Died'} (this song has no stinger)")
 
 
 def _no_console_windows() -> None:
@@ -358,42 +396,161 @@ def net_switches() -> dict:
 
 
 NET_MIN_MB = 7500      # the net holds ~2 GB of the card's memory during a mission, next to the game: 8 GB cards and up
-NET_MIN_CC = 7.5       # oldest chip the shipped PyTorch (cu128) runs on: GTX 16 / RTX 20
+NET_MIN_CC = 7.5       # CUDA builds: the oldest chip the shipped PyTorch (cu128) runs on (GTX 16 / RTX 20). Not used on ROCm.
+NEEDS = "a graphics card with 8 GB or more (NVIDIA, or AMD on a supported setup)"
+# asked of PyTorch in a child process: no GPU memory is held by the app for asking. torch.cuda is also the ROCm (AMD) API;
+# torch.version.hip tells the two apart.
+_GPU_PROBE = """import json, torch
+gpus = []
+if torch.cuda.is_available():
+    for i in range(torch.cuda.device_count()):
+        p = torch.cuda.get_device_properties(i)
+        gpus.append({"name": p.name, "mb": p.total_memory / 2**20, "cc": float(f"{p.major}.{p.minor}")})
+print(json.dumps({"hip": bool(getattr(torch.version, "hip", None)), "gpus": gpus}))
+"""
 
 
-def net_fits() -> str | None:
-    """Why the Conductor net can't run here, or None when it can. Asks the driver, not PyTorch: no import, no GPU memory."""
-    if not os.path.exists(os.environ.get("CONDUCTOR_MODEL") or os.path.join(HERE, "models", "conductor_net.pt")):
-        return "no net installed"
-    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
-        return "graphics cards hidden (CUDA_VISIBLE_DEVICES)"
-    try:
-        from importlib.metadata import version
-        if "+cpu" in version("torch") or "+rocm" in version("torch"):
-            return "PyTorch without CUDA"
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,compute_cap", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20)
-        cards = [[float(x) for x in l.split(",")] for l in out.stdout.splitlines() if l.strip()] if out.returncode == 0 else []
-    except Exception:                                    # no nvidia-smi, no torch, a driver too old to ask
-        cards = []
-    if not cards:
-        return "no NVIDIA graphics card found"
-    if not any(mb >= NET_MIN_MB and cc >= NET_MIN_CC for mb, cc in cards):
-        return "needs an NVIDIA card with 8 GB or more, GTX 16 / RTX 20 or newer"
+def _gpu_probe() -> dict | None:
+    """{"hip": ROCm build?, "gpus": [{name, mb, cc}]} as PyTorch sees them; None when PyTorch couldn't be asked (failed or
+    timed out: tried twice)."""
+    for _ in range(2):
+        try:
+            out = subprocess.run([sys.executable, "-c", _GPU_PROBE], capture_output=True, text=True, timeout=60,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if out.returncode == 0 and out.stdout.strip():
+                return json.loads(out.stdout.strip().splitlines()[-1])
+        except Exception:
+            pass
     return None
 
 
-def net_on(cfg: dict) -> bool:
-    """Does the Conductor net choose the music? CONDUCTOR_NET (1 / 0), else config "net_director"."""
+def _smi_mb() -> list[float] | None:
+    """Total memory of each graphics card from the driver's own tool (nvidia-smi, else rocm-smi), when PyTorch couldn't
+    be asked; None when neither tool answers."""
+    import shutil
+    for cmd in (["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                ["rocm-smi", "--showmeminfo", "vram", "--json"]):
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            continue
+        if out.returncode != 0:
+            continue
+        if cmd[0] == "nvidia-smi":
+            mb = [float(x) for x in out.stdout.split() if x.replace(".", "", 1).isdigit()]
+        else:
+            try:
+                mb = [float(v.get("VRAM Total Memory (B)", 0)) / 2**20 for v in json.loads(out.stdout).values()
+                      if isinstance(v, dict)]
+            except ValueError:
+                mb = []
+        if mb:
+            return mb
+    return None
+
+
+_HIDE = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+
+
+def net_fits() -> str | None:
+    """Why the Conductor net can't run here, or None when it can. Only "no graphics card found" (and a card that is too
+    small / too old) keeps Conductor off for the card; PyTorch failing to answer is said as such."""
+    if not os.path.exists(os.environ.get("CONDUCTOR_MODEL") or os.path.join(HERE, "models", "conductor_net.pt")):
+        return "no Conductor net installed"
+    hidden = [k for k in _HIDE if os.environ.get(k) in ("", "-1")]
+    if hidden:
+        return f"graphics cards hidden ({' / '.join(hidden)})"
+    info = _gpu_probe()
+    if info is None:                                     # PyTorch couldn't be asked: what does the driver say?
+        mb = _smi_mb()
+        if not mb:
+            return "no graphics card found"
+        if max(mb) < NET_MIN_MB:
+            return "the graphics card is too small"
+        return "PyTorch could not be started to use the graphics card (it failed or timed out twice)"
+    if not info.get("gpus"):
+        return "no graphics card found"
+    if not any(g.get("mb", 0) >= NET_MIN_MB and (info.get("hip") or g.get("cc", 0) >= NET_MIN_CC) for g in info["gpus"]):
+        return "the graphics card is too small or too old"
+    return None
+
+
+def net_on(cfg: dict) -> str | None:
+    """None when the Conductor net can play here, else why Conductor stays off. CONDUCTOR_NET=1 / 0 wins (tests, dev);
+    config "net_director": false switches Conductor off, true skips the graphics card check."""
     if os.environ.get("CONDUCTOR_NET") in ("0", "1"):
-        return os.environ["CONDUCTOR_NET"] == "1"
+        return None if os.environ["CONDUCTOR_NET"] == "1" else "switched off (CONDUCTOR_NET=0)"
     want = cfg.get("net_director", "auto")
-    if want != "auto":
-        return bool(want)
-    why = net_fits()
-    if why:
-        print(f"♪ Conductor net: off ({why}); the state director chooses the music", flush=True)
-    return why is None
+    if want is False:
+        return 'switched off in config.json ("net_director": false)'
+    return None if want is True else net_fits()
+
+
+# 2026-12-20 (AMD / no card): these reasons are about the graphics card only - the net then tries the processor
+# (net_director.preflight: only if one decision there fits its budget). Anything else keeps Conductor off.
+_CARD_WHY = ("no graphics card found", "the graphics card is too small", "graphics cards hidden")
+
+
+def on_cpu_instead(why: str | None) -> bool:
+    """Is `why` (net_on) a graphics card reason, so the net may play on the processor instead?"""
+    return bool(why) and why.startswith(_CARD_WHY)
+
+
+def cpu_start(director, why: str) -> str | None:
+    """No usable card (why): the net on the processor, one dry decision timed. None: it plays; else why Conductor stays
+    off - too slow, or anything failing (logged with its traceback; never a crash)."""
+    try:
+        director.start_on_cpu(why)
+        return director.preflight()
+    except Exception as e:
+        import traceback as _tb
+        print("Conductor net could not start on the processor:\n" + _tb.format_exc(), flush=True)
+        return f"the net could not start on the processor ({type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else '-'})"
+
+
+def off_message(why: str) -> str:
+    """The one line the app log and the game chat show when Conductor stays off."""
+    if why.startswith("switched off"):
+        return f"Conductor is off: {why}. The game's own music plays."
+    if why.startswith("no Conductor net"):
+        return "Conductor is off: no Conductor net is installed. The game's own music plays."
+    if why.startswith("PyTorch could not"):
+        return f"Conductor is off: {why}. Restart the game to try again. The game's own music plays."
+    return f"Conductor is off on this PC ({why}): it needs {NEEDS}. The game's own music plays."
+
+
+def _off(args, cfg, why: str) -> None:
+    """Conductor stays off (user 2026-12-20: PCs that can't run the net are not supported). The heartbeat goes on with
+    "idle" as line 2, so the mod sees the app, lets the game's own music play and shows the one line in the chat once;
+    nothing is played. Exits with the game."""
+    msg = off_message(why)
+    print("♪ " + msg, flush=True)
+    _say(msg)
+    t0 = last_check = time.monotonic()
+    again = True                    # said once more after 10 s: the mod watches the chat line once it has seen "idle"
+    try:
+        while True:
+            if again and time.monotonic() - t0 >= 10.0:
+                again = False
+                _say(msg)
+            _write_status(None, None, idle=True)
+            if args.background and time.monotonic() - last_check >= 3.0:
+                last_check = time.monotonic()
+                if not _game_running(cfg.get("game_process", "")):
+                    print("Game closed; exiting.")
+                    file_last_session()
+                    return
+            time.sleep(2.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.remove(STATUS_PATH)
+        except OSError:
+            pass
 
 
 def net_lacks(folder: str) -> bool:
@@ -405,8 +562,29 @@ def net_lacks(folder: str) -> bool:
     return known < len(songs) / 2
 
 
+def _game_music(mix: dict) -> bool:
+    """Conductor fades out and the game's own music plays: a cutscene, or the net restarting after a failure."""
+    return bool(mix.get("cinematic") or mix.get("net_down"))
+
+
+def _net_watch(director, mix: dict) -> tuple[bool, bool]:
+    """(the net is out, that changed now). Out = the net failed and is restarting: Conductor fades out (_game_music),
+    the status line says "idle" so the mod lets the game's music play, and the chat says why once."""
+    down = bool(getattr(director, "down", False))
+    if down == bool(mix.get("net_down")):
+        return down, False
+    mix["net_down"] = down
+    print("♪ Conductor out: the net is restarting - the game's music plays" if down
+          else "♪ Conductor back: the net is running again", flush=True)
+    if down and getattr(director, "off", None) is None:    # (off for good: its own line, from director.notes)
+        _say("The music net stopped - the game's own music plays while it restarts.")
+    return down, True
+
+
 def run(args) -> None:
     net_switches()
+    from .nn import gpu as _gpu
+    _gpu.live()                                          # 2026-12-20: the live app may play the net on the processor
     import conductor as _pkg
     _pkg.LIVE_APP = True                                 # keeps normal priority when the net loads (moments.py)
     # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
@@ -432,7 +610,7 @@ def run(args) -> None:
         sys.stdout = sys.stderr = _Log(os.path.join(args.cache, "conductor.log"))
     # 2026-12-02: launched by the game, the app is in Darktide's process tree, so OBS's game-only audio
     # capture (process tree) recorded the music too. Relaunch through a cmd that exits = no longer a child.
-    if args.background and cfg.get("obs_record") and not os.environ.get("CONDUCTOR_DETACHED"):
+    if args.background and cfg.get("obs_record") and not cfg.get("obs_with_music") and not os.environ.get("CONDUCTOR_DETACHED"):
         try:
             import psutil
             par = psutil.Process().parent()
@@ -452,6 +630,14 @@ def run(args) -> None:
         pls.write_index()           # the mod's playlist dropdown reads this
     except Exception as e:
         print("playlists.txt:", e)
+    why_off = net_on(cfg)           # 2026-12-20: the net is the only player; where it can't run, Conductor stays off
+    cpu_why = None
+    if on_cpu_instead(why_off):     # no usable graphics card: the net on the processor, if that is fast enough (below)
+        cpu_why, why_off = why_off, None
+    if why_off:
+        _off(args, cfg, why_off)
+        lock.close()
+        return
 
     # Fast start: only songs already processed by `conductor ingest`; never analyse while playing.
     lib = Library.build(music, args.cache, progress=lambda m: None, backfill=False, cached_only=True)
@@ -465,33 +651,36 @@ def run(args) -> None:
             t.spotify_uri = m.get(t.path)
     profile = Profile.load(profile_path)
     state = GameState(profile)
-    ratings = Ratings(os.path.join(args.cache, "ratings.json"))
-    from .states import StateDirector
-    director = (Director(lib, ratings=ratings) if os.environ.get("CONDUCTOR_LEGACY")
-                else StateDirector(lib, ratings=ratings))
-    # 2026-12-10 (plan M3): the Conductor net chooses the music in missions; the StateDirector everywhere else
-    net_dir = not os.environ.get("CONDUCTOR_LEGACY") and net_on(cfg)
-    if net_dir:
-        from .net_director import NetDirector
-        director = NetDirector(lib, ratings=ratings)
-        print("♪ Conductor net: on (missions)", flush=True)
-    livecritic = None
-    def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
+    downvotes = Downvotes(DEFAULT_PATH)
+    try:
+        carried = migrate(downvotes, args.cache, lists)
+        if carried:
+            print(f"downvotes: {carried} old bans carried over", flush=True)
+    except Exception as e:
+        print("downvote migration skipped:", e, flush=True)
+    downvotes.use(current)
+    downvotes.write_mirror()
+    # 2026-12-20 user: the Conductor net is the ONLY thing that picks music - missions and the hub. Before its first
+    # decision a calm part of a random song plays; a failed net is restarted while the game's own music plays.
+    from .net_director import NetDirector
+    director = NetDirector(lib, downvotes=downvotes)
+    if cpu_why:
+        slow = cpu_start(director, cpu_why)
+        if slow:
+            _off(args, cfg, slow)
+            lock.close()
+            return
+    net_dir = True
+    print("♪ Conductor net: on (missions and the hub)", flush=True)
+
+    def _warm():                    # 2026-11-28: the first change ran 6 s late loading the join styles
         try:
-            from . import ab as _ab, policy as _pol
-            _ab._taste_model(); _pol.current()
+            from . import policy as _pol
+            _pol.current()
         except Exception as e:
             print('warm-up skipped:', e, flush=True)
     import threading as _th
     _th.Thread(target=_warm, daemon=True).start()
-    if (cfg.get("live_critic") or os.environ.get("CONDUCTOR_LIVE_CRITIC") == "1") and isinstance(director, StateDirector):
-        try:                                    # 2026-11-23: listens to likely changes ahead of time (GPU, own process)
-            from .livecritic import LiveCritic
-            livecritic = LiveCritic()
-            director.livecritic, director.music = livecritic, music
-            print("live critic: starting", flush=True)
-        except Exception as e:
-            print("live critic unavailable:", e, flush=True)
 
     if player_kind == "local":
         from .players import LocalPlayer
@@ -503,18 +692,15 @@ def run(args) -> None:
     else:
         from .players import NullPlayer
         player = NullPlayer()
-    if hasattr(director, "net_active"):                # the net reads the game and rides the player's stems
-        director.gs, director.player = state, player
+    director.gs, director.player = state, player         # the net reads the game and rides the player's stems
 
     tail = FileTail(args.events)
-    banned = sum(1 for _, v in ratings.items() if v["rating"] == BAN)
     print(f"Conductor: {len(lib.tracks)} tracks from {music}, profile '{profile.game}'")
-    print(f"  ratings: {len(ratings.items()) - banned} liked, {banned} banned; listening on {args.events}")
+    print(f"  {downvotes.total()} downvoted songs; listening on {args.events}")
 
     mix = {"focus_muted": False, "dialogue": False, "voice": False, "story_until": 0.0, "cinematic": False,
-           "presence": 1.0, "flags": None, "sent": None}
+           "presence": 1.0, "flags": None, "sent": None, "hud": False}
     playing_list = {"name": current}
-    base_tune = dict(director.tune.__dict__)
     direction = {"name": "conductor"}
 
     def set_direction(name: str) -> None:
@@ -525,10 +711,7 @@ def run(args) -> None:
         ns = GameState(new)
         ns.states, ns.params = state.states, state.params      # keep what the game already told us
         state, profile = ns, new
-        for k, v in base_tune.items():
-            setattr(director.tune, k, v)
-        for k, v in new.tuning.items():
-            setattr(director.tune, k, v)
+        director.gs = ns
         direction["name"] = new.direction
         _feedback["id"] += 1
         _feedback["text"] = ("Gameplay music: native game direction" if new.direction == "native"
@@ -651,9 +834,8 @@ def run(args) -> None:
             print("playlist not ready:", name)
             return
         playing_list["name"] = name
+        downvotes.use(name)
         director.lib = new
-        if livecritic is not None:
-            director.music = pls.all_playlists().get(name, getattr(director, "music", None))
         director.skip()
         _feedback["text"] = f"Playlist: {name} ({len(new.tracks)} songs)"
         print(f"playlist → {name} ({len(new.tracks)} songs)")
@@ -662,6 +844,15 @@ def run(args) -> None:
         except OSError:
             pass
 
+    def _bar():
+        """When the playing song's coming bar lines sound (time.monotonic), [] without a bar grid."""
+        import bisect
+        c = player.clock() if hasattr(player, "clock") else None
+        db = (c["track"].downbeats or []) if c is not None else []
+        now = time.monotonic()
+        i = bisect.bisect_left(db, c["pos"] + 0.03) if db else 0
+        return [now + x - c["pos"] for x in db[i:i + 16]]
+
     def apply_mix():
         if not hasattr(player, "set_trim"):
             return
@@ -669,153 +860,40 @@ def run(args) -> None:
             player.set_trim(0.0, FOCUS_FADE_S)
             mix["flags"] = mix["sent"] = None       # 2026-12-12: back from alt-tab nothing had "changed", so it stayed silent
             return
-        if mix["cinematic"]:                       # cutscene: the game's own music plays, Conductor is out
+        if _game_music(mix):                          # cutscene / the net restarting: the game's own music plays
             player.set_trim(0.0, CUTSCENE_FADE_S)
             mix["flags"] = mix["sent"] = None       # back in with a normal release when it ends
             return
+        # 2026-12-15 user: "zero hard-coded anything" - the only levels set here are speech ducking (and, above, cutscenes,
+        # alt-tab and a closed game). No hub level, rests, presence, danger ducks or filters.
         db = 0.0
-        resting = bool(mix.get("rest"))
         story = time.monotonic() < mix["story_until"]
         if mix["dialogue"] or story:
             db = min(db, DUCK_DIALOGUE_DB * (1.0 if story else mix.get("amount", 1.0)))
         if mix["voice"]:
             db = min(db, DUCK_VOICE_DB)
-        if mix["cinematic"]:
-            db = min(db, DUCK_CINEMATIC_DB)
-        danger = time.monotonic() < mix.get("danger_until", 0.0)
-        if danger:
-            db = min(db, DANGER_DB * mix.get("danger", 1.0))
-        p = mix["presence"]
-        target = 10 ** ((db + PRESENCE_MIN_DB * (1 - p)) / 20)
-        mix["open"] = target                      # the level without the rest (the player jumps to it on a switch)
-        if resting:
-            target = 0.0
-        flags = (mix["dialogue"] and mix.get("amount", 1.0), story, mix["voice"], mix["cinematic"], resting, danger)
-        if mix["flags"] is not None and flags[4] != mix["flags"][4]:
-            secs = mix.get("rest_secs", REST_OUT_S)   # the rest starting / ending
-        elif flags != mix["flags"]:               # a duck starting / ending: fast
-            secs = DUCK_ATTACK_S if target < player.trim else DUCK_RELEASE_S
-        else:                                     # only the enemies moved: slow
-            secs = PRESENCE_DOWN_S if target < player.trim else PRESENCE_UP_S
+        target = 10 ** (db / 20)
+        mix["open"] = target
+        flags = (mix["dialogue"] and mix.get("amount", 1.0), story, mix["voice"])
+        secs = DUCK_ATTACK_S if target < player.trim else DUCK_RELEASE_S
         mix["flags"] = flags
-        if mix["sent"] is None or abs(mix["sent"] - target) > 0.005 or secs in (DUCK_ATTACK_S, DUCK_RELEASE_S):
+        if mix["sent"] is None or abs(mix["sent"] - target) > 0.005:
             mix["sent"] = target
             player.set_trim(target, secs)
-        if hasattr(player, "set_tone"):
-            player.set_tone(PRESENCE_TONE * max(0.0, 1 - p / 0.5), PRESENCE_UP_S if p > 0.5 else PRESENCE_DOWN_S)
-        if hasattr(player, "set_scoop"):
-            fight = state.states.get("music_combat") not in (None, "None") or p >= 0.75
-            player.set_scoop(max(DANGER_SCOOP * mix.get("danger", 1.0), COMBAT_SCOOP if fight else 0.0) if danger else COMBAT_SCOOP if fight else 0.0, 0.1 if danger else 1.5)
 
-    import random as _random
-    rest = {"mission": False, "until": 0.0, "wait": None, "last_end": -1e9, "since": 0.0}
-
-    def _on_mission() -> bool:                 # the hub reports "mission" too: no rests, no thinning out there
+    def _on_mission() -> bool:                 # the hub reports "mission" too
         return state.states.get("music_game_state") == "mission" and state.states.get("music_zone") != "hub"
 
-    def rest_start(now, max_s, why):
-        mix["rest"], mix["rest_secs"] = True, REST_OUT_S
-        rest.update(until=now + max_s, wait=None, since=now)
-        apply_mix()
-        print(f"♪ rest: the music fades out ({why}; back on the next action, or within {max_s:.0f} s)", flush=True)
-
-    def _can_fight(t):
-        from .states import role_of
-        return t is None or (not getattr(t, "chill", False)
-                             and any(role_of(s) in ("skirmish", "horde", "peak") for s in t.segments))
-
-    def rest_end(now, secs, why):
-        mix["rest"], mix["rest_secs"] = False, secs
-        rest.update(wait=None, last_end=now)
-        if hasattr(player, "rest_release"):
-            player.rest_release = None
-        apply_mix()
-        print(f"♪ rest over after {now - rest['since']:.0f} s: {why}", flush=True)
-
-    def rest_tick(now, p):
-        st = getattr(director, "state", None)
-        in_mission = _on_mission()
-        event = state.states.get("music_objective") not in (None, "None", "none")
-        if not in_mission:
-            rest["mission"] = False
-            if mix.get("rest"):
-                rest_end(now, 2.0, "left the mission")
-            return
-        if not rest["mission"]:                   # just dropped in: start silent, like the game
-            rest["mission"] = True
-            if st in (None, "calm") and not event and presence() < REST_QUIET:   # raw: the eased value is still 1 from the menus
-                rest_start(now, REST_START_MAX_S, "mission start")
-            return
-        if mix.get("rest"):
-            sw = getattr(player, "switches", 0)
-            if rest["wait"] is not None:
-                if sw != rest["wait"][0] or now > rest["wait"][1]:
-                    rest_end(now, 0.05 if sw != rest["wait"][0] else 0.3, f"{st} - in with the change")
-            elif st in ("fight", "horde", "boss"):
-                rest["wait"] = (sw, now + 3.0)    # back exactly when the director's change starts
-                player.rest_release = (mix.get("open", 1.0), 0.05)
-            elif event:
-                rest_end(now, 2.0, "objective event")
-            elif ((st == "build" or p >= REST_BACK) and now - rest["since"] >= 8.0   # no fade out-and-straight-back
-                  and _can_fight(getattr(director, "track", None))):
-                # 2026-12-05 ratings: fading a soothing song back in as enemies arrive = "wrong song" every time.
-                # A song with no fight part stays silent until the fight's change brings a new song in.
-                rest_end(now, 3.0, "enemies closing in")
-            elif now >= rest["until"]:
-                rest_end(now, 6.0, "long enough")
-            return
-        if (st == "calm" and not event and now - getattr(director, "state_since", now) >= REST_AFTER_CALM_S
-                and p < REST_QUIET and now - rest["last_end"] >= REST_GAP_S):
-            rest_start(now, _random.uniform(*REST_MAX_S), "calm, nobody near")
-
-    import collections as _col
-    lull = {"on": False, "since": 0.0, "peak": 0.0, "hist": _col.deque()}
     from . import viz as viz_mod
     vz, viz_prev = viz_mod.Viz(), {"d": False, "r": False, "s": None}
-
-    def lull_tick(now):
-        """Micro-lulls inside a fight: strip to drums + bass when you've cleared the crowd, build back as it returns."""
-        if not hasattr(player, "set_melody") or not cfg.get("micro_lulls", True):
-            return
-        if getattr(director, "net_active", False):    # the net's stem head rides the stems itself
-            return
-        g = state.params.get
-        f20 = g("foe_20")
-        if not isinstance(f20, (int, float)):
-            return
-        h = lull["hist"]
-        h.append((now, float(f20)))
-        while h and h[0][0] < now - 10.0:
-            h.popleft()
-        st = getattr(director, "state", None)
-        fighting = st in ("fight", "horde") and not mix.get("rest")
-        if not lull["on"]:
-            peak = max(v for _, v in h)
-            if (fighting and peak >= LULL_PEAK and f20 <= min(LULL_LEFT, max(LULL_FLOOR, LULL_FRAC * peak))
-                    and float(g("kills_5s", 0) or 0) >= LULL_KILLS and player.melody_ready()
-                    and float(g("eta_5", 99) or 99) > LULL_ETA):
-                lull.update(on=True, since=now, peak=peak)
-                player.set_melody(LULL_DUCK, LULL_IN_S)
-                print(f"♪ micro-lull: cleared {peak:.0f} -> {f20:.0f} enemies within 20 m: drums + bass only", flush=True)
-        else:
-            back = (f20 >= max(5.0, 0.5 * lull["peak"]) or float(g("eta_5", 99) or 99) <= 3.0
-                    or not fighting or now - lull["since"] >= LULL_MAX_S)
-            if back and (now - lull["since"] >= LULL_MIN_S or not fighting):
-                lull["on"] = False
-                player.set_melody(1.0, LULL_OUT_S if fighting else 1.0)
-                print(f"♪ micro-lull over after {now - lull['since']:.0f} s ({f20:.0f} enemies near): full song back", flush=True)
-
-    def presence() -> float:
-        """0 = no enemies anywhere near, 1 = in the thick of it (mission only; elsewhere 1 = untouched)."""
-        if not _on_mission():
-            return 1.0
-        g = state.params.get
-        cl = lambda x: max(0.0, min(1.0, x))
-        p = max(cl(g("foe_20", 0) / 12), cl((25 - g("foe_nearest", 999)) / 20),
-                cl((12 - g("eta_5", 99)) / 10), cl(g("foe_40", 0) / 35))
-        if state.states.get("music_combat") not in (None, "None"):
-            p = max(p, 0.75)
-        return p
+    from . import ai_strip as ais_mod               # 2026-12-14: the AI strip at the top of the screen (HudElementConductorStrip)
+    ais = ais_mod.Strip()
+    ais.set_on(False)                      # the mod's HUD switch is off until its volume event says on
+    ais_mod.CURRENT = ais
+    try:
+        ais_mod.hook_player(player, ais)
+    except Exception as e:
+        print("AI strip: no player hook:", e)
 
     obsrec = None
     if cfg.get("obs_record"):
@@ -835,11 +913,25 @@ def run(args) -> None:
         t = ("NEW SONG: " + t[5:].strip()) if t.startswith("Song:") else ("JUMP " + t) if t.startswith("→") else t
         vz.event(viz_mod.kind_of(text), t)
     feed.on_say = _feed_to_viz
-    stinger_cfg = {}
-    try:
-        stinger_cfg = json.load(open(os.path.join(args.cache, "stingers", "review.json"), encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
+    sight = None                               # what the net foresees (nn/foresee.py), when the net has it
+    reflex = None                              # moment accents (reflex.py): config "accents": true, or CONDUCTOR_ACCENTS=1
+    if os.environ.get("CONDUCTOR_ACCENTS", "1" if cfg.get("accents") else "0") == "1" and hasattr(player, "accent"):
+        from .reflex import Reflex
+        reflex = Reflex(player, say=lambda n, m: (print(f"♪ moment: {n} -> {m}", flush=True),
+                                                  _view_moments.append([round(time.time(), 2), n, m]),
+                                                  vz.event("moment", f"{n.upper()}: {m}")),
+                        log=lambda n, m, d: (_eval_moment(n, m, d, last_game_t), ais.moment_log(time.monotonic(), m, d)))
+
+        if hasattr(director, "_ask"):
+            from .nn.foresee import Sight
+            sight = Sight.of(os.environ.get("CONDUCTOR_MODEL") or os.path.join(HERE, "models", "conductor_net.pt"))
+            director.sight = sight
+            reflex.m.sight = sight if sight is not None and sight.at else None
+            director.soft = reflex             # the net director: peaks are left and entered through a drumless stretch
+
+    def _moments_on() -> bool:
+        return not (catching_up or not _on_mission() or mix.get("cinematic") or mix.get("stale")
+                    or mix.get("focus_muted") or mix.get("disabled"))
     last_status = 0.0
     last_game_check = time.monotonic()
     last_game_t = None
@@ -857,7 +949,7 @@ def run(args) -> None:
                     last_game_t = ev.data.get("t")
                 if ev.kind == "user":
                     if not catching_up:
-                        _handle_user(ev, player, director, ratings)
+                        _handle_user(ev, player, director, downvotes, playing_list["name"])
                         last_status = 0.0
                 elif ev.kind == "focus":
                     mix["focus_muted"] = bool(ev.data.get("muted"))
@@ -884,6 +976,10 @@ def run(args) -> None:
                         last_status = 0.0
                     level = (_taper(d.get("master", 100)) * _taper(d.get("music", 100))
                              * (d.get("level", 100) / 100))
+                    hud_now = bool(d.get("hud"))
+                    if hud_now != mix["hud"]:
+                        mix["hud"] = hud_now
+                        ais.set_on(hud_now)
                     mix["disabled"] = d.get("enabled") is False   # 2026-12-07: mod off -> silent AND no directing
                     if mix["disabled"]:
                         level = 0.0
@@ -897,17 +993,16 @@ def run(args) -> None:
                         mix["story_until"] = now + STORY_HOLD_S
                         apply_mix()
                 else:
-                    if ev.kind == "state" and ev.data.get("group") == "player_state" and not catching_up:
-                        _player_event(ev.data.get("value"), player, director, feed, stinger_cfg)
                     state.apply(ev, now)
+                    if sight is not None:
+                        sight.event(ev.kind, ev.data, now)
+                    if reflex is not None:
+                        try:
+                            reflex.event(ev.kind, ev.data, now, on=_moments_on())
+                        except Exception as e:
+                            print("moment failed:", repr(e), flush=True)
                     if ev.kind == "game" and ev.data.get("event") == "mission":
                         mix["level_name"] = ev.data.get("name")
-                    if (ev.kind == "game" and ev.data.get("event") == "enemy_near" and not catching_up
-                            and ev.data.get("kind") in ("special", "monster") and (ev.data.get("dist") or 0) < DANGER_FAR):
-                        near_ = min(1.0, (DANGER_FAR - (ev.data.get("dist") or 0)) / (DANGER_FAR - DANGER_NEAR))
-                        mix["danger"] = max(near_, mix.get("danger", 0.0) if mix.get("danger_until") else 0.0)
-                        mix["danger_until"] = time.monotonic() + DANGER_HOLD_S
-                        apply_mix()
             catching_up = False
             if now - last_index[0] > 30:          # folders pasted into data/playlists show up in the dropdown
                 last_index[0] = now
@@ -927,38 +1022,33 @@ def run(args) -> None:
                     mix[k + "_off"] = None
                     apply_mix()
             cine = state.states.get("music_game_state") in CUTSCENE_STATES or bool(mix.get("cutscene_mod"))
-            p_now = presence()
-            p_now = p_now if p_now > mix["presence"] else max(p_now, mix["presence"] - 0.01)   # ease down over ~10 s, not flicker
+            # 2026-12-18 user: the music builds through the victory cutscene and drops on the results screen. Only when the
+            # net in charge was trained on it (CONDUCTOR_MISSION_END, net_director.plays_end): victory is no cutscene then.
+            vt = False
+            if getattr(director, "plays_end", None) is not None:
+                try:
+                    vt = bool(director.plays_end())
+                except Exception:
+                    vt = False
+            if vt != _status_extra["victory_through"]:
+                _status_extra["victory_through"] = vt
+                last_status = 0.0                  # tell the bridge now
+            if cine and state.states.get("music_game_state") == "victory" and vt:
+                cine = False
             story_end = mix["story_until"] and now >= mix["story_until"]
-            if mix.get("danger_until") and time.monotonic() >= mix["danger_until"]:
-                mix["danger_until"] = 0.0
-                apply_mix()
-            if cine != mix["cinematic"] or abs(p_now - mix["presence"]) > 0.02 or story_end:
+            if cine != mix["cinematic"] or story_end:
                 if story_end:
                     mix["story_until"] = 0.0
-                mix["cinematic"], mix["presence"] = cine, p_now
+                mix["cinematic"] = cine
                 apply_mix()
-            try:
-                lull_tick(now)
-            except Exception as e:
-                print("micro-lull failed:", e)
-            try:
-                rest_tick(now, mix["presence"])
-            except Exception as e:
-                print("rest failed:", e)
-                mix["rest"] = False
             try:                                   # 2026-12-05: in-game decision feed (viz.py -> HudElementConductorViz)
-                if viz_prev["d"] != lull["on"]:
-                    vz.event("remix" if lull["on"] else "back",
-                             "REMIX: drums + bass only (crowd cleared)" if lull["on"] else "REMIX OFF: full song back")
-                if viz_prev["r"] != bool(mix.get("rest")):
-                    vz.event("rest" if mix.get("rest") else "back",
-                             "SILENT: resting the music" if mix.get("rest") else "MUSIC BACK IN")
                 st_ = getattr(director, "state", None)
                 if st_ != viz_prev["s"] and st_ == "boss":
                     vz.event("boss", "MOMENT: boss")
-                viz_prev.update(d=lull["on"], r=bool(mix.get("rest")), s=st_)
-                vz.write()
+                viz_prev.update(s=st_)
+                if mix["hud"]:                      # the game's HUD switch: off = no HUD work at all
+                    vz.write()
+                    ais.tick(now, player, director, state.params, reflex)
             except Exception as e:
                 if not viz_prev.get("err"):
                     print("visualiser failed:", e); viz_prev["err"] = True
@@ -976,8 +1066,15 @@ def run(args) -> None:
                     print("obs record failed:", e)
                     obsrec = None
 
+            down, changed = _net_watch(director, mix)
+            if changed:
+                apply_mix()
+                last_status = 0.0
             if now - last_status >= 2.0:
-                _write_status(player.now_playing(), ratings)
+                notes = getattr(director, "notes", None)
+                if notes:                          # 2026-12-20: where the net runs (processor / card failed), one line each
+                    _say(notes.pop(0))
+                _write_status(player.now_playing(), downvotes, idle=down)
                 last_status = now
             # 2026-11-21: music kept playing long after the game closed. The mod's events stop at once:
             # 20 s of silence -> fade the music out; the process check then exits within seconds.
@@ -989,11 +1086,19 @@ def run(args) -> None:
                 archive_sessions()          # pick up archives from mod reloads mid-session
                 if not _game_running(cfg.get("game_process", "")):
                     print("Game closed; exiting.")
+                    file_last_session()
                     break
 
             if mix.get("disabled"):                 # 2026-12-07 user: disabled in mod options but still "changing" in chat
                 time.sleep(0.1)
                 continue
+            if reflex is not None:
+                try:
+                    if sight is not None and _moments_on():
+                        sight.tick(now)
+                    reflex.tick(now, on=_moments_on())
+                except Exception as e:
+                    print("moment failed:", repr(e), flush=True)
             intent = state.intent(now)
             if intent != last_intent and intent is not None:
                 last_intent = intent
@@ -1001,9 +1106,24 @@ def run(args) -> None:
             if hasattr(player, "busy") and player.busy():
                 time.sleep(0.05)
                 continue                     # mid-switch: the position still belongs to the old song
-            prev_track, prev_pos = player.now_playing() or director.track, player.position()
+            prev_track, prev_pos = player.now_playing(), player.position()
             state_before = getattr(director, "state", None)
+            snap = _snap(director)
             cue = director.tick(intent, now, prev_pos)
+            if cue and cue.action == "play" and (prev_track is None or cue.track.path != prev_track.path) \
+                    and downvotes.has(cue.track):
+                # last line of defence: a downvoted song never starts. The net's last move goes back as it was, and it
+                # is asked to leave the playing song again if that is downvoted too (logged once per song)
+                if _dropped.get(cue.track.title) is None:
+                    _dropped[cue.track.title] = now
+                    print(f"downvoted song blocked: {cue.track.title}", flush=True)
+                try:
+                    _restore(director, snap)
+                    if prev_track is not None and downvotes.has(prev_track):
+                        _leave_song(director)                            # the leave stays pending and retries
+                except Exception as e:
+                    print("downvote resync failed:", e, flush=True)
+                cue = None
             if cue:
                 feed.cue(cue)
                 if _EVAL:
@@ -1033,8 +1153,6 @@ def run(args) -> None:
             except Exception:
                 pass
         player.close()
-        if livecritic is not None:
-            livecritic.close()
         try:
             os.remove(STATUS_PATH)   # tells the bridge the app isn't running → game music returns
         except OSError:

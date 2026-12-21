@@ -21,6 +21,19 @@ LIVE = os.path.join(HERE, "review", "live")
 EVENTS = os.path.join(os.environ.get("TEMP", "/tmp"), "conductor_live_replay.jsonl")
 
 
+def rewrite_event(ev: dict, raw: str, playlist=None):
+    """One recorded line for the replay: None = drop it. Focus mutes and `user` lines (old thumbs, downvotes) are dropped
+    (a replay must never change the downvote list); the volume line becomes a full-level Conductor session, HUD off."""
+    if ev.get("k") in ("focus", "user"):
+        return None
+    if ev.get("k") == "volume":
+        ev.update(master=100, music=100, level=80, direction="conductor", enabled=True, hud=False)
+        if playlist:
+            ev["playlist"] = playlist
+        return json.dumps(ev)
+    return raw
+
+
 def _status(**kw):
     os.makedirs(LIVE, exist_ok=True)
     tmp = os.path.join(LIVE, "status.json.tmp")
@@ -60,6 +73,7 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II", rec: str | None
     _status(state="starting", video_from=video_from)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", CONDUCTOR_TRACE=trace,
                CONDUCTOR_PLAYER_VIEW=os.path.join(LIVE, "player.json"))
+    env.setdefault("CONDUCTOR_ACCENTS", "1")               # moment accents: heard here before they go into a game
     if model:
         env.update(CONDUCTOR_MODEL=model, CONDUCTOR_DJ_STEMS="1", CONDUCTOR_EVENTS="1", CONDUCTOR_EV="1")
         side = os.path.splitext(model)[0] + ".env.json"        # the move list / rules this net was trained with
@@ -101,13 +115,9 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II", rec: str | None
         t = ev.get("t")
         # the mission was recorded with the in-game music slider at 0 and the native direction, and
         # with alt-tab focus mutes: replay it as a Conductor session at full level instead
-        if ev.get("k") == "focus":
+        raw = rewrite_event(ev, raw, playlist)
+        if raw is None:
             continue
-        if ev.get("k") == "volume":
-            ev.update(master=100, music=100, level=80, direction="conductor", enabled=True)
-            if playlist:
-                ev["playlist"] = playlist
-            raw = json.dumps(ev)
         lines.append((t, raw if raw.endswith("\n") else raw + "\n"))
     t_from = (VIDEO_ZERO if vt0 is None else vt0) + video_from
     out = open(EVENTS, "a", encoding="utf-8", buffering=1)

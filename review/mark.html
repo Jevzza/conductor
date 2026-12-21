@@ -1,0 +1,1004 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mission marking</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;800;900&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root { --bg:#0d1116; --panel:#161c24; --ink:#e6ebf1; --muted:#93a0b1; --line:#2a323e; --accent:#f0a54a; --good:#5fbf6a; --bad:#e0605a;
+  --k-hit:#ffd27a; --k-drop:#ff7a59; --k-build:#c58be0; --k-calm:#7fd1c2; --k-song:#6aa9d6; --k-nothing:#93a0b1; --k-keep:#b9a86a; --warn:#f0a54a; --k-wrong:#e0605a;
+  --display:"Archivo","Segoe UI",system-ui,sans-serif; --body:"IBM Plex Sans","Segoe UI",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  color-scheme: dark; }
+* { box-sizing: border-box } [hidden] { display: none !important }
+html, body { height: 100% }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 var(--body); display:grid; grid-template-rows:auto minmax(0,1fr) auto auto; grid-template-columns:minmax(0,1fr) 430px; gap:8px 12px; padding:10px 12px; overflow:hidden }
+header, body > .keys { grid-column:1 / -1 }
+header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; min-height:34px }
+h1 { font:900 22px var(--display); margin:0 } h1 span { color:var(--accent) }
+select, input, button { font: inherit; color: var(--ink) }
+select, input[type=text] { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px }
+select:focus, input:focus, button:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+.sub { color:var(--muted); font-size:12.5px } .mono { font-family:var(--mono) }
+#save { margin-left:auto; font:500 12.5px var(--mono); color:var(--muted) } #save.bad { color:var(--bad); font-weight:600 } #save.ok { color:var(--good) }
+.top { display:contents }
+.vid { background:#000; border:1px solid var(--line); border-radius:12px; overflow:hidden; position:relative; min-height:0; display:grid; place-items:center }
+video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; display:block }
+#msg { position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:30px; color:var(--muted); font:600 16px var(--display); background:#000c; pointer-events:none }
+#clock { position:absolute; left:10px; bottom:10px; font:500 13px var(--mono); background:#000a; padding:3px 8px; border-radius:6px; pointer-events:none }
+.side { grid-column:2; grid-row:2 / span 2; display:flex; flex-direction:column; gap:10px; min-height:0; overflow-y:auto } .side > .card { flex:none } .side > .list { flex:1 0 96px }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px }
+.kinds { display:grid; grid-template-columns:1fr 1fr; gap:6px }
+.kbtn { display:flex; align-items:center; gap:7px; text-align:left; padding:4px 8px; font-size:13px; border-radius:9px; border:1px solid var(--line); background:#ffffff08; cursor:pointer; font-weight:600 }
+.kbtn:hover { border-color:var(--c) } .kbtn.on { background:color-mix(in srgb, var(--c) 25%, transparent); border-color:var(--c) }
+.kbtn kbd, .keys kbd { font:600 12px var(--mono); min-width:22px; text-align:center; padding:1px 5px; border-radius:5px; background:#000; border:1px solid var(--line); color:var(--c, var(--ink)) }
+.asum { display:flex; gap:14px; align-items:center; flex-wrap:wrap; padding:5px 10px; border-bottom:1px solid var(--line); min-height:28px }
+.asum b { color:var(--ink) } .asum .lg { display:inline-flex; gap:5px; align-items:center } .asum .sw { width:11px; height:11px; border-radius:3px; display:inline-block; box-sizing:border-box }
+#acard { white-space:pre-line; font-size:12.5px; position:relative; max-height:210px; overflow:auto } #acard h4 { margin:0 22px 4px 0; font:800 13.5px var(--display) }
+#acard .x { position:absolute; right:6px; top:4px } #acard .off { color:var(--bad); font-weight:700 } #acard .on { color:var(--good) }
+.keys #keysBody { display:contents }
+.edit { display:grid; gap:8px } .edit h3 { margin:0; font:800 15px var(--display); display:flex; gap:8px; align-items:center }
+.dot { width:10px; height:10px; border-radius:50%; background:var(--c); flex:none }
+.row { display:flex; gap:6px; align-items:center; flex-wrap:wrap }
+.b { padding:4px 9px; border-radius:7px; border:1px solid var(--line); background:#ffffff08; cursor:pointer; font-size:13px }
+.b:hover { border-color:var(--accent) } .b.on { background:var(--accent); color:#111; border-color:var(--accent); font-weight:600 } .b.del:hover { border-color:var(--bad); color:var(--bad) }
+#note { width:100% }
+.list { overflow:auto; padding:6px; min-height:0 }
+.list .m { display:grid; grid-template-columns:62px 12px 1fr; gap:8px; align-items:center; padding:4px 6px; border-radius:7px; cursor:pointer; font-size:13px }
+.list .m.rough { opacity:.6 } .list .m.rough .dot { background:none; border:1.5px dashed var(--c) } .list .m.rough i:first-child { color:var(--warn) }
+.list .m:hover { background:#ffffff0c } .list .m.sel { background:#ffffff18; outline:1px solid var(--c) }
+.list .m .t { font:500 12.5px var(--mono); color:var(--muted) } .list .m .x { overflow:hidden; text-overflow:ellipsis; white-space:nowrap } .list .m .x i { color:var(--muted); font-style:normal }
+.list .none { color:var(--muted); padding:8px; font-size:13px }
+.tl { grid-column:1; position:relative; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden }
+canvas { display:block; width:100% } #detail { height:300px; cursor:crosshair } #over { height:54px; border-top:1px solid var(--line); cursor:pointer }
+#tip { position:fixed; z-index:5; pointer-events:none; background:#000e; border:1px solid var(--line); border-radius:8px; padding:5px 9px; font-size:12.5px; max-width:420px; white-space:pre-line }
+.keys { color:var(--muted); font-size:12px; display:flex; gap:14px; flex-wrap:wrap; align-items:center } .keys kbd { min-width:0 }
+.keys .sync { margin-left:auto; display:flex; gap:6px; align-items:center }
+.aud { display:grid; gap:5px; margin-top:8px; padding-top:8px; border-top:1px solid var(--line) }
+.aud input[type=range] { width:86px; accent-color:var(--accent) } .aud label { display:flex; gap:5px; align-items:center }
+.b.go { background:var(--accent); color:#111; border-color:var(--accent); font-weight:700; padding:6px 12px } .b.go[disabled] { opacity:.5; cursor:default }
+.bar { height:4px; border-radius:2px; background:var(--line); overflow:hidden } .bar i { display:block; height:100%; background:var(--accent); width:0 }
+.ares { border-bottom:1px solid var(--line); padding-bottom:7px; display:grid; gap:6px } .ares b.ok { color:var(--good) } .ares b.bad { color:var(--warn) } .ares b.off { color:var(--bad) }
+.b.yes.on { background:var(--good); border-color:var(--good) } .b.no.on { background:var(--bad); border-color:var(--bad); color:#111 }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mission <span>marking</span></h1>
+  <select id="pick" title="Recorded missions that have footage"></select>
+  <span class="sub" id="sync"></span>
+  <span id="save"></span>
+</header>
+
+<div class="top">
+  <div class="vid">
+    <video id="v" preload="metadata" playsinline></video>
+    <div id="clock" class="mono"></div>
+    <div id="msg">Loading missions…</div>
+  </div>
+  <div class="side">
+    <div class="card">
+      <div class="kinds" id="kinds"></div>
+      <div class="aud">
+        <div class="row"><button class="b go" id="aplay" title="Conductor plays the mission and does what your marks say where you put them (no marks of yours: the guesses; neither: it plays by itself). Between marks it always decides by itself.">▶ Play it with my marks</button>
+          <select id="apl" title="The playlist Conductor picks its songs from. Changing it makes new choices for the whole stretch."></select>
+          <label class="sub" title="Off: only the stretch around your marks (from 20 s before the first to 20 s after the last)"><input type="checkbox" id="awhole" checked> whole mission</label>
+          <button class="b" id="aforce" hidden>Make it anyway</button><button class="b" id="astop" hidden>Stop</button></div>
+        <div class="bar" id="abar" hidden><i></i></div>
+        <div class="sub" id="astat"></div>
+        <div class="row sub"><label title="After you put down, move or delete a mark, Conductor re-plays the block before it (from the previous mark, up to 30 s back) to 10 s after it, then plays it for you"><input type="checkbox" id="aauto"> re-play each mark as I put it down</label>
+          <span id="sstat"></span></div>
+        <div class="row sub"><span>game sound</span><input type="range" id="vg" min="0" max="1" step="0.01" value="1"><span>music</span><input type="range" id="vm" min="0" max="1" step="0.01" value="1">
+          <button class="b" id="amute" hidden>Mute the footage</button></div>
+        <div class="sub" id="anote" hidden>This footage already has Conductor's music in it: the audition plays on top, so mute the footage to hear it alone.</div>
+      </div>
+    </div>
+    <div class="card edit" id="edit" hidden></div>
+    <div class="card" id="acard" hidden></div>
+    <div class="card list" id="list"></div>
+  </div>
+</div>
+
+<div class="tl">
+  <div class="asum sub" id="asum" hidden></div>
+  <canvas id="detail"></canvas>
+  <canvas id="over"></canvas>
+</div>
+
+<div class="keys">
+  <button class="b" id="keysBtn" title="Show or hide the list of keys">Keys ▸</button>
+  <span id="keysBody" hidden>
+  <span><kbd>Space</kbd> play / pause</span>
+  <span><kbd>,</kbd> <kbd>.</kbd> step</span>
+  <span><kbd>M</kbd> sound off / on</span>
+  <span><kbd>G</kbd> next guess · <kbd>A</kbd> keep it · <kbd>Del</kbd> drop it</span>
+  <span><kbd>J</kbd> back 5 s · <kbd>L</kbd> on 5 s</span>
+  <span><kbd>←</kbd> <kbd>→</kbd> move the picked mark 0.1 s (Shift 1 s) · no mark picked: 5 s</span>
+  <span><kbd>↑</kbd> <kbd>↓</kbd> previous / next mark</span>
+  <span><kbd>Enter</kbd> note</span>
+  <span><kbd>1</kbd>–<kbd>5</kbd> why a hit: special killed · monster killed · elite killed · blast or ability · other. A hit is for an important kill or moment, not every kill.</span>
+  <span><kbd>1</kbd> <kbd>2</kbd> on a drop: drop in (into intensity) · drop out (into calm).</span>
+  <span><kbd>Y</kbd> yes, that's it · <kbd>X</kbd> no (the audition's try at the picked mark)</span>
+  <span><kbd>Del</kbd> delete</span>
+  <span><kbd>Ctrl Z</kbd> undo</span>
+  <span><kbd>Esc</kbd> let go</span>
+  <span>wheel on the timeline: zoom</span>
+  </span>
+  <span class="sync" title="If the game events on the timeline come early or late against the footage, shift them here. Your marks stay where you put them in the footage.">
+    timeline vs footage <button class="b" id="nl">◀ 0.1</button><span class="mono" id="nv">0.0 s</span><button class="b" id="nr">0.1 ▶</button></span>
+</div>
+<audio id="au" preload="auto"></audio><audio id="au2" preload="auto"></audio><audio id="au3" preload="auto"></audio>
+<div id="tip" hidden></div>
+
+<script>
+"use strict";
+const KINDS = [
+  ["hit", "H", "Hit here", "A hit is for an important kill or moment, not every kill. Then 1-5 says why. a hit should land here"],
+  ["drop", "D", "Drop lands here", "the song's drop should land here"],
+  ["build", "B", "Build up to here", "a build-up should arrive here"],
+  ["calm", "C", "Calm down here", "the music should calm down here"],
+  ["song", "S", "Change song here", "the song should change here"],
+  ["nothing", "N", "No music here (fade out)", "the music fades out and stays silent; press N again where the stretch ends"],
+  ["keep", "K", "Leave the song as it is", "the song plays on untouched; press K again where the stretch ends"],
+  ["wrong", "W", "That move was wrong", "marks the Conductor move nearest to now"]];
+const HITWHY = ["special killed", "monster killed", "elite killed", "blast or ability", "other"];
+const DROPWAY = [["in", "drop in: into intensity"], ["out", "drop out: into calm"]];   // 2026-12-19 user: two kinds of drop
+const KLABEL = Object.fromEntries(KINDS.map(k => [k[0], k[2]]));
+const KSHORT = {hit:"HIT", drop:"DROP", build:"BUILD TO", calm:"CALM", song:"SONG", nothing:"NO MUSIC", keep:"LEAVE AS IS", wrong:"WRONG"};
+const MOMENT = {crowd:"crowd arrives", back:"crowd is back", boss:"boss", grabbed:"grabbed", down:"you go down", dead:"you die", thrown:"thrown",
+  "special new":"new special", elites:"elites", coming:"crowd on its way", cleared:"crowd cleared", special:"special", kills:"kill burst",
+  freed:"freed", up:"back up", "moved on":"moved on", "long enough":"long fight"};
+const TIERC = {major:"#ff5a6a", medium:"#f0a54a", minor:"#5d6877"};
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const SPANS = ["nothing", "keep"], isSpan = k => SPANS.includes(k);
+const KC = Object.fromEntries(KINDS.map(k => [k[0], css("--k-" + k[0])]));
+const $ = id => document.getElementById(id);
+const V = $("v"), DET = $("detail"), OVR = $("over");
+let D = null, marks = [], sel = null, nudge = 0, viewW = 60, v0 = 0, drag = null, openSpan = null, undoStack = [], hover = null;
+let saveT = null, saving = false, dirty = false, moveV = [], dismissed = new Set();   // dismissed: rough marks the user deleted
+const A = $("au");
+let AUD = null, VERD = [], audJob = null, audPollT = null, lastFix = 0, drift = null;
+const A2 = $("au2"), A3 = $("au3");                             // 2026-12-18 the re-play around the last mark (mark_audition spot)
+let AL = null, SL = null;                        // 2026-12-18: the takes being made, played while they grow
+let audAuto = false, audAgain = false, audEnsT = null;
+// 2026-12-18 user: "It should always be play with my marks ... it should always be processing. And then space just
+// plays the thing." The audition is re-made by itself whenever it is out of date: on opening, after every change to
+// the marks or the playlist, and again when a take finishes that the marks have already moved past.
+function audStale() {
+  if (!D) return false;
+  const own = marks.filter(m => m.kind !== "wrong" && !m.rough);
+  return !AUD || !AUD.has_audio || (AUD.playlist && $("apl").value && AUD.playlist !== $("apl").value) || own.some(m => audRes(m).stale)
+    // 2026-12-18 user: your marks AND the guesses you leave play together ("mix"); older takes are made again once
+    || (AUD.v || 0) < 4                                                                // made before the slow way back in
+    || (AUD.orders_from !== "mix" && !(AUD.orders_from === "none" && own.length === 0 && !marks.some(m => m.rough)))
+    || (AUD.marks_used || []).some(u => u.guess ? dismissed.has(u.id) : !marks.some(m => m.id === u.id && !m.rough))   // deleted since
+    || own.some(m => !(AUD.marks_used || []).some(u => u.id === m.id))                                                     // new since
+    || ($("awhole").checked && AUD.range && D.span && (AUD.range[0] > D.span[0] + 30 || AUD.range[1] < D.span[1] - 30));   // not the whole mission
+}
+function audEnsure(delay = 2500) {
+  clearTimeout(audEnsT);
+  audEnsT = setTimeout(() => {
+    if (!D) return;
+    if (audJob && audJob.state === "rendering") { audAgain = true; return; }    // when this take is done, look again
+    if (audStale()) audStart("play");
+  }, delay);
+}                             // 2026-12-18 user: the audition is made on opening, no press needed
+let SP = null, spJob = null, spN = 0, spT = null, spPollT = null, spWant = null, lastFix2 = 0;
+
+const off = () => D.vt0 + nudge;                 // recording clock = off + seconds into the footage
+const fmt = s => { s = Math.max(0, s); const m = Math.floor(s / 60); return m + ":" + (s - m * 60).toFixed(1).padStart(4, "0"); };
+const now = () => new Date().toISOString().slice(0, 19);
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const r2 = x => Math.round(x * 100) / 100;
+
+// ── missions ────────────────────────────────────────────────────────────────────────────────────────────
+async function boot() {
+  $("kinds").innerHTML = KINDS.map(([k, key, label, tip]) =>
+    `<button class="kbtn" style="--c:${KC[k]}" data-k="${k}" title="${tip}"><kbd>${key}</kbd>${label}</button>`).join("");
+  $("kinds").onclick = e => { const b = e.target.closest("[data-k]"); if (b) { drop(b.dataset.k); b.blur(); } };
+  let ms = [];
+  try { ms = await (await fetch("/mark_missions")).json(); } catch (e) { $("msg").textContent = "The review server did not answer."; return; }
+  if (!ms.length) { $("msg").textContent = "No recorded mission with footage was found."; return; }
+  $("pick").innerHTML = ms.map(m => `<option value="${m.rec}|${m.mission}">${m.when} · ${m.map || "mission"} · ${Math.round(m.minutes)} min${m.marks ? " · " + m.marks + " marks" : ""}${m.rough ? " · " + m.rough + " guesses" : ""}</option>`).join("");
+  const q = new URLSearchParams(location.search);
+  const want = q.get("rec") ? q.get("rec") + "|" + (q.get("m") || 0) : $("pick").value;
+  if ([...$("pick").options].some(o => o.value === want)) $("pick").value = want;
+  $("pick").onchange = () => { load(); $("pick").blur(); };
+  load();
+}
+
+async function load() {
+  if (dirty) await save();
+  const [rec, m] = $("pick").value.split("|");
+  D = null; marks = []; sel = null; openSpan = null; undoStack = []; dismissed = new Set();
+  AUD = null; VERD = []; A.pause(); A.removeAttribute("src"); clearTimeout(audPollT); audShow();
+  audAuto = true; AL = null; SL = null; A.dataset.n = ""; A2.dataset.n = ""; A3.pause(); A3.removeAttribute("src"); A3.dataset.n = ""; SP = null; spJob = null; spN = 0; spWant = null; clearTimeout(spT); clearTimeout(spPollT); A2.pause(); A2.removeAttribute("src"); spShow();
+  $("msg").hidden = false; $("msg").textContent = "Lining the footage up with the recording…";
+  V.removeAttribute("src"); V.load(); renderSide();
+  let d;
+  try { d = await (await fetch(`/mark_data?rec=${encodeURIComponent(rec)}&m=${m}`)).json(); } catch (e) { d = {error: "the review server did not answer"}; }
+  if (d.error) { $("msg").textContent = "Could not open this mission: " + d.error; return; }
+  D = d; nudge = d.nudge || 0;
+  marks = (d.marks || []).map(x => ({...x}));
+  const stale = marks.some(x => Math.abs(x.t - (off() + x.video_t)) > 0.02);
+  // 2026-12-18 the marker's rough guesses (conductor/nn/marker.py): shown dashed; touching one makes it yours, Delete drops it
+  for (const x of d.rough || []) marks.push({id: x.id, kind: x.kind, video_t: x.t - off(), video_t_end: x.t_end == null ? null : x.t_end - off(),
+                                             note: "", rough: true, p: x.p, created: now(), edited: now()});
+  marks.sort((a, b) => a.video_t - b.video_t);
+  window.history.replaceState(null, "", `?rec=${rec}&m=${m}`);
+  $("sync").textContent = d.sync.text + (d.game.clock_step >= 10 ? " · the game side of this recording was written only every 10 s, so its game moments are rough" : "");
+  $("sync").title = `footage: ${d.video}\nrecording: ${d.rec}, mission ${d.mission}`;
+  $("nv").textContent = nudge.toFixed(1) + " s";
+  moveV = d.music.moves;
+  V.src = `/mark_video?rec=${encodeURIComponent(rec)}&m=${m}`;
+  V.onloadedmetadata = () => { $("msg").hidden = true; V.currentTime = clamp(d.span[0] - off(), 0, V.duration - 1); };
+  V.onerror = () => { $("msg").hidden = false; $("msg").textContent = "The browser could not play this footage file (" + d.video + ")."; };
+  renderSide(); setSave(marks.some(x => !x.rough) ? "saved" : "", "ok");
+  const baked = d.sync.how === "music";            // the footage's own sound matched the music Conductor logged
+  $("anote").hidden = !baked; $("amute").hidden = !baked; muteLabel();
+  if (stale) changed(false);
+  audPoll();
+}
+
+// ── marks ───────────────────────────────────────────────────────────────────────────────────────────────
+const snap = () => { undoStack.push(JSON.stringify({marks, dismissed: [...dismissed]}, (k, v) => k === "_box" ? undefined : v)); if (undoStack.length > 60) undoStack.shift(); };
+function changed(stamp = true) {
+  if (stamp && sel) { sel.edited = now(); if (sel.rough) { sel.rough = false; sel.created = now(); } }   // touched: it is yours now
+  marks.sort((a, b) => a.video_t - b.video_t);
+  renderSide(); dirty = true; setSave("saving…");
+  clearTimeout(saveT); saveT = setTimeout(save, 350);
+  audEnsure();
+}
+async function save() {
+  if (!D || saving) { if (saving) { clearTimeout(saveT); saveT = setTimeout(save, 300); } return; }
+  saving = true; dirty = false;
+  const body = {rec: D.rec, mission: D.mission, vt0: D.vt0, nudge, video: D.video, sync: D.sync.how,
+    marks: marks.map(m => ({id: m.id, kind: m.kind, video_t: r2(m.video_t), video_t_end: m.video_t_end == null ? null : r2(m.video_t_end),
+                            move: m.move, reason: m.reason, why: m.why, way: m.way, note: m.note || "", created: m.created, edited: m.edited, rough: !!m.rough})),
+    rough_dismissed: [...dismissed]};
+  try {
+    const r = await fetch("/mark_save", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || r.status);
+    if (!dirty) setSave(`saved ${j.n} mark${j.n === 1 ? "" : "s"}${marks.some(x => x.rough) ? ` (${marks.filter(x => x.rough).length} guesses left to check)` : ""} · ${new Date().toTimeString().slice(0, 8)}`, "ok");
+  } catch (e) {
+    dirty = true; setSave("NOT SAVED (" + e.message + ") - trying again", "bad");
+    clearTimeout(saveT); saveT = setTimeout(save, 2000);
+  }
+  saving = false;
+}
+function setSave(t, c) { $("save").textContent = t; $("save").className = c || ""; }
+window.addEventListener("beforeunload", e => { if (dirty) { save(); e.preventDefault(); e.returnValue = ""; } });
+
+function nearestMove(vt, maxS = 30) {
+  let best = null;
+  for (const mv of moveV) { const d = Math.abs(mv.t - off() - vt); if (d <= maxS && (!best || d < best[0])) best = [d, mv]; }
+  return best && best[1];
+}
+function attach(m, mv) { m.move = {id: mv.id, t: mv.t, kind: mv.kind, label: moveText(mv)}; m.video_t = mv.t - off(); }
+function drop(kind) {
+  if (!D || !V.duration) return;
+  const t = V.currentTime;
+  if (isSpan(kind) && openSpan && openSpan.kind !== kind) {   // the other stretch was still open: it ends here too
+    openSpan.video_t_end = t > openSpan.video_t + 0.3 ? t : openSpan.video_t + 5; openSpan = null; }
+  if (isSpan(kind) && openSpan) {                  // second press: the stretch ends here
+    snap(); openSpan.video_t_end = t > openSpan.video_t + 0.3 ? t : openSpan.video_t + 5;
+    sel = openSpan; openSpan = null; spotSoon(sel); return changed();
+  }
+  const m = {id: "k" + Date.now().toString(36) + Math.floor(Math.random() * 1e3), kind, video_t: t, note: "", created: now(), edited: now()};
+  if (kind === "wrong") {
+    const mv = nearestMove(t);
+    if (!mv) return flash("Conductor made no move within 30 s of here.");
+    const old = marks.find(x => x.kind === "wrong" && x.move && x.move.id === mv.id);
+    if (old) { sel = old; return renderSide(); }
+    attach(m, mv);
+  }
+  snap();
+  if (isSpan(kind)) { m.video_t_end = t + (V.paused ? 5 : 0.1); if (!V.paused) openSpan = m; }
+  marks.push(m); sel = m; changed();
+  if (!isSpan(kind) || V.paused) spotSoon(m);
+}
+function flash(text) { setSave(text, "bad"); setTimeout(() => { if ($("save").textContent === text) setSave(""); }, 2500); }
+function nudgeMark(ds) {
+  if (!sel) return;
+  snap();
+  if (sel.kind === "wrong") {                      // steps to the next Conductor move that way
+    const cur = sel.video_t + off(), c = moveV.filter(mv => ds > 0 ? mv.t > cur + 0.005 : mv.t < cur - 0.005);
+    if (!c.length) return;
+    attach(sel, ds > 0 ? c[0] : c[c.length - 1]);
+  } else {
+    const d = clamp(sel.video_t + ds, 0, V.duration || 1e9) - sel.video_t;
+    sel.video_t += d; if (sel.video_t_end != null) sel.video_t_end += d;
+  }
+  if (V.paused) V.currentTime = sel.video_t;
+  changed(); spotSoon(sel);
+}
+function remove(m) { if (!m) return; snap(); if (m.rough) dismissed.add(m.id); else spotSoon({kind: m.kind, video_t: m.video_t, video_t_end: m.video_t_end}); marks = marks.filter(x => x !== m); if (openSpan === m) openSpan = null; sel = null; changed(false); }
+function undo() { if (!undoStack.length) return; const u = JSON.parse(undoStack.pop()); marks = u.marks; dismissed = new Set(u.dismissed); sel = null; openSpan = null; changed(false); }
+function pick(m, seek = true) { sel = m; if (m && seek) V.currentTime = Math.max(0, m.video_t - 3); renderSide(); }
+function step(dir) { if (!marks.length) return; let i = marks.indexOf(sel);
+  if (i < 0) i = dir > 0 ? marks.findIndex(m => m.video_t > V.currentTime) : marks.filter(m => m.video_t < V.currentTime).length - 1; else i += dir;
+  if (i >= 0 && i < marks.length) pick(marks[i]); }
+const moveText = mv => mv.kind === "song" ? "song change → " + mv.label : mv.kind === "jump" ? "in-song " + mv.label : mv.kind === "hit" ? "hit (" + mv.label + ")" : mv.label;
+
+// ── audition: Conductor plays the stretch with the marks as orders ───────────────────────────────────────
+const audUrl = p => `${p}?rec=${encodeURIComponent(D.rec)}&m=${D.mission}`;
+function muteLabel() { $("amute").textContent = V.muted ? "Unmute the footage" : "Mute the footage"; $("amute").classList.toggle("on", V.muted); }
+function audPlaylists(names) {
+  const S = $("apl"); if (!names.length || S.dataset.have === names.join("|")) return;
+  const want = localStorage.markPlaylist || (AUD && AUD.playlist) || names[0];
+  S.innerHTML = names.map(n => `<option>${esc(n)}</option>`).join(""); S.dataset.have = names.join("|");
+  S.value = names.includes(want) ? want : names[0];
+  S.onchange = () => { localStorage.markPlaylist = S.value; S.blur(); audShow(); audEnsure(300); };
+}
+function audShow(text, cls) {
+  const j = audJob || {}, busy = j.state === "rendering";
+  $("aplay").disabled = busy || !D; $("astop").hidden = !busy; $("abar").hidden = !busy; audSum();
+  if (busy) $("abar").firstElementChild.style.width = (j.pct || 0) + "%";
+  let t = text;
+  if (t == null) {
+    if (busy) t = `Making the audition: ${j.phase || "starting"}${j.pct ? " · " + Math.round(j.pct) + " %" : ""}${j.secs ? " · " + j.secs + " s" : ""}`;
+    else if (j.state === "error") { t = "The audition failed: " + (j.error || "unknown error"); cls = "bad"; }
+    else if (AUD) {
+      const rs = Object.values(AUD.results || {}), ok = rs.filter(r => r.status === "done").length, fb = rs.filter(r => r.fallback).length, off = rs.filter(r => r.status === "done" && (r.warn || (!isSpan(r.kind) && Math.abs(r.err) > 1))).length, ch = marks.filter(m => m.kind !== "wrong" && audRes(m).stale).length;
+      const pl = $("apl").value, other = AUD.playlist && pl && AUD.playlist !== pl;
+      const ng = AUD.n_guesses || 0, from = AUD.orders_from === "none" ? "" : ng ? ` marks (${ng} of them guesses)` : " marks";
+      t = AUD.orders_from === "none" ? `Audition ready${AUD.playlist ? " (" + AUD.playlist + ")" : ""}: Conductor played it by itself (no marks or guesses here)`
+        : `Audition ready${AUD.playlist ? " (" + AUD.playlist + ")" : ""}: ${ok} of ${rs.length}${from} carried out` + (other ? ` · play it again to hear it with ${pl}` : "") + (fb ? ` (${fb} by a fallback)` : "") + (off ? ` · ${off} more than 1 s off` : "") + (AUD.has_audio ? "" : " · its sound file is gone, play it again")
+        + (ch ? ` · ${ch} mark${ch === 1 ? "" : "s"} changed since - play it again to hear ${ch === 1 ? "it" : "them"}` : "")
+        + (AUD.errors ? ` · Conductor's net failed ${AUD.errors} time${AUD.errors === 1 ? "" : "s"}` : "")
+        + (AUD.lock && AUD.lock.broken_at != null ? ` · earlier music could not all be kept (${AUD.lock.why})` : "")
+        ;
+    } else t = D ? "Nothing made yet for this mission." : "";
+  }
+  $("astat").textContent = t; $("astat").style.color = cls === "bad" ? "var(--bad)" : "";
+}
+async function audPoll() {
+  clearTimeout(audPollT);
+  if (!D) return;
+  const key = D.rec + "|" + D.mission;
+  let j;
+  try { const r = await fetch(audUrl("/mark_audition_status")); if (r.status === 404) { audJob = null; return audShow("The review server has to be restarted once before it can play auditions.", "bad"); } j = await r.json(); }
+  catch (e) { return audShow("The review server did not answer.", "bad"); }
+  if (!D || key !== D.rec + "|" + D.mission) return;
+  const was = AUD && AUD.audio ? AUD.audio.n : null;
+  audJob = j.job || {}; VERD = j.verdicts || [];
+  const la = audJob.audio;
+  if (audJob.state === "rendering" && la && la.t0 != null && A3.dataset.n !== String(la.n)) {   // play it while it is made
+    AL = {lag: la.lag, audio: {t0: la.t0, seconds: la.seconds, n: la.n}, has_audio: true};
+    A3.src = audUrl("/mark_audition_audio") + "&live=1&v=" + la.n; A3.dataset.n = String(la.n); A3.load();
+  }
+  if (audJob.state === "rendering" && !AUD && j.audition) {   // a new take is being made: the last one plays meanwhile
+    AUD = j.audition; audPlaylists(j.playlists || []);
+    if (AUD.has_audio && A.dataset.n !== String(AUD.audio.n)) { A.src = audUrl("/mark_audition_audio") + "&v=" + AUD.audio.n; A.dataset.n = String(AUD.audio.n); A.load(); }
+  }
+  if (audJob.state !== "rendering") {
+    AUD = j.audition || null; audPlaylists(j.playlists || []); AL = null;
+    if (A3.getAttribute("src")) { A3.pause(); A3.removeAttribute("src"); A3.dataset.n = ""; }
+    if (AUD && AUD.has_audio && A.dataset.n !== String(AUD.audio.n)) { A.src = audUrl("/mark_audition_audio") + "&v=" + AUD.audio.n; A.dataset.n = String(AUD.audio.n); A.load(); }
+    renderSide();
+    if (audAuto || audAgain) { audAuto = audAgain = false; if (audStale()) { audShow(); return audStart("play"); } }
+  } else audPollT = setTimeout(audPoll, 400);
+  audShow();
+}
+async function audStart(action, extra) {
+  if (!D) return;
+  clearTimeout(saveT); if (dirty || saving) { await save(); for (let i = 0; i < 40 && (dirty || saving); i++) await new Promise(r => setTimeout(r, 100)); }
+  if (dirty) return audShow("Your marks could not be saved, so nothing was started.", "bad");
+  const body = {rec: D.rec, mission: D.mission, action: action || "play", whole: $("awhole").checked, playlist: $("apl").value, ...(extra || {})};
+  $("aforce").hidden = true;
+  let j;
+  try { const r = await fetch("/mark_audition", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    if (r.status === 404) return audShow("The review server has to be restarted once before it can play auditions.", "bad"); j = await r.json(); }
+  catch (e) { return audShow("The review server did not answer.", "bad"); }
+  if (!j.ok) { if (j.game) { $("aforce").hidden = false; $("aforce").onclick = () => audStart(action, {...(extra || {}), force: true}); } return audShow(j.error || "It could not be started.", "bad"); }
+  audJob = {state: "rendering", phase: "starting", pct: 0}; audShow(); audPollT = setTimeout(audPoll, 700);
+}
+// ── re-play around a mark as soon as it is put down (2026-12-18 user: "re-evaluate the whole previous block") ──
+$("aauto").checked = localStorage.markAuto !== "0";
+$("awhole").checked = localStorage.markWhole !== "0";      // 2026-12-18: the whole mission by default (music wherever you play)
+$("awhole").onchange = e => { localStorage.markWhole = e.target.checked ? "1" : "0"; e.target.blur(); audEnsure(300); };
+$("aauto").onchange = e => { localStorage.markAuto = e.target.checked ? "1" : "0"; e.target.blur(); if (!e.target.checked) { clearTimeout(spT); spShow(""); } };
+// the full audition being made: {range, done} or null (2026-12-18 user: show it filling in from the start)
+function audBusy() {
+  const j = audJob;
+  if (!j || j.state !== "rendering" || !j.range) return null;
+  const lag = j.audio ? j.audio.lag : 0.25;
+  return {range: j.range, done: j.t != null ? Math.min(j.range[1], +j.t + lag) : j.range[0] - 1};
+}
+// the re-play being made: {range, done (recording time it has reached)} or null
+function spBusy() {
+  const j = spJob;
+  if (!j || !j.range || j.n !== spN || !(j.state === "queued" || j.state === "rendering")) return null;
+  const lag = SP ? SP.lag : 0.25, done = j.state === "rendering" && j.t != null ? Math.min(j.range[1], +j.t + lag) : j.range[0] - 1;
+  return {range: j.range, done};
+}
+function spShow(t, cls) { const s = $("sstat"); if (!s) return; s.textContent = t || ""; s.style.color = cls === "bad" ? "var(--bad)" : ""; }
+function spotSoon(m) {
+  if (!m || !D || !$("aauto").checked || m.kind === "wrong" || m.rough || m === openSpan) return;
+  spWant = {t: r2(m.video_t + off()), t_end: m.video_t_end == null ? null : r2(m.video_t_end + off())};
+  clearTimeout(spT); spT = setTimeout(spStart, 1200); spShow("re-playing around it in a moment…");
+}
+async function spStart() {
+  if (!D || !spWant) return;
+  clearTimeout(saveT); if (dirty || saving) { await save(); for (let i = 0; i < 40 && (dirty || saving); i++) await new Promise(r => setTimeout(r, 100)); }
+  if (dirty) return spShow("your marks could not be saved, so nothing was re-played", "bad");
+  let j;
+  try { const r = await fetch("/mark_spot", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({rec: D.rec, mission: D.mission, ...spWant, playlist: $("apl").value})});
+    if (r.status === 404) return spShow("the review server has to be restarted once for re-plays", "bad"); j = await r.json(); }
+  catch (e) { return spShow("the review server did not answer", "bad"); }
+  if (!j.ok) { if (j.busy) { clearTimeout(spT); spT = setTimeout(spStart, 3000); } return spShow(j.error || "the re-play could not be started", j.busy ? "" : "bad"); }
+  spN = j.n; spWant = null; spJob = {state: "queued"}; spShow("re-playing " + fmt(j.range[0] - off()) + " to " + fmt(j.range[1] - off()) + "…");
+  clearTimeout(spPollT); spPollT = setTimeout(spPoll, 600);
+}
+async function spPoll() {
+  clearTimeout(spPollT);
+  if (!D || !spN) return;
+  const key = D.rec + "|" + D.mission;
+  let j;
+  try { j = await (await fetch(audUrl("/mark_spot_status"))).json(); } catch (e) { return spShow("the review server did not answer", "bad"); }
+  if (!D || key !== D.rec + "|" + D.mission) return;
+  spJob = j.job || {};
+  const mine = spJob.n === spN;
+  const sa = spJob.audio;
+  if (mine && spJob.state === "rendering" && sa && sa.t0 != null && A2.dataset.n !== String(sa.n)) {
+    SL = {lag: sa.lag, audio: {t0: sa.t0, seconds: sa.seconds, n: sa.n}, has_audio: true, range: spJob.range};
+    A2.src = audUrl("/mark_audition_audio") + "&tag=spot&live=1&v=" + sa.n; A2.dataset.n = String(sa.n); A2.load();
+  }
+  if (!mine || spJob.state === "queued" || spJob.state === "rendering") {
+    if (mine) spShow(`re-playing ${fmt(spJob.range[0] - off())} to ${fmt(spJob.range[1] - off())}: ${spJob.phase || "starting"}${spJob.pct ? " · " + Math.round(spJob.pct) + " %" : ""} · ${Math.round(Date.now() / 1000 - spJob.started)} s`);
+    spPollT = setTimeout(spPoll, 400); return;
+  }
+  if (spJob.state === "error") return spShow("the re-play failed: " + (spJob.error || "unknown error"), "bad");
+  SP = j.audition; SL = null;
+  if (!SP || !SP.has_audio) return spShow("the re-play has no sound file", "bad");
+  if (A2.dataset.n !== String(SP.audio.n)) { A2.src = audUrl("/mark_audition_audio") + "&tag=spot&v=" + SP.audio.n; A2.dataset.n = String(SP.audio.n); A2.load(); }
+  // 2026-12-18 user: finishing must not move the timeline - the new sound just takes over the green stretch
+  spShow(`re-played ${fmt(SP.range[0] - off())} to ${fmt(SP.range[1] - off())} in ${Math.round(spJob.secs || 0)} s · the green stretch now plays the new version`);
+}
+// what the audition did for one mark: {r: result, stale: the mark was moved / changed since, v: the verdict given}
+function audRes(m) {
+  if (!AUD || !m) return {};
+  const u = (AUD.marks_used || []).find(x => x.id === m.id), r = (AUD.results || {})[m.id];
+  if (!u || !r) return {stale: true};
+  const same = u.kind === m.kind && Math.abs(u.t - (m.video_t + off())) < 0.03 && (m.video_t_end == null || Math.abs(u.t_end - (m.video_t_end + off())) < 0.03);
+  const v = VERD.find(x => x.mark === m.id && x.attempt === r.attempt);
+  return {r, stale: !same, v: v ? v.verdict : null};
+}
+const errText = e => (e >= 0 ? "+" : "−") + Math.abs(e).toFixed(1) + " s";
+async function verdict(m, v) {
+  const a = audRes(m);
+  if (!a.r || a.stale || a.r.status !== "done") return flash("The audition has not tried this mark as it stands - play it again first.");
+  if (a.v === v) v = null;
+  try { const r = await fetch("/mark_verdict", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({rec: D.rec, mission: D.mission, mark: m.id, verdict: v})});
+    const j = await r.json(); if (!r.ok || !j.ok) throw new Error(j.error || r.status); VERD = j.verdicts; renderSide(); }
+  catch (e) { flash("Verdict NOT saved (" + e.message + ")"); }
+}
+function audBlock(m) {
+  if (!AUD || m.kind === "wrong") return "";
+  const a = audRes(m), r = a.r, rr = `<button class="b" data-rr="mark" title="Conductor tries another move for this mark; everything before it stays as it was">Re-roll this mark</button><button class="b" data-rr="from" title="Conductor decides again from this mark on (its own free choices), with new draws">Re-roll from here</button>`;
+  if (!r || a.stale) return `<div class="ares"><div class="sub">${r ? "Changed since the audition" : "Not in the audition yet"} - play it again to hear this mark.</div></div>`;
+  if (r.status !== "done") return `<div class="ares"><div class="sub">Not in the audition: ${esc(r.reason || "")} - play it again (whole mission) to hear this mark.</div></div>`;
+  const span = isSpan(m.kind), near = Math.abs(r.err) <= 1.0 && !r.warn, fixed = span || r.tier === "with the no-music stretch";
+  const text = r.fallback ? r.text.replace(/^fallback: /, "") : r.text;
+  const gh = q => !q || q.err == null ? `<b class="bad">no beat grid known</b>` : q.on ? `<b class="ok">on the ${q.unit} line</b>` : `<b class="off">OFF the ${q.unit} line by ${Math.abs(q.err).toFixed(2)} s</b>`;
+  const grid = m.kind === "keep" ? "" : m.kind === "nothing" ? `<br>Way out: ${esc(r.exit || "")} · ${gh(r.grid)}<br>Way back in: ${esc(r.entry || "")} · ${gh(r.grid_in)}` : ` · ${gh(r.grid)}`;
+  return `<div class="ares"><div class="sub">Audition: ${r.fallback ? `<b class="bad">fallback</b> · ` : ""}<b style="color:var(--ink)">${esc(text)}</b>${span ? (r.warn ? ` · <b class="bad">check this one</b>` : "") : ` · landed <b class="${near ? "ok" : "bad"}">${errText(r.err)}</b> from your mark`}${grid}${r.of > 1 ? ` · choice ${r.rank + 1} of ${r.of}` : ""}${r.note ? ` · ${esc(r.note)}` : ""}${r.fallback && r.why ? `<br>Why a fallback: ${esc(r.why)}.` : ""}</div>
+    <div class="row"><button class="b yes${a.v === "yes" ? " on" : ""}" data-v="yes"><span class="mono">Y</span> yes, that's it</button><button class="b no${a.v === "no" ? " on" : ""}" data-v="no"><span class="mono">X</span> no</button>${fixed ? "" : rr}</div></div>`;
+}
+// 2026-12-18 user: music wherever the playhead is. Three players: the re-play around the last mark (A2), the take being
+// made (A3, only up to where it has got to), the last finished take (A) everywhere else.
+const FIX = new Map();
+function want(T, el, limit) {                      // seconds into T's sound for the playhead, or -1
+  if (!T || !T.has_audio || !el.getAttribute("src") || !D) return -1;
+  const t = V.currentTime + off();
+  if (limit != null && t > limit - 0.5) return -1;
+  const x = t - T.lag - T.audio.t0;
+  return x >= 0 && x < T.audio.seconds - 0.05 ? x : -1;
+}
+function drive(el, x) {
+  if (x < 0 || V.paused || V.seeking || V.readyState < 3) {
+    if (!el.paused) el.pause();
+    if (x >= 0 && !el.seeking && el.readyState >= 1 && Math.abs(el.currentTime - x) > 0.03) el.currentTime = x;
+    return;
+  }
+  if (el.playbackRate !== V.playbackRate) el.playbackRate = V.playbackRate;
+  if (el.readyState < 1) return;
+  if (el.paused) { el.currentTime = x; el.play().catch(() => {}); FIX.set(el, performance.now()); return; }
+  drift = el.currentTime - x;
+  if (Math.abs(drift) > 0.06 && !el.seeking && performance.now() - (FIX.get(el) || 0) > 400) { el.currentTime = x; FIX.set(el, performance.now()); }
+}
+function syncAudio() {
+  drift = null;
+  const sb = spBusy(), ab = audBusy();
+  const x2 = SL && sb ? want(SL, A2, sb.done) : want(SP, A2, null);
+  const x3 = x2 >= 0 ? -1 : want(AL, A3, ab ? ab.done : null);
+  const x1 = x2 >= 0 || x3 >= 0 ? -1 : want(AUD, A, null);
+  drive(A2, x2); drive(A3, x3); drive(A, x1);
+}
+$("aplay").onclick = e => { audStart("play"); e.target.blur(); };
+$("astop").onclick = async e => { e.target.blur(); try { await fetch("/mark_audition_stop", {method: "POST", body: "{}"}); } catch (x) {} setTimeout(audPoll, 500); };
+$("amute").onclick = e => { V.muted = !V.muted; localStorage.markMuted = V.muted ? "1" : ""; muteLabel(); e.target.blur(); };
+$("vg").value = localStorage.markVolGame || 1; $("vm").value = localStorage.markVolMusic || 1;
+const setVol = () => { V.volume = +$("vg").value; A.volume = A2.volume = A3.volume = +$("vm").value; localStorage.markVolGame = $("vg").value; localStorage.markVolMusic = $("vm").value; };
+$("vg").oninput = setVol; $("vm").oninput = setVol; $("vg").onchange = e => e.target.blur(); $("vm").onchange = e => e.target.blur(); setVol();
+
+// ── side panel ──────────────────────────────────────────────────────────────────────────────────────────
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function audTag(m) {
+  const a = audRes(m); if (!a.r || a.stale) return "";
+  if (a.r.status !== "done") return ` <i>not in the audition</i>`;
+  return (isSpan(m.kind) ? (m.kind === "nothing" && a.r.silent_s != null ? ` <i${a.r.warn ? ' style="color:var(--warn)"' : ""}>silent ${a.r.silent_s} s</i>` : "") : ` <i${Math.abs(a.r.err) > 1 ? ' style="color:var(--warn)"' : ""}>${a.r.fallback ? "fallback " : ""}${errText(a.r.err)}</i>`) + (a.v ? ` <i style="color:var(--${a.v === "yes" ? "good" : "bad"})">${a.v === "yes" ? "✓ yes" : "✗ no"}</i>` : "");
+}
+function renderSide() {
+  const L = $("list"), E = $("edit");
+  document.querySelectorAll(".kbtn").forEach(b => b.classList.toggle("on", !!openSpan && b.dataset.k === openSpan.kind));
+  if (!D) { L.innerHTML = ""; E.hidden = true; return; }
+  L.innerHTML = marks.length ? marks.map((m, i) => `<div class="m${m === sel ? " sel" : ""}${m.rough ? " rough" : ""}" data-i="${i}" style="--c:${KC[m.kind]}">
+      <span class="t">${fmt(m.video_t)}</span><span class="dot"></span>
+      <span class="x">${m.rough ? "<i>guess</i> " : ""}${esc(KLABEL[m.kind])}${isSpan(m.kind) ? ` <i>for ${(m.video_t_end - m.video_t).toFixed(1)} s</i>` : ""}${m.move ? ` <i>${esc(m.move.label)}${m.reason ? " · " + esc(m.reason) : ""}</i>` : ""}${m.kind === "hit" ? ` <i>· ${m.why ? esc(m.why) : "no reason yet"}</i>` : ""}${m.note ? ` <i>“${esc(m.note)}”</i>` : ""}${audTag(m)}</span></div>`).join("")
+    : `<div class="none">No marks yet. Play the footage and press a key the instant the music should do something. A mark can be dragged on the timeline afterwards.</div>`;
+  L.onclick = e => { const r = e.target.closest("[data-i]"); if (r) pick(marks[+r.dataset.i]); };
+  const s = L.querySelector(".sel"); if (s) s.scrollIntoView({block: "nearest"});
+  E.hidden = !sel;
+  if (!sel) return;
+  const m = sel, point = !isSpan(m.kind) && m.kind !== "wrong";
+  E.innerHTML = `<h3 style="--c:${KC[m.kind]}"><span class="dot"></span>${esc(KLABEL[m.kind])}
+      <span class="sub mono" style="margin-left:auto" title="seconds into the footage · the recording's own clock">${fmt(m.video_t)} · t ${(m.video_t + off()).toFixed(1)}</span></h3>
+    ${m.rough ? `<div class="sub" style="color:var(--warn)">The marker's guess (sure ${Math.round((m.p || 0) * 100)}%). <b>A</b> keeps it as yours, moving or changing it also makes it yours, <b>Delete</b> says it doesn't belong here.</div>
+      <div class="row"><button class="b go" data-keep="1"><span class="mono">A</span> Keep it</button></div>` : ""}
+    ${audBlock(m)}
+    ${m.move ? `<div class="sub">Conductor's move: <b style="color:var(--ink)">${esc(m.move.label)}</b></div>
+      <div class="row">${D.reasons.map((r, i) => `<button class="b${m.reason === r ? " on" : ""}" data-r="${esc(r)}"><span class="mono">${i + 1}</span> ${esc(r === "should not have happened" ? "shouldn't have happened" : r)}</button>`).join("")}</div>` : ""}
+    ${m.kind === "hit" ? `<div class="sub">Why a hit here? A hit is for an important kill or moment, not every kill.${m.why ? "" : ` <span style="color:var(--muted)">No reason yet.</span>`}</div>
+      <div class="row">${HITWHY.map((r, i) => `<button class="b${m.why === r ? " on" : ""}" data-w="${esc(r)}"><span class="mono">${i + 1}</span> ${esc(r)}</button>`).join("")}</div>` : ""}
+    ${m.kind === "drop" ? `<div class="sub">Which way does it drop?${m.way ? "" : ` <span style="color:var(--muted)">Not set: training works it out from the game.</span>`}</div>
+      <div class="row">${DROPWAY.map(([w, l], i) => `<button class="b${m.way === w ? " on" : ""}" data-way="${w}"><span class="mono">${i + 1}</span> ${esc(l)}</button>`).join("")}</div>` : ""}
+    ${isSpan(m.kind) ? `<div class="row"><span class="sub">change to</span>${KINDS.filter(k => isSpan(k[0]) && k[0] !== m.kind).map(k => `<button class="b" data-kind="${k[0]}">${k[2]}</button>`).join("")}</div>` : ""}
+    ${point ? `<div class="row"><span class="sub">change to</span>${KINDS.filter(k => !["nothing", "keep", "wrong", m.kind].includes(k[0])).map(k => `<button class="b" data-kind="${k[0]}">${k[2].replace(" here", "")}</button>`).join("")}</div>` : ""}
+    <div class="row"><button class="b" data-n="-1">◀ 1 s</button><button class="b" data-n="-0.1">◀ 0.1</button><button class="b" data-n="0.1">0.1 ▶</button><button class="b" data-n="1">1 s ▶</button>
+      ${isSpan(m.kind) ? `<button class="b" data-e="-0.5">shorter</button><button class="b" data-e="0.5">longer</button>` : ""}
+      <button class="b del" data-del="1" style="margin-left:auto">Delete</button></div>
+    <input type="text" id="note" maxlength="300" placeholder="Note (Enter to type, Enter again when done)" value="${esc(m.note || "")}">`;
+  E.onclick = e => { const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.n) nudgeMark(+b.dataset.n);
+    else if (b.dataset.e) { snap(); m.video_t_end = Math.max(m.video_t + 0.2, m.video_t_end + +b.dataset.e); changed(); }
+    else if (b.dataset.r) { snap(); m.reason = m.reason === b.dataset.r ? undefined : b.dataset.r; changed(); }
+    else if (b.dataset.w) { snap(); m.why = m.why === b.dataset.w ? undefined : b.dataset.w; changed(); }
+    else if (b.dataset.way) { snap(); m.way = m.way === b.dataset.way ? undefined : b.dataset.way; changed(); }
+    else if (b.dataset.kind) { snap(); m.kind = b.dataset.kind; changed(); spotSoon(m); }
+    else if (b.dataset.keep) { snap(); changed(); spotSoon(m); }
+    else if (b.dataset.del) remove(m);
+    else if (b.dataset.v) verdict(m, b.dataset.v);
+    else if (b.dataset.rr === "mark") audStart("reroll_mark", {mark: m.id});
+    else if (b.dataset.rr === "from") audStart("reroll_from", {t: r2(m.video_t + off() - 0.5)});
+    b.blur(); };
+  const n = $("note");
+  n.onchange = () => { snap(); m.note = n.value.trim(); m.edited = now(); changed(); };
+  n.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter" || e.key === "Escape") n.blur(); };
+}
+
+// ── keys ────────────────────────────────────────────────────────────────────────────────────────────────
+V.muted = !!localStorage.markMuted;
+document.addEventListener("keydown", e => {
+  if (!D || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if ((e.ctrlKey || e.metaKey) && k === "z") { undo(); return e.preventDefault(); }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const kind = KINDS.find(x => x[1].toLowerCase() === k);
+  const seek = d => { V.currentTime = clamp(V.currentTime + d, 0, V.duration || 0); };
+  if (k === " ") V.paused ? V.play() : V.pause();
+  else if (kind) drop(kind[0]);
+  else if (k === ",") { V.pause(); seek(-0.05); }
+  else if (k === ".") { V.pause(); seek(0.05); }
+  else if (k === "m") { V.muted = !V.muted; localStorage.markMuted = V.muted ? "1" : ""; muteLabel(); }
+  else if ((k === "y" || k === "x") && sel) verdict(sel, k === "y" ? "yes" : "no");
+  else if (k === "j") seek(-5);
+  else if (k === "l") seek(5);
+  else if (k === "ArrowLeft") sel ? nudgeMark(e.shiftKey ? -1 : -0.1) : seek(-5);
+  else if (k === "ArrowRight") sel ? nudgeMark(e.shiftKey ? 1 : 0.1) : seek(5);
+  else if (k === "ArrowUp") step(-1);
+  else if (k === "ArrowDown") step(1);
+  else if (k === "Escape") { sel = null; renderSide(); }
+  else if (k === "Delete" || k === "Backspace") remove(sel);
+  else if (k === "a" && sel && sel.rough) { snap(); changed(); spotSoon(sel); }
+  else if (k === "g") { const r = marks.find(m => m.rough && m.video_t > V.currentTime + 0.05) || marks.find(m => m.rough); if (r) pick(r); }
+  else if (k === "Enter" && sel) { $("note").focus(); }
+  else if ("12".includes(k) && sel && sel.kind === "drop") { snap(); const w = DROPWAY[+k - 1][0]; sel.way = sel.way === w ? undefined : w; changed(); }
+  else if ("12345".includes(k) && sel && sel.kind === "hit") { snap(); const r = HITWHY[+k - 1]; sel.why = sel.why === r ? undefined : r; changed(); }
+  else if ("1234".includes(k) && sel && sel.kind === "wrong") { snap(); const r = D.reasons[+k - 1]; sel.reason = sel.reason === r ? undefined : r; changed(); }
+  else if (k === "[") viewW = clamp(viewW * 1.4, 10, 600);
+  else if (k === "]") viewW = clamp(viewW / 1.4, 10, 600);
+  else return;
+  e.preventDefault();
+});
+V.addEventListener("click", () => V.paused ? V.play() : V.pause());
+function setNudge(d) { if (!D) return; nudge = r2(nudge + d); $("nv").textContent = nudge.toFixed(1) + " s";
+  for (const m of marks) if (m.kind === "wrong" && m.move) m.video_t = m.move.t - off();
+  changed(false); }
+$("nl").onclick = e => { setNudge(-0.1); e.target.blur(); }; $("nr").onclick = e => { setNudge(0.1); e.target.blur(); };
+
+// ── timelines ───────────────────────────────────────────────────────────────────────────────────────────
+let showGame = false, ABOX = [], pinned = null;
+function lanes() {                                   // with an audition: its lanes take the room of the in-game drums / bass / melody
+  let y = 20; const L = {ruler: 16};
+  L.game = [y, y += 60]; y += 4;
+  L.song = [y, y += 16]; L.moves = [y + 1, y += 22]; y += 3;
+  if (!AUD || showGame) { L.parts = [y, y += 27]; y += 4; } else L.parts = null;
+  if (AUD) { L.asong = [y, y += 15]; L.ajump = [y, y += 15]; L.aparts = [y, y += 20]; L.ahit = [y, y += 15]; L.aint = [y + 2, y += 42]; L.aud = [L.asong[0], y]; }
+  else L.aud = [y, y += 24];
+  y += 4; L.marks = [y, y += 60]; L.h = y + 2;
+  return L;
+}
+let LANE = lanes();
+function fit(c) { const r = c.getBoundingClientRect(), d = devicePixelRatio || 1;
+  if (c.width !== Math.round(r.width * d) || c.height !== Math.round(r.height * d)) { c.width = Math.round(r.width * d); c.height = Math.round(r.height * d); }
+  const g = c.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0); return [g, r.width, r.height]; }
+function crowdAt(t) { const g = D.game, i = Math.floor((t - g.t0) / g.dt); return i >= 0 && i < g.crowd.length ? g.crowd[i] : 0; }
+function partsAt(t) { const p = D.music.parts; let lo = 0, hi = p.length; while (lo < hi) { const m = (lo + hi) >> 1; if (p[m][0] <= t) lo = m + 1; else hi = m; } return lo ? p[lo - 1] : [0, 1, 1, 1]; }
+
+function drawDetail() {
+  LANE = lanes();
+  if (DET.style.height !== LANE.h + "px") DET.style.height = LANE.h + "px";
+  const [g, W, H] = fit(DET);
+  g.clearRect(0, 0, W, H);
+  if (!D) return;
+  const cur = V.currentTime || 0;
+  // 2026-12-18 user: the timeline must not jump when a mark is picked. It scrolls only when it has to: the playhead
+  // runs past 70 % of the view (it then pages along with it), or it lands outside the view.
+  if (!drag) {
+    if (cur < v0 || cur > v0 + viewW) v0 = cur - viewW * 0.25;
+    else if (!V.paused && cur > v0 + viewW * 0.7) v0 = cur - viewW * 0.7;
+  }
+  const x = vt => (vt - v0) / viewW * W, o = off(), t0 = v0 + o, t1 = t0 + viewW;
+  g.font = "11px " + css("--mono"); g.textBaseline = "middle";
+  // outside the mission
+  g.fillStyle = "#00000066";
+  const xa = x(D.span[0] - o), xb = x(D.span[1] - o);
+  if (xa > 0) g.fillRect(0, 0, xa, H); if (xb < W) g.fillRect(Math.max(0, xb), 0, W, H);
+  // ruler
+  const stepS = [1, 2, 5, 10, 15, 30, 60, 120].find(s => s / viewW * W >= 70) || 300;
+  g.fillStyle = "#93a0b1";
+  for (let s = Math.ceil(v0 / stepS) * stepS; s < v0 + viewW; s += stepS) { if (s < 0) continue; g.fillStyle = "#2a323e"; g.fillRect(x(s), 0, 1, H); g.fillStyle = "#93a0b1"; g.fillText(fmt(s).slice(0, -2), x(s) + 4, 8); }
+  const lab = (text, y, c) => { g.fillStyle = c || "#93a0b1"; g.font = "600 10.5px " + css("--body"); g.fillText(text, 6, y); g.font = "11px " + css("--mono"); };
+  // game: boss stretches, crowd level, game moments
+  const [gy0, gy1] = LANE.game;
+  for (const [a, b] of D.game.boss) { g.fillStyle = "#ff5a6a22"; g.fillRect(x(a - o), gy0, x(b - o) - x(a - o), gy1 - gy0); }
+  g.beginPath(); g.moveTo(0, gy1);
+  for (let px = 0; px <= W; px += 2) g.lineTo(px, gy1 - crowdAt(t0 + px / W * viewW) / 3 * (gy1 - gy0 - 14));
+  g.lineTo(W, gy1); g.closePath(); g.fillStyle = "#f08a4a40"; g.fill(); g.strokeStyle = "#f08a4a"; g.lineWidth = 1.2; g.stroke();
+  let lastX = {major: -1e9, medium: -1e9};
+  for (const [t, name, tier] of D.game.moments) {
+    if (t < t0 - 20 || t > t1) continue;
+    const px = x(t - o);
+    if (tier === "minor") { g.fillStyle = TIERC.minor; g.fillRect(px, gy1 - 8, 1.5, 8); if (viewW <= 40) { g.fillText(MOMENT[name] || name, px + 3, gy1 - 4); } continue; }
+    g.fillStyle = TIERC[tier]; g.fillRect(px - 0.5, gy0, tier === "major" ? 2 : 1.5, gy1 - gy0);
+    const row = tier === "major" ? 0 : 1 + (px - lastX.medium < 90 ? 1 : 0); lastX[tier] = px;
+    g.font = (tier === "major" ? "700 " : "500 ") + "11.5px " + css("--body"); g.fillText(MOMENT[name] || name, px + 4, gy0 + 7 + row * 13); g.font = "11px " + css("--mono");
+  }
+  lab("GAME · crowd level", gy1 - 6, "#f08a4a");
+  // conductor: songs
+  const [sy0, sy1] = LANE.song, songs = D.music.songs;
+  for (let i = 0; i < songs.length; i++) {
+    const a = x(songs[i][0] - o), b = i + 1 < songs.length ? x(songs[i + 1][0] - o) : x(D.span[1] - o);
+    if (b < 0 || a > W) continue;
+    g.fillStyle = i % 2 ? "#6aa9d630" : "#6aa9d61c"; g.fillRect(a, sy0, b - a - 1, sy1 - sy0);
+    g.save(); g.beginPath(); g.rect(Math.max(a, 0), sy0, b - Math.max(a, 0) - 4, sy1 - sy0); g.clip();
+    g.fillStyle = "#cfe3f5"; g.font = "500 11.5px " + css("--body"); g.fillText("♪ " + songs[i][1], Math.max(a, 0) + 6, (sy0 + sy1) / 2 + 0.5); g.restore();
+  }
+  // conductor: moves
+  const [my0, my1] = LANE.moves, mid = (my0 + my1) / 2;
+  const wrongIds = new Set(marks.filter(m => m.move).map(m => m.move.id));
+  for (const mv of moveV) {
+    if (mv.t < t0 - 2 || mv.t > t1 + 2) continue;
+    const px = x(mv.t - o), hot = hover && hover.move === mv;
+    if (mv.kind === "hit") { g.fillStyle = hot ? "#fff" : "#ffd27a"; g.fillRect(px - 1, mid - 5, 2, 10); }
+    else if (mv.kind === "part") { g.fillStyle = hot ? "#fff" : "#7fd1c2"; g.beginPath(); g.moveTo(px - 5, mid - 5); g.lineTo(px + 5, mid - 5); g.lineTo(px, mid + 5); g.fill(); }
+    else { const c = mv.kind === "song" ? "#6aa9d6" : "#c58be0"; g.fillStyle = hot ? "#fff" : c; g.fillRect(px - 1, sy0, 2, my1 - sy0);
+      g.beginPath(); g.moveTo(px, mid - 7); g.lineTo(px + 7, mid); g.lineTo(px, mid + 7); g.lineTo(px - 7, mid); g.fill();
+      if (viewW <= 150) { g.fillStyle = c; g.fillText(mv.kind === "song" ? "song change" : mv.label, px + 10, mid); } }
+    if (wrongIds.has(mv.id)) { g.strokeStyle = KC.wrong; g.lineWidth = 2; g.beginPath(); g.arc(px, mid, 10, 0, 7); g.stroke(); }
+  }
+  g.fillStyle = "#161c24"; g.fillRect(0, my0 + 6, 78, my1 - my0 - 12); lab("CONDUCTOR", mid + 0.5, "#6aa9d6");
+  // conductor: drums / bass / melody, dimmed where turned down
+  const [py0, py1] = LANE.parts || [0, 0], ph = (py1 - py0) / 3;
+  if (LANE.parts) ["drums", "bass", "melody"].forEach((nm, k) => {
+    const y = py0 + k * ph;
+    for (let px = 60; px < W; px += 3) { const lv = partsAt(t0 + px / W * viewW)[k + 1]; g.fillStyle = `rgba(127,209,194,${0.08 + 0.62 * clamp(lv, 0, 1)})`; g.fillRect(px, y + 1, 3, ph - 2); if (lv <= 0.15) { g.fillStyle = "#e0605a"; g.fillRect(px, y + ph / 2 - 1, 3, 2); } }
+    g.fillStyle = "#93a0b1"; g.font = "10.5px " + css("--body"); g.fillText(nm, 6, y + ph / 2 + 0.5);
+  });
+  drawAud(g, W, x, o, t0, t1, lab);
+  const ab = audBusy();
+  if (ab) {                                      // the full audition, filling in as it is made
+    const a = x(ab.range[0] - o), b = x(ab.range[1] - o), p = x(ab.done - o);
+    g.fillStyle = "#f0a54a10"; g.fillRect(a, LANE.aud[0], b - a, LANE.aud[1] - LANE.aud[0]);
+    g.fillStyle = "#f0a54a30"; g.fillRect(a, LANE.aud[0], Math.max(0, p - a), LANE.aud[1] - LANE.aud[0]);
+    g.fillStyle = "#f0a54a"; g.fillRect(Math.max(a, p) - 1, LANE.aud[0], 2, LANE.aud[1] - LANE.aud[0]);
+    g.font = "600 10.5px " + css("--body"); g.fillText(ab.done <= ab.range[0] ? "MAKING IT · warming up" : "MAKING IT · plays as it fills in", Math.max(a, 0) + 4, LANE.aud[1] - 6); g.font = "11px " + css("--mono");
+  }
+  const sb = spBusy();
+  if (sb) {                                      // 2026-12-18 user: the re-play fills in across its stretch as it is made
+    const a = x(sb.range[0] - o), b = x(sb.range[1] - o), p = x(sb.done - o);
+    g.fillStyle = "#5fd38a14"; g.fillRect(a, LANE.aud[0], b - a, LANE.aud[1] - LANE.aud[0]);
+    g.fillStyle = "#5fd38a44"; g.fillRect(a, LANE.aud[0], Math.max(0, p - a), LANE.aud[1] - LANE.aud[0]);
+    g.fillStyle = "#5fd38a"; g.fillRect(a, LANE.aud[0], Math.max(0, p - a), 3); g.fillRect(Math.max(a, p) - 1, LANE.aud[0], 2, LANE.aud[1] - LANE.aud[0]);
+    g.font = "600 10.5px " + css("--body"); g.fillText(sb.done <= sb.range[0] ? "RE-PLAYING · warming up" : "RE-PLAYING", Math.max(a, 0) + 4, LANE.aud[0] + 10); g.font = "11px " + css("--mono");
+  } else if (SP) { const a = x(SP.range[0] - o), b = x(SP.range[1] - o); g.fillStyle = "#5fd38a"; g.fillRect(a, LANE.aud[0], b - a, 3);
+    g.fillStyle = "#5fd38a"; g.font = "600 10.5px " + css("--body"); g.fillText("RE-PLAYED", Math.max(a, 0) + 4, LANE.aud[0] + 10); g.font = "11px " + css("--mono"); }
+  // marks
+  const [ky0, ky1] = LANE.marks;
+  g.fillStyle = "#ffffff08"; g.fillRect(0, ky0, W, ky1 - ky0);
+  lab(marks.some(m => m.rough) ? "YOUR MARKS · dashed = guesses (A keep · Del drop · G next)" : "YOUR MARKS", ky0 + 8, "#e6ebf1");
+  let k = 0;
+  for (const m of marks) {
+    const px = x(m.video_t), c = KC[m.kind], on = m === sel;
+    if (m.video_t_end != null) { const pe = x(m === openSpan ? Math.max(m.video_t_end, cur) : m.video_t_end);
+      if (pe < 0 || px > W) continue;
+      if (m.rough) { g.fillStyle = c + (on ? "40" : "18"); g.fillRect(px, ky0 + 18, pe - px, ky1 - ky0 - 22); g.strokeStyle = c; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.strokeRect(px, ky0 + 18, pe - px, ky1 - ky0 - 22); g.setLineDash([]); }
+      else { g.fillStyle = c + (on ? "66" : "33"); g.fillRect(px, ky0 + 18, pe - px, ky1 - ky0 - 22); g.fillStyle = c; g.fillRect(px - 1, ky0 + 16, 2, ky1 - ky0 - 18); g.fillRect(pe - 1, ky0 + 16, 2, ky1 - ky0 - 18); }
+      if (on) { g.strokeStyle = "#fff"; g.lineWidth = 1; g.strokeRect(px, ky0 + 18, pe - px, ky1 - ky0 - 22); }
+      g.fillStyle = "#e6ebf1"; g.font = "600 11px " + css("--body"); g.fillText((m.rough ? "? " : "") + (m.kind === "keep" ? "LEAVE THE SONG AS IT IS" : "NO MUSIC (FADE OUT)") + (m === openSpan ? ` … press ${m.kind === "keep" ? "K" : "N"} to end` : "") + (m !== openSpan && m.kind === "nothing" && audRes(m).r && !audRes(m).stale && audRes(m).r.silent_s != null ? ` · silent ${audRes(m).r.silent_s} s` : ""), Math.max(px, 0) + 6, ky1 - 12); continue; }
+    if (px < -200 || px > W + 10) continue;
+    const ar = audRes(m), at = !ar.r || ar.stale ? "" : ar.r.status === "done" ? " · " + (ar.r.fallback ? "fallback " : "") + errText(ar.r.err) + (ar.v === "yes" ? " ✓" : ar.v === "no" ? " ✗" : "") : "";
+    const row = k++ % 2, text = (m.rough ? "? " : "") + KSHORT[m.kind] + (m.reason ? " · " + m.reason : "") + (m.kind === "hit" && m.why ? " · " + m.why : "") + (m.kind === "drop" && m.way ? " " + m.way.toUpperCase() : "") + (m.note ? " · " + m.note.slice(0, 24) : "") + at;
+    if (m.rough && !on) g.globalAlpha = 0.7;
+    g.fillStyle = c; if (m.rough) { g.strokeStyle = c; g.lineWidth = 1; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(px, gy0); g.lineTo(px, ky1); g.stroke(); g.setLineDash([]); }
+    else g.fillRect(px - 1, m.kind === "wrong" ? my0 : gy0, on ? 2.5 : 1.5, ky1 - (m.kind === "wrong" ? my0 : gy0));
+    g.font = "700 11px " + css("--body"); const tw = g.measureText(text).width + 12, y = ky0 + 18 + row * 20;
+    g.fillStyle = on ? c : "#161c24"; g.strokeStyle = c; g.lineWidth = 1.5; if (m.rough) g.setLineDash([3, 2]); g.beginPath(); g.roundRect(px, y, tw, 17, 4); g.fill(); g.stroke(); g.setLineDash([]);
+    g.fillStyle = on ? "#111" : c; g.fillText(text, px + 6, y + 9); g.globalAlpha = 1;
+    m._box = [px - 5, y, px + tw, y + 17];
+  }
+  // playhead
+  const pxc = x(cur); g.fillStyle = "#fff"; g.fillRect(pxc - 0.75, 0, 1.5, H);
+  g.beginPath(); g.moveTo(pxc - 6, 0); g.lineTo(pxc + 6, 0); g.lineTo(pxc, 8); g.fill();
+}
+
+const OWN = {mark: "#f0a54a", own: "#7cc4ff", veto: "#e0605a"};
+const whose = it => it.veto ? "veto" : it.by === "mark" ? "mark" : "own";
+const laneOf = it => it.kind === "song" ? "asong" : it.kind === "jump" ? "ajump" : it.kind === "hit" ? "ahit" : "aparts";
+function audItems() {
+  if (!AUD) return [];
+  if (!AUD._items) AUD._items = (AUD.moves || []).concat((AUD.vetoes || []).map(v => ({...v, veto: true, t: v.end != null ? v.end : v.t, start: v.start != null ? v.start : v.t, decided: v.t})))
+    .sort((a, b) => a.start - b.start);
+  return AUD._items;
+}
+function laneIdx(t) { const L = AUD.lanes; if (!L || !L.rms) return null; const i = Math.round((t - L.t0) / L.dt); return i >= 0 && i < L.rms.length ? i : null; }
+function drawAud(g, W, x, o, t0, t1, lab) {
+  ABOX = [];
+  const [ay0, ay1] = LANE.aud;
+  g.fillStyle = "#f0a54a0d"; g.fillRect(0, ay0, W, ay1 - ay0);
+  if (!AUD) { lab("AUDITION", (ay0 + ay1) / 2 + 0.5, "#f0a54a"); g.fillStyle = "#93a0b1"; g.font = "11.5px " + css("--body"); g.fillText("press “Play it with my marks” to hear Conductor follow them", 90, (ay0 + ay1) / 2 + 0.5); g.font = "11px " + css("--mono"); return; }
+  const lg = AUD.lag || 0, ra = x(AUD.range[0] + lg - o), rb = x(AUD.range[1] + lg - o), xa = Math.max(0, ra), xb = Math.min(W, rb);
+  g.fillStyle = "#f0a54a12"; g.fillRect(xa, ay0, xb - xa, ay1 - ay0);
+  const S = LANE.asong, J = LANE.ajump, P = LANE.aparts, Hh = LANE.ahit, I = LANE.aint, L = AUD.lanes || {};
+  g.fillStyle = "#2a323e"; for (const ln of [J, P, Hh, I]) g.fillRect(0, ln[0], W, 1);
+  // intensity: the game's crowd level against the part the music is on, and how loud it came out
+  if (L.rms) {
+    const ih = I[1] - I[0] - 3;
+    g.beginPath(); g.moveTo(xa, I[1]);
+    for (let px = xa; px <= xb; px += 2) g.lineTo(px, I[1] - crowdAt(t0 + px / W * viewW) / 3 * ih);
+    g.lineTo(xb, I[1]); g.closePath(); g.fillStyle = "#f08a4a33"; g.fill(); g.strokeStyle = "#f08a4a"; g.lineWidth = 1; g.stroke();
+    const pr = L.parts || [];
+    for (let i = 0; i < pr.length; i++) {
+      const a = Math.max(xa, x(pr[i][0] - o)), b = Math.min(xb, i + 1 < pr.length ? x(pr[i + 1][0] - o) : rb);
+      if (b <= a) continue;
+      const h = (0.12 + 0.88 * pr[i][2] / 4) * ih;
+      g.fillStyle = "#7cc4ff26"; g.fillRect(a, I[1] - h, b - a, h); g.fillStyle = "#7cc4ff"; g.fillRect(a, I[1] - h, b - a, 1.5);
+      if (b - a > 64 && pr[i][1]) { g.save(); g.beginPath(); g.rect(a, I[0], b - a - 3, ih + 3); g.clip(); g.fillStyle = "#a9d8ff"; g.font = "10px " + css("--body"); g.fillText(pr[i][1], a + 4, Math.max(I[0] + 6, I[1] - h - 6)); g.restore(); }
+    }
+    g.beginPath(); let first = true;
+    for (let px = xa; px <= xb; px += 2) { const i = laneIdx(t0 + px / W * viewW); if (i == null) continue;
+      const v = clamp((20 * Math.log10(Math.max(L.rms[i], 1e-4)) + 40) / 32, 0, 1), y = I[1] - v * ih; first ? g.moveTo(px, y) : g.lineTo(px, y); first = false; }
+    g.strokeStyle = "#e6ebf1"; g.lineWidth = 1.1; g.stroke();
+    // drums / bass / melody as they were played: a line where it is in, red dots where it is out
+    ["drums", "bass", "mel"].forEach((nm, k) => { const y = P[0] + 3 + k * 5;
+      for (let px = Math.max(xa, 80); px <= xb; px += 2) { const i = laneIdx(t0 + px / W * viewW); if (i == null) continue;
+        if (L[nm][i] > 0.5) { g.fillStyle = "#7fd1c2aa"; g.fillRect(px, y, 2, 2); } else if ((Math.round(px) >> 1) % 2 === 0) { g.fillStyle = "#e0605a"; g.fillRect(px, y, 2, 2); } } });
+  }
+  // silence (measured in the audio)
+  for (const m of marks) { if (m.kind !== "nothing") continue; const r = audRes(m).r; if (!r || r.silent_from == null) continue;
+    const a = x(r.silent_from - o), b = x(r.silent_to - o); if (b < 0 || a > W) continue;
+    g.fillStyle = "#0d1116d0"; g.fillRect(a, ay0, b - a, I[0] - ay0); g.strokeStyle = "#93a0b1"; g.lineWidth = 1; g.setLineDash([4, 3]); g.strokeRect(a + 0.5, ay0 + 0.5, b - a - 1, I[0] - ay0 - 1); g.setLineDash([]);
+    g.fillStyle = "#93a0b1"; g.font = "700 10.5px " + css("--body"); g.fillText("SILENCE " + r.silent_s + " s", Math.max(a, 84) + 6, (J[0] + J[1]) / 2); }
+  // its songs
+  const sg = AUD.songs || [];
+  for (let i = 0; i < sg.length; i++) {
+    const a = x(sg[i][0] - o), b = i + 1 < sg.length ? x(sg[i + 1][0] - o) : rb;
+    if (b < 0 || a > W) continue;
+    g.save(); g.beginPath(); g.rect(Math.max(a, 84), S[0], Math.max(0, b - Math.max(a, 84) - 4), S[1] - S[0]); g.clip();
+    g.fillStyle = "#e9c48a99"; g.font = "500 10.5px " + css("--body"); g.fillText("♪ " + sg[i][1], Math.max(a, 84) + 4, S[0] + 8); g.restore();
+  }
+  // every move: whose decision (colour), what kind (lane and shape)
+  const items = audItems(), nextIn = {};
+  for (let i = items.length - 1; i >= 0; i--) { const it = items[i], ln = laneOf(it); it._next = nextIn[ln]; nextIn[ln] = it; }
+  for (const it of items) {
+    const end = it.kind === "part" && it.end != null ? Math.max(it.end, it.t) : it.t;
+    if (end < t0 - 2 || it.start > t1 + 2) continue;
+    const ln = LANE[laneOf(it)], mid = (ln[0] + ln[1]) / 2, w = whose(it), hot = (hover && hover.aitem === it) || pinned === it, c = hot ? "#ffffff" : OWN[w];
+    const ps = x(it.start - o), px = x(it.t - o), pe = x(end - o), hollow = it.veto || it.fallback;
+    g.fillStyle = c; g.strokeStyle = c; g.lineWidth = 1.5; g.setLineDash(it.veto ? [3, 2] : []);
+    let label = it.text, lx = px + 9;
+    if (it.kind === "song" || it.kind === "jump") {              // the blend as a span, the landing as a diamond
+      if (px - ps > 2) { if (hollow) g.strokeRect(ps, mid - 3, px - ps, 6); else { g.globalAlpha = hot ? 1 : 0.55; g.fillRect(ps, mid - 3, px - ps, 6); g.globalAlpha = 1; } }
+      g.beginPath(); g.moveTo(px, mid - 6); g.lineTo(px + 6, mid); g.lineTo(px, mid + 6); g.lineTo(px - 6, mid); g.closePath(); hollow ? g.stroke() : g.fill();
+      if (it.kind === "song" && it.to) label = (it.join ? it.join + " · " : "") + (it.from ? it.from + " → " : "→ ") + it.to;
+    } else if (it.kind === "hit") {
+      const riser = /riser|fill/.test(it.text || ""), hh = it.big ? ln[1] - ln[0] - 2 : 8;
+      if (riser && px - ps > 2) { g.beginPath(); g.moveTo(ps, ln[1] - 2); g.lineTo(px, ln[1] - 2); g.lineTo(px, ln[0] + 2); g.closePath(); hollow ? g.stroke() : (g.globalAlpha = 0.6, g.fill(), g.globalAlpha = 1); }
+      if (hollow) g.strokeRect(px - 1.5, ln[1] - 1 - hh, 3, hh); else g.fillRect(px - 1.5, ln[1] - 1 - hh, 3, hh);
+      lx = px + 6;
+    } else {                                                     // drums / bass / melody taken out: over the lines it touches
+      const rows = {drums: 0, bass: 1, melody: 2}, a = Math.min(ps, px), b = Math.max(pe, a + 3);
+      for (const nm of it.parts || []) { const y = P[0] + 2 + rows[nm] * 5; if (hollow) g.strokeRect(a, y - 0.5, b - a, 4); else { g.globalAlpha = hot ? 0.9 : 0.5; g.fillRect(a, y - 0.5, b - a, 4); g.globalAlpha = 1; } }
+      g.fillRect(a, P[1] - 4, b - a, it.veto ? 1 : 2.5); g.fillRect(a, P[1] - 7, 1.5, 5); g.fillRect(b - 1.5, P[1] - 7, 1.5, 5);
+      lx = b + 5;
+    }
+    g.setLineDash([]);
+    ABOX.push({x0: Math.min(ps, px) - 5, x1: Math.max(pe, px) + 6, y0: ln[0], y1: ln[1], it});
+    const room = (it._next ? x(it._next.start - o) : W) - lx - 6;
+    if (room > 30 && (viewW <= 150 || w === "mark")) { g.save(); g.beginPath(); g.rect(lx, ln[0], room, ln[1] - ln[0]); g.clip();
+      g.fillStyle = hot ? "#fff" : OWN[w]; g.font = (w === "mark" ? "700 " : "500 ") + "10.5px " + css("--body");
+      g.fillText((it.veto ? "blocked: " : it.fallback ? "fallback: " : "") + label, lx, mid + 0.5); g.restore(); }
+  }
+  g.font = "11px " + css("--mono");
+  for (const [ln, text] of [[S, "♪ AUDITION"], [J, "IN-SONG"], [P, "drums"], [Hh, "HITS"], [I, "INTENSITY"]]) { g.fillStyle = "#161c24"; g.fillRect(0, ln[0] + 1, 80, ln === I ? 14 : ln[1] - ln[0] - 1); if (ln !== P) lab(text, ln === I ? ln[0] + 8 : (ln[0] + ln[1]) / 2 + 0.5, ln === I ? "#f08a4a" : "#f0a54a"); }
+  g.fillStyle = "#93a0b1"; g.font = "8.5px " + css("--body"); ["drums", "bass", "melody"].forEach((nm, k) => g.fillText(nm, 6, P[0] + 4 + k * 5.4)); g.font = "11px " + css("--mono");
+}
+function audHit(px, py) {
+  let best = null;
+  for (const b of ABOX) if (px >= b.x0 && px <= b.x1 && py >= b.y0 - 1 && py <= b.y1 + 1 && (!best || b.x1 - b.x0 < best.x1 - best.x0)) best = b;
+  return best && best.it;
+}
+function gridText(gd) { return !gd || gd.err == null ? "no beat grid known for this song" : gd.on ? `on the ${gd.unit} line` : `OFF the ${gd.unit} line by ${Math.abs(gd.err).toFixed(2)} s`; }
+function audTip(it, html) {
+  const w = whose(it), mk = it.mark ? marks.find(q => q.id === it.mark) : null, out = [];
+  const B = (cls, t) => html ? `<span class="${cls}">${esc(t)}</span>` : t, E = t => html ? esc(t) : t;
+  out.push(w === "mark" ? (it.fallback ? "Your mark, by a fallback" : "Your mark, by a real move") + (mk ? ` (${KLABEL[mk.kind]} at ${fmt(mk.video_t)})` : "") : w === "veto" ? "Its own choice, blocked by a mark" : "Its own choice");
+  out.push(E((it.veto ? "It wanted: " : "It did: ") + it.text + (it.kind === "song" && it.to ? ` (${it.join || "blend"}: ${it.from || "?"} → ${it.to})` : it.kind === "jump" && it.join ? ` (${it.join})` : "")));
+  if (it.veto) { out.push(E("Not done because " + it.why + ".")); out.push(E("Instead: " + (it.took || "keep playing as it is") + ".")); }
+  if (it.parts && it.parts.length) out.push("Taken out: " + it.parts.join(", "));
+  if (!it.veto && it.t - it.start > 0.5) out.push(`Starts ${(it.t - it.start).toFixed(1)} s before it lands`);
+  if (mk && !isSpan(mk.kind) && !it.veto) out.push(`Lands ${errText(it.t - (mk.video_t + off()))} from your mark`);
+  if (!it.veto) out.push(it.grid && it.grid.on === false ? B("off", gridText(it.grid)) : it.grid && it.grid.on ? B("on", gridText(it.grid)) : gridText(it.grid));
+  if (it.score != null) out.push(`The net's score for it: ${it.score.toFixed(2)}` + (it.stay != null ? ` (for keeping on as it was: ${it.stay.toFixed(2)})` : "") + (it.wide ? " · from the wider draw, not scored" : ""));
+  if (it.alts && it.alts.length) out.push(E("It also had: " + it.alts.map(a => `${a.text} (${a.score.toFixed(2)})`).join(" · ")));
+  if (it.fallback && !it.alts) out.push("Placed by the audition itself, not picked by the net");
+  const td = it.decided != null ? it.decided : it.start, rank = {major: 3, medium: 2, minor: 1};
+  let mo = null; for (const q of D.game.moments) if (q[0] >= td - 8 && q[0] <= td + 0.5 && (!mo || rank[q[2]] > rank[mo[2]] || (rank[q[2]] === rank[mo[2]] && q[0] > mo[0]))) mo = q;
+  const c0 = crowdAt(td - 6), c1 = crowdAt(td);
+  if (w !== "mark") out.push(E("In the game just before: " + (mo ? `${MOMENT[mo[1]] || mo[1]} (${mo[2]}, ${(td - mo[0]).toFixed(1)} s earlier)` : "no named moment") + ` · crowd level ${c0.toFixed(1)} → ${c1.toFixed(1)}`));
+  return out.join("\n");
+}
+function pinA(it) {
+  pinned = it; const c = $("acard"); c.hidden = !it; if (!it) return;
+  c.innerHTML = `<button class="b x" title="Close">×</button><h4>${esc(it.veto ? "Blocked: " + it.text : it.text)}</h4>${audTip(it, true)}`;
+  c.querySelector(".x").onclick = () => pinA(null);
+}
+function audSum() {
+  const el = $("asum"); el.hidden = !AUD; if (!AUD) return;
+  const own = (AUD.moves || []).filter(m => m.by !== "mark"), n = k => own.filter(m => m.kind === k).length, vt = (AUD.vetoes || []).length;
+  const gr = Object.values(AUD.results || {}).flatMap(r => [r.grid, r.grid_in]).filter(q => q && q.err != null), onG = gr.filter(q => q.on).length;
+  const worst = gr.reduce((a, q) => Math.max(a, Math.abs(q.err)), 0);
+  const sw = (c, hollow, dash) => `<i class="sw" style="${hollow ? `border:2px ${dash ? "dashed" : "solid"} ${c}` : `background:${c}`}"></i>`;
+  el.innerHTML = `<span>Its own moves between your marks: <b>${own.length}</b> (${n("song")} song changes, ${n("jump")} in-song, ${n("part")} remix, ${n("hit")} hits) · <b>${vt}</b> of its choices blocked by a mark</span>
+    <span>Landings on the beat / bar: <b${onG < gr.length ? ' style="color:var(--bad)"' : ""}>${onG} of ${gr.length}</b>${gr.length ? ` (worst ${worst.toFixed(2)} s)` : ""}</span>
+    <span class="lg">${sw(OWN.mark)} your mark</span><span class="lg">${sw(OWN.mark, true)} your mark, by a fallback</span><span class="lg">${sw(OWN.own)} its own choice</span><span class="lg">${sw(OWN.veto, true, true)} its choice, blocked by a mark</span>
+    <label style="margin-left:auto"><input type="checkbox" id="sgame"${showGame ? " checked" : ""}> also show drums / bass / melody as played in the game</label>`;
+  $("sgame").onchange = e => { showGame = e.target.checked; e.target.blur(); };
+}
+$("keysBtn").onclick = e => { const b = $("keysBody"); b.hidden = !b.hidden; e.target.textContent = b.hidden ? "Keys ▸" : "Keys ▾"; e.target.blur(); };
+
+function drawOver() {
+  const [g, W, H] = fit(OVR);
+  g.clearRect(0, 0, W, H);
+  if (!D || !V.duration) return;
+  const o = off(), a = Math.max(0, D.span[0] - o - 5), b = Math.min(V.duration, D.span[1] - o + 5), x = vt => (vt - a) / (b - a) * W;
+  OVR._map = px => a + px / W * (b - a);
+  g.beginPath(); g.moveTo(0, H);
+  for (let px = 0; px <= W; px += 2) g.lineTo(px, H - 2 - crowdAt(o + a + px / W * (b - a)) / 3 * (H - 16));
+  g.lineTo(W, H); g.closePath(); g.fillStyle = "#f08a4a38"; g.fill();
+  for (const [t, , tier] of D.game.moments) if (tier === "major") { g.fillStyle = "#ff5a6a99"; g.fillRect(x(t - o), H - 10, 1.5, 10); }
+  for (const mv of moveV) if (mv.kind === "song") { g.fillStyle = "#6aa9d6"; g.fillRect(x(mv.t - o), 0, 1.5, 10); }
+  for (const m of marks) { g.fillStyle = KC[m.kind]; const px = x(m.video_t);
+    if (m.video_t_end != null) { g.globalAlpha = m.rough ? 0.22 : 0.5; g.fillRect(px, 12, Math.max(2, x(m.video_t_end) - px), H - 24); g.globalAlpha = 1; }
+    else if (m.rough) { g.strokeStyle = KC[m.kind]; g.lineWidth = 1.2; g.beginPath(); g.arc(px, 28, m === sel ? 5 : 3, 0, 7); g.stroke(); }
+    else { g.beginPath(); g.arc(px, 18, m === sel ? 5 : 3.5, 0, 7); g.fill(); } }
+  const ab = audBusy();
+  if (ab) { g.fillStyle = "#f0a54a44"; g.fillRect(x(ab.range[0] - o), H - 3, x(ab.range[1] - o) - x(ab.range[0] - o), 3);
+    g.fillStyle = "#f0a54a"; g.fillRect(x(ab.range[0] - o), H - 3, Math.max(0, x(ab.done - o) - x(ab.range[0] - o)), 3); }
+  else if (AUD) { g.fillStyle = "#f0a54a"; g.fillRect(x(AUD.range[0] - o), H - 3, x(AUD.range[1] - o) - x(AUD.range[0] - o), 3); }
+  const sb = spBusy();
+  if (sb) { g.fillStyle = "#5fd38a44"; g.fillRect(x(sb.range[0] - o), H - 6, x(sb.range[1] - o) - x(sb.range[0] - o), 4);
+    g.fillStyle = "#5fd38a"; g.fillRect(x(sb.range[0] - o), H - 6, Math.max(0, x(sb.done - o) - x(sb.range[0] - o)), 4); }
+  else if (SP) { g.fillStyle = "#5fd38a"; g.fillRect(x(SP.range[0] - o), H - 6, x(SP.range[1] - o) - x(SP.range[0] - o), 4); }
+  g.strokeStyle = "#ffffffaa"; g.lineWidth = 1; g.strokeRect(x(v0), 0.5, viewW / (b - a) * W, H - 1);
+  g.fillStyle = "#fff"; g.fillRect(x(V.currentTime) - 0.75, 0, 1.5, H);
+}
+
+function frame() {
+  if (D && openSpan && !V.paused) openSpan.video_t_end = Math.max(openSpan.video_t + 0.1, V.currentTime);
+  syncAudio();
+  drawDetail(); drawOver();
+  if (D && V.duration) $("clock").textContent = `${fmt(V.currentTime)} / ${fmt(V.duration)}   t ${(V.currentTime + off()).toFixed(1)}` + (drift == null ? "" : `   ♪ audition ${drift >= 0 ? "+" : "−"}${Math.abs(Math.round(drift * 1000))} ms`);
+  requestAnimationFrame(frame);
+}
+
+// ── mouse on the timelines ──────────────────────────────────────────────────────────────────────────────
+function hit(e) {
+  const r = DET.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, vt = v0 + px / r.width * viewW, tol = 6 / r.width * viewW;
+  const out = {px, py, vt};
+  if (py >= LANE.marks[0] - 4) {
+    for (const m of marks) {
+      if (m.video_t_end != null) {
+        if (Math.abs(vt - m.video_t_end) <= tol) return {...out, mark: m, mode: "end"};
+        if (Math.abs(vt - m.video_t) <= tol) return {...out, mark: m, mode: "start"};
+        if (vt > m.video_t && vt < m.video_t_end) return {...out, mark: m, mode: "move"};
+      } else if (m._box && px >= m._box[0] && px <= m._box[2] && py >= m._box[1] - 2 && py <= m._box[3] + 2) return {...out, mark: m, mode: "move"};
+    }
+    for (const m of marks) if (m.video_t_end == null && Math.abs(vt - m.video_t) <= tol) return {...out, mark: m, mode: "move"};
+  } else if (AUD && py >= LANE.aud[0] && py <= LANE.aud[1] + 2) {
+    const it = audHit(px, py);
+    if (it) return {...out, aitem: it};
+  } else if (py >= LANE.song[0] && py <= LANE.moves[1] + 2) {
+    let best = null; for (const mv of moveV) { const d = Math.abs(mv.t - off() - vt); if (d <= tol * 1.5 && (!best || d < best[0])) best = [d, mv]; }
+    if (best) return {...out, move: best[1]};
+  } else if (py >= LANE.game[0] && py <= LANE.game[1]) {
+    let best = null; for (const mo of D.game.moments) { const d = Math.abs(mo[0] - off() - vt); if (d <= tol * 1.5 && (!best || d < best[0])) best = [d, mo]; }
+    if (best) return {...out, moment: best[1]};
+  }
+  return out;
+}
+DET.addEventListener("mousedown", e => {
+  if (!D || e.button) return;
+  const h = hit(e);
+  if (h.mark) { sel = h.mark; renderSide(); drag = {m: h.mark, mode: h.mode, x: e.clientX, t: h.mark.video_t, te: h.mark.video_t_end, moved: false, w: DET.getBoundingClientRect().width, vt: h.vt}; }
+  else if (h.move) V.currentTime = Math.max(0, h.move.t - off() - 3);
+  else if (h.aitem) { pinA(h.aitem); V.currentTime = Math.max(0, h.aitem.start - off() - 3); }
+  else V.currentTime = clamp(h.vt, 0, V.duration || 0);
+  e.preventDefault();
+});
+window.addEventListener("mousemove", e => {
+  if (drag) {
+    const dx = e.clientX - drag.x, dt = dx / drag.w * viewW, m = drag.m;
+    if (!drag.moved && Math.abs(dx) > 3) { drag.moved = true; snap(); }
+    if (!drag.moved) return;
+    if (drag.mode === "end") m.video_t_end = Math.max(m.video_t + 0.2, drag.te + dt);
+    else if (drag.mode === "start") m.video_t = Math.min(m.video_t_end - 0.2, Math.max(0, drag.t + dt));
+    else { m.video_t = clamp(drag.t + dt, 0, V.duration || 1e9); if (drag.te != null) m.video_t_end = drag.te + (m.video_t - drag.t); }
+    if (V.paused && !V.seeking) V.currentTime = drag.mode === "end" ? m.video_t_end : m.video_t;   // see the frame the mark sits on
+    return;
+  }
+  if (!D || e.target !== DET) { $("tip").hidden = true; hover = null; return; }
+  const h = hit(e); hover = h;
+  let text = "";
+  if (h.mark) text = (h.mark.rough ? `guess (sure ${Math.round((h.mark.p || 0) * 100)}%): ` : "") + KLABEL[h.mark.kind] + (h.mark.move ? "\n" + h.mark.move.label : "") + (h.mark.reason ? "\n" + h.mark.reason : "") + (h.mark.kind === "hit" ? "\n" + (h.mark.why || "no reason yet (1-5)") : "") + (h.mark.note ? "\n“" + h.mark.note + "”" : "") + "\nclick: play from 3 s before · drag: move";
+  else if (h.move) { const d = h.move.detail || {}; text = moveText(h.move) + (d.why ? "\nwhy: " + d.why : "") + (d.from && h.move.kind !== "part" ? `\nfrom ${d.from} @ ${Math.round(d.from_s || 0)} s` : "") + (d.level != null ? `\nlevel ${d.level}` : "") + "\nclick: play from 3 s before · W while it plays: mark it wrong"; }
+  else if (h.moment) text = (MOMENT[h.moment[1]] || h.moment[1]) + " · " + h.moment[2] + " game moment";
+  else if (h.aitem) text = audTip(h.aitem) + "\nclick: play from 3 s before, and keep this open";
+  DET.style.cursor = h.mark ? (h.mode === "move" ? "grab" : "ew-resize") : h.move || h.aitem ? "pointer" : "crosshair";
+  const tip = $("tip"); tip.hidden = !text; tip.textContent = text; tip.style.left = Math.min(e.clientX + 14, innerWidth - 440) + "px"; tip.style.top = Math.max(4, e.clientY - 14 - 19 * (text.split("\n").length + Math.floor(text.length / 90))) + "px";
+});
+window.addEventListener("mouseup", () => {
+  if (!drag) return;
+  const d = drag, m = d.m; drag = null;
+  if (!d.moved) {                                  // a plain click: select it, and play from a spot already on screen
+    // 2026-12-18 user: clicking a mark (a long "no music" stretch most of all) must not throw the timeline elsewhere
+    const lead = isSpan(m.kind) ? d.vt : m.video_t - 3;
+    sel = m; renderSide(); V.currentTime = clamp(Math.max(lead, v0 + 0.05), 0, V.duration || 0); return;
+  }
+  if (m.kind === "wrong") { const mv = nearestMove(m.video_t, 1e9); if (mv) attach(m, mv); }
+  sel = m; changed(); spotSoon(m);
+});
+DET.addEventListener("mouseleave", () => { $("tip").hidden = true; hover = null; });
+DET.addEventListener("wheel", e => { viewW = clamp(viewW * (e.deltaY > 0 ? 1.25 : 0.8), 10, 600); e.preventDefault(); }, {passive: false});
+let ovDrag = false;
+const ovSeek = e => { if (D && OVR._map) V.currentTime = clamp(OVR._map(e.clientX - OVR.getBoundingClientRect().left), 0, V.duration || 0); };
+OVR.addEventListener("mousedown", e => { ovDrag = true; ovSeek(e); e.preventDefault(); });
+window.addEventListener("mousemove", e => { if (ovDrag) ovSeek(e); });
+window.addEventListener("mouseup", () => { ovDrag = false; });
+
+boot(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

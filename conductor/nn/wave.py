@@ -48,7 +48,7 @@ def _prep_one(key):
 
 def prep(threads: int = 3) -> dict:
     from concurrent.futures import ThreadPoolExecutor
-    from ..tune import _low_priority
+    from ..train_libs import _low_priority
     _low_priority()
     os.makedirs(WAV_DIR, exist_ok=True)
     keys = sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(MEL_DIR, "*.json")))

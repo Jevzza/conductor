@@ -27,15 +27,24 @@ OUT = os.path.join(HERE, "review", "shadow")
 INDEX = os.path.join(OUT, "index.json")
 
 
-def _load_net():
+def _load_net(device="cuda"):
+    """The shipped net on `device` (live: gpu.device(); the shadow replay and training: the graphics card)."""
     import torch
     from . import conductor_net as CN
-    ck = torch.load(os.environ.get("CONDUCTOR_MODEL") or CN.MODEL, weights_only=False)   # override: compare nets
-    net = CN.conductor_net(ck["F"], ne=ck.get("ne", 5)).cuda()
+    ck = torch.load(os.environ.get("CONDUCTOR_MODEL") or CN.MODEL, map_location="cpu", weights_only=False)   # override: compare nets
+    go_e = "move2.0.weight" in ck["state"]                  # 2026-12-19: trained with the two-part target (CONDUCTOR_TGT_GO):
+    net = CN.conductor_net(ck["F"], ne=ck.get("ne", 5), go_e=go_e).to(device)   # its move-now output has a second head
     net.load_state_dict(ck["state"], strict=False)          # older nets have no stem head
     net.eval()
+    net.go_ = int(ck.get("go") or 0)                        # ... and it is that output that says "move now" (net_director)
+    net.fore = int(ck.get("fore") or 0)
+    net.free = bool(ck.get("free"))                         # plays without rules on top (nn/feedback.py)
+    net.tiers = bool(ck.get("tiers"))                       # plays its own layers / inserts (nn/tiers.py)
+    net.end_ = int(ck.get("end") or 0)                      # 2026-12-18: knows the mission end (nn/mission_end.py), last inputs
+    net.state_ = int(ck.get("nst") or 0)                    # 2026-12-19: sees its own state (nn/state_in.py), after the mission end
+    net.air_ = int(ck.get("air") or 0)                      # 2026-12-19: sees airlocks / the start zone (nn/airlock.py), the very last
     net.ne_, net.has_stems = ck.get("ne", 5), bool(ck.get("stems"))
-    return net, ck["mu"].cuda(), ck["sd"].cuda(), float(ck["theta"]), float(ck.get("cooldown", CN.COOLDOWN))
+    return net, ck["mu"].to(device), ck["sd"].to(device), float(ck["theta"]), float(ck.get("cooldown", CN.COOLDOWN))
 
 
 def _real_timeline(rows, meta):
@@ -210,8 +219,7 @@ def run(which=None, k_songs: int = 5, every_s: float = 2.0) -> dict:
             game = torch.tensor(m["game"]).cuda()[None].expand(A, -1, -1)
             x = torch.cat([game, act, H], -1)
             mk = live[None].expand(A, -1)
-            ex = [CN.due_feat(m)] if net.ne_ > 5 else []
-            e = torch.tensor(np.array([CN.match(m["key"], c[5]) + ex for c in cands], np.float32)).cuda()
+            e = torch.tensor(CN.e_rows(m, cands, net.ne_)).cuda()
             with torch.no_grad():
                 if net.has_stems:
                     sc, ml, sg = net(((x - mu) / sd) * mk[..., None] * past, mk, e, stems=True)

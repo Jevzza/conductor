@@ -265,7 +265,7 @@ def _score(r):
 
 def finetune(steps: int = 6000) -> dict:
     import torch
-    from ..tune import _game_running, _low_priority
+    from ..train_libs import _game_running, _low_priority
     _low_priority()
     while _game_running():
         print("waiting for Darktide to close", flush=True)

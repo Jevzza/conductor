@@ -257,7 +257,134 @@ class H(SimpleHTTPRequestHandler):
                     return
                 left -= len(chunk)
 
+    def _send_growing(self, path, size, running):
+        """2026-12-18: a take still being made (mark_audition._StreamWav): its full size is known from the start; a range
+        past what is on disk yet is held until the render writes it (or stops)."""
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m and m.group(1):
+                start = int(m.group(1))
+            if m and m.group(2):
+                end = min(int(m.group(2)), size - 1)
+            if start >= size:
+                self.send_response(416); self.send_header("Content-Length", "0"); self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "audio/wav"); self.send_header("Accept-Ranges", "bytes"); self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        pos, idle = start, 0.0
+        while pos <= end:
+            chunk = b""
+            try:
+                with open(path, "rb") as f:                # opened per read: never holds the file the render writes
+                    f.seek(pos)
+                    chunk = f.read(min(1 << 18, end - pos + 1))
+            except OSError:
+                pass
+            if chunk:
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                pos += len(chunk)
+                idle = 0.0
+                continue
+            if not running() or idle > 60.0:               # it stopped short: pad with silence so the length holds
+                try:
+                    self.wfile.write(b"\0" * (end - pos + 1))
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                return
+            time.sleep(0.05)
+            idle += 0.05
+
+    def _mark(self, route, body=None):
+        """2026-12-16 mission marking (review/mark.html): the missions that have footage, one mission's game + music
+        timeline, its footage, and saving the marks (review/marks/<recording>_m<mission>.json)."""
+        from urllib.parse import parse_qs, urlparse
+        sys.path.insert(0, HERE) if HERE not in sys.path else None
+        from conductor import mark_data
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        try:
+            if route == "/mark_video":
+                return self._send_file(mark_data.video_path(q.get("rec", ""), int(q.get("m", 0))), "video/mp4")
+            if route == "/mark_missions":
+                out = mark_data.missions()
+            elif route == "/mark_data":
+                out = mark_data.mission(q.get("rec", ""), int(q.get("m", 0)))
+            else:
+                with _SAVE_LOCK:
+                    out = mark_data.save_marks(body or {})
+            code = 200
+        except (ValueError, KeyError, TypeError) as e:
+            out, code = {"error": str(e)}, 400
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            out, code = {"error": str(e)}, 500
+        data = json.dumps(out, default=float).encode()
+        if len(data) > 2000 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            import gzip
+            data, enc = gzip.compress(data, 5), "gzip"
+        else:
+            enc = None
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store")
+        if enc:
+            self.send_header("Content-Encoding", enc)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+
+    def _audition(self, route, body=None):
+        """2026-12-16 mission marking, audition (conductor/mark_audition.py): Conductor plays the mission with the marks
+        as orders. Start the render (its own low-priority process, one at a time), its progress, the audio, verdicts."""
+        from urllib.parse import parse_qs, urlparse
+        sys.path.insert(0, HERE) if HERE not in sys.path else None
+        from conductor import mark_audition as MA
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        try:
+            if route == "/mark_audition_audio":
+                tag = MA.SPOT if q.get("tag") == MA.SPOT else ""
+                if q.get("live"):                          # the take being made: play it while it grows
+                    lv = MA.live_audio(q.get("rec", ""), int(q.get("m", 0)), tag)
+                    if lv is not None and os.path.exists(lv[0]):
+                        return self._send_growing(*lv)
+                return self._send_file(MA.audio_path(q.get("rec", ""), int(q.get("m", 0)), tag), "audio/wav")
+            if route == "/mark_spot_status":            # 2026-12-18: the re-play around the last mark put down
+                rec, mi = q.get("rec", ""), int(q.get("m", 0))
+                out = {"job": MA.spot_status(rec, mi), "audition": MA.view(rec, mi, MA.SPOT)}
+            elif route == "/mark_audition_status":
+                rec, mi = q.get("rec", ""), int(q.get("m", 0))
+                out = {"job": MA.job_status(rec, mi), "audition": MA.view(rec, mi), "verdicts": MA.load_verdicts(rec, mi), "playlists": MA.playlists()}
+            elif route == "/mark_spot":
+                out = MA.start_spot(body or {})
+            elif route == "/mark_audition":
+                out = MA.start_job(body or {})
+            elif route == "/mark_audition_stop":
+                out = MA.stop_job()
+            else:
+                with _SAVE_LOCK:
+                    out = MA.save_verdict(body or {})
+            code = 200
+        except (ValueError, KeyError, TypeError) as e:
+            out, code = {"error": str(e)}, 400
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            out, code = {"error": str(e)}, 500
+        data = json.dumps(out, default=float).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+
     def do_GET(self):
+        if self.path.split("?")[0] in ("/mark_missions", "/mark_data", "/mark_video"):
+            return self._mark(self.path.split("?")[0])
+        if self.path.split("?")[0] in ("/mark_audition_status", "/mark_audition_audio", "/mark_spot_status"):
+            return self._audition(self.path.split("?")[0])
         if self.path.split("?")[0] == "/live_status":
             st = {}
             try:
@@ -341,6 +468,20 @@ class H(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
+        if route == "/mark_save":
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                body = {}
+            return self._mark(route, body)
+        if route in ("/mark_audition", "/mark_audition_stop", "/mark_verdict", "/mark_spot"):
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                body = {}
+            return self._audition(route, body)
         if route in ("/live_start", "/live_stop", "/live_volume"):
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")

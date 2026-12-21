@@ -56,47 +56,26 @@ local loc = {
 	duck_voice_chat_desc = {
 		en = "Dip the music while teammates are talking on voice chat (not when you talk).",
 	},
-	thumbs_up = {
-		en = "Thumbs up current song",
+	downvote_song = {
+		en = "Downvote current song",
 	},
-	thumbs_up_desc = {
-		en = "Play this song more often. Press again to set it back to neutral.",
+	downvote_song_desc = {
+		en = "Never play this song again in this playlist, and move on to another song now. Chat confirms the song's name. Downvoted songs are listed at the bottom of this page, per playlist, with an X to bring a song back.",
 	},
-	timing_up = {
-		en = "Timing: good",
+	show_hud = {
+		en = "Show the Conductor HUD",
 	},
-	timing_up_desc = {
-		en = "The last music change came at the right moment (or: staying put right now is right).",
+	show_hud_desc = {
+		en = "Off by default. Shows what the Conductor is doing while you play: a timeline across the top of the screen (crowd level, game moments, the song and its parts, drums / bass / melody levels, planned moves) and its latest decisions under the kill feed, plus the playlist download bar. Only you see it. Chat messages are not part of it.",
 	},
-	timing_down = {
-		en = "Timing: bad",
+	toggle_hud = {
+		en = "Toggle the Conductor HUD",
 	},
-	timing_down_desc = {
-		en = "2+ changes in the last 15 s = too many. 1 change = it was the wrong moment / too late. No change = it should have changed by now.",
+	toggle_hud_desc = {
+		en = "Show or hide the Conductor HUD with a key.",
 	},
-	change_up = {
-		en = "Transition: good",
-	},
-	change_up_desc = {
-		en = "That transition worked (timing, song, how it joined). Saved as training data; the song rating is untouched.",
-	},
-	change_down = {
-		en = "Transition: bad",
-	},
-	change_down_desc = {
-		en = "That transition was bad (wrong moment, wrong song, ugly join). Saved as training data; the song keeps playing.",
-	},
-	thumbs_down = {
-		en = "Thumbs down current song",
-	},
-	thumbs_down_desc = {
-		en = "This song doesn't fit: skip it now and never play it again. Undo with `python -m conductor ratings --clear <title>`.",
-	},
-	visualiser = {
-		en = "Show the music visualiser",
-	},
-	visualiser_desc = {
-		en = "A strip under the kill feed: the last 30 s of music moving right to left, coloured by what the Conductor decides (song changes, layered blends, drums + bass only, resting).",
+	downvoted_songs = {
+		en = "Downvoted songs",
 	},
 	echo_states = {
 		en = "Show music changes in chat",

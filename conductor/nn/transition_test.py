@@ -150,7 +150,8 @@ def test(model_path: str = MODEL, which: str = "all") -> dict:
     net.eval()
     x, e = d["x"].cuda(), d["e"].cuda()
     if e.shape[-1] < ne:                                      # 2026-12-10: the "song due" input; these clips aren't due
-        e = torch.cat([e, torch.full((len(e), ne - e.shape[-1]), -2.0, device="cuda")], -1)
+        from .conductor_net import pad_e
+        e = pad_e(e, ne)
     m = torch.zeros(len(x), TMAX, dtype=torch.bool, device="cuda")
     m[:, :T_LIVE] = True
     past = torch.ones(TMAX, ck["F"], device="cuda")

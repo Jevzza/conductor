@@ -19,9 +19,9 @@ The build doesn't download anything. Put these in `build/conductor/runtime/` fir
 
 The build copies `packaging/runtime/requirements.lock` next to them. On the player's first start, `conductor.boot` pip-installs from that lock file into `runtime/python` (about 3.5 GB, mostly CUDA PyTorch), so the zip itself stays small.
 
-## Trained models
+## Starting models
 
-If `cache/` holds trained models, the build ships them as the starting point in `app/seed`. Those models are `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`. They belong to the rule-based fallback, which plays in the hub and on PCs that can't run the net. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained. Release zips include the maintainer's trained models.
+If `cache/` holds `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`, the build ships them in `app/seed` (`SEED` in `build_dist.py`). They come from the old rule-based director's training, which no longer plays in the game. `policy.json` is the table of join styles that the app still reads when it renders blends. The taste and join models are read only by standalone mode's fallback director. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained.
 
 ## The Conductor net
 
@@ -36,10 +36,11 @@ The build ships the net when these three files exist. If one is missing, the bui
 They go to `app/shipped`, together with the game profile. `boot.py` copies that folder to `data/` at every start, so an updated package replaces an older net. It also removes files that an older package put there and the new one no longer has.
 
 - **Code:** the `NN` list in `build_dist.py` names the `conductor/nn` modules that ship. The build stops if a shipped module needs one that isn't on the list, or if one still works out its folder from `__file__`.
-- **Teachers never ship:** the judge, MERT, SeamNet and the state teacher are only used in training. Song processing doesn't need them.
+- **Teachers never ship:** the judge, MERT, SeamNet, the marker and the state teacher are only used in training. Song processing doesn't need them.
 - **Per-song data** (`cache/nn/mel`, `song_struct.pkl`, `song_profiles.pt`, `song_events.pkl`) is made on the player's PC by `conductor.nn.song_prep`, the last step of song processing.
-- **Switching on:** `config.json` has `"net_director": "auto"` by default. `app.net_fits()` asks the NVIDIA driver for the card's memory and chip generation. `true` and `false` force it.
+- **Switching on:** `config.json` has `"net_director": "auto"` by default. `app.net_fits()` asks PyTorch for each card's memory (7500 MB or more) and, on CUDA builds, its chip generation. It works on ROCm builds too. `false` switches Conductor off, `true` skips the check.
+- **No net in the build:** if one of the three files is missing, Conductor stays off in that build and the game's music plays.
 
 ## Linux
 
-`build_linux()` writes `linux/launch.sh` and `runtime/requirements-linux.lock`. On Linux, `launch.sh` sets up its own Python with uv on first launch and installs PyTorch for the graphics card it finds. See `packaging/README.txt`.
+`build_linux()` writes `linux/launch.sh` and `runtime/requirements-linux.lock`. On Linux, `launch.sh` sets up its own Python with uv on first launch and installs PyTorch for the graphics card it finds: CUDA for NVIDIA, ROCm for AMD Radeon RX 7000 / 9000 (untested), otherwise CPU. See `packaging/README.txt`.

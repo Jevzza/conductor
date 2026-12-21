@@ -45,7 +45,7 @@ def missions(limit: int | None = None):
     """[(recording, rows)] replayed with the current director, cached; rows carry the song key."""
     from .. import moments as M
     from ..profile import Profile
-    from ..tune import _libs
+    from ..train_libs import _libs
     os.makedirs(OUT, exist_ok=True)
     prof = Profile.load(os.path.join(HERE, "profiles", "darktide.json"))
     lib = None
@@ -58,11 +58,12 @@ def missions(limit: int | None = None):
         if sz in seen:
             continue
         seen.add(sz)
-        cp = os.path.join(OUT, os.path.basename(f) + ".rows.pkl")
+        # 2026-12-18 (CONDUCTOR_MISSION_END): stretches run on through the victory cutscene + results screen: own cache
+        cp = os.path.join(OUT, os.path.basename(f) + (".rows_end.pkl" if os.environ.get("CONDUCTOR_MISSION_END", "0") == "1" else ".rows.pkl"))
         if os.path.exists(cp):
             k_, rs = pickle.load(open(cp, "rb"))
             if k_ == os.path.getmtime(f):
-                out += [(os.path.basename(f), r) for r in rs]
+                out += [(os.path.basename(f), r) for r in _no_hub(f, rs)]
                 continue
         ev = M._events(f)
         if not any(e.kind == "param" and e.data.get("name") == "foe_20" for _, e in ev[:20000]):
@@ -84,8 +85,22 @@ def missions(limit: int | None = None):
             rs.append([dict({k: r.get(k) for k in KEEP_FIELDS}, key=keys.get(r["track"].path) if r.get("track") else None)
                        for r in rows])
         pickle.dump((os.path.getmtime(f), rs), open(cp, "wb"))
-        out += [(os.path.basename(f), r) for r in rs]
+        out += [(os.path.basename(f), r) for r in _no_hub(f, rs, ev)]
     return out
+
+
+def _no_hub(f, rs, ev=None):
+    """CONDUCTOR_SKIP_HUB=1 (training, 2026-12-18): leave out the stretches that are time on the ship (moments.hub_spans);
+    the hub says music_game_state "mission" too. Rows are kept in the cache; they are only dropped here."""
+    if os.environ.get("CONDUCTOR_SKIP_HUB", "0") != "1":
+        return rs
+    from .. import moments as M
+    hub = M.hub_spans(f, ev)
+    if not hub:
+        return rs
+    first = lambda r: next((x.get("t") for x in r if isinstance(x.get("t"), (int, float))), None)
+    fight = lambda r: any((x.get("foe20") or 0) > 0 for x in r)      # enemies came close: a fight (Psykhanium etc.), kept
+    return [r for r in rs if fight(r) or not any(a - 1.0 <= (first(r) or -1e9) <= b for a, b in hub)]
 
 
 # ── 2. play ──────────────────────────────────────────────────────────────────

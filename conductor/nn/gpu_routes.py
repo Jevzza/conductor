@@ -112,12 +112,23 @@ def boss_song(key: str) -> bool:
 FIT = os.environ.get("CONDUCTOR_FIT", "0") == "1"
 
 
-def parts(key: str, hot: bool) -> list:
-    """Starts of the song's intense (hot) or calm parts; [] = it has none."""
+# 2026-12-13 user, on a song whose strongest parts are skirmish ones: they "could be used for skirmishes, but absolutely
+# should not be used for hordes or fights", and such a song may be left early. With this on, only horde / peak parts
+# count as intense while a horde is on (conductor_net.horde_on).
+BIG = os.environ.get("CONDUCTOR_BIG", "0") == "1"
+
+
+# 2026-12-13 user: "no administration shackles": every kind of move is on offer whatever the game does, and the net has learned
+# which ones are wrong (nn/feedback.py). BOSS / FIT / FIGHT / BIG are off then.
+FREE = os.environ.get("CONDUCTOR_FREE", "0") == "1"
+
+
+def parts(key: str, hot: bool, big: bool = False) -> list:
+    """Starts of the song's intense (hot; big = horde / peak only) or calm parts; [] = it has none."""
     st = struct().get(key)
     if st is None:
         return []
-    ok = (lambda r: UP.get(r, 0) >= 2) if hot else (lambda r: r in ("explore", "bridge"))
+    ok = (lambda r: UP.get(r, 0) >= (3 if big else 2)) if hot else (lambda r: r in ("explore", "bridge"))
     return [float(s[0]) for s in st["sec"] if ok(s[2]) and s[1] - s[0] >= 6 and s[0] < st["len"] - 24]
 
 
@@ -140,14 +151,14 @@ def fit_landing(key: str, rng, hot: bool):
 FIGHT = os.environ.get("CONDUCTOR_FIGHT", "0") == "1"
 
 
-def hot_at(key: str, t: float) -> bool:
+def hot_at(key: str, t: float, big: bool = False) -> bool:
     st = struct().get(key)
-    return bool(st) and UP.get(role_at(st, t), 0) >= 2
+    return bool(st) and UP.get(role_at(st, t), 0) >= (3 if big else 2)
 
 
-def fight_landing(key: str, rng, p: float | None = None):
+def fight_landing(key: str, rng, p: float | None = None, big: bool = False):
     """A bar line at the start of an intense part, the song's biggest ones first (not the one at p); None = it has none."""
-    st, ps = struct().get(key), parts(key, True)
+    st, ps = struct().get(key), parts(key, True, big)
     if p is not None:
         ps = [s for s in ps if abs(s - p) >= 6.0]
     big = [s for s in ps if UP.get(role_at(st, s + 0.05), 0) >= 3]
@@ -207,7 +218,7 @@ def struct() -> dict:
 
 def song_struct(tr) -> dict:
     """One library song's entry of struct() (song processing: nn/song_prep.py)."""
-    from ..states import role_of
+    from ..song_roles import role_of
     from .. import hooks
     from .. import routes
     secs = [(float(s.start), float(s.end), role_of(s) or "skip", float(s.energy)) for s in tr.segments]
@@ -377,12 +388,13 @@ def join(cur: dict, ka: str, kb: str, t_in: float, tj: float, style: str, entry:
         if rng.random() < 0.4:
             style = rng.choices(("basscarry", "rhyfirst", "drumbridge"), (0.37, 0.35, 0.28))[0] + rng.choice(("4", "8"))
         else:
-            from .. import ab
-            style = ab._gen_sample(rng, True, rng.choice((4, 8)))
+            from ..routes import gen_sample
+            style = gen_sample(rng, True, rng.choice((4, 8)))
         if SEAMLESS:                                             # take the time: 8 bars, 4 only where 8 don't fit
             style = style.replace("4", "8", 1) if style[-1] == "4" and not style.startswith("gen") else style
             if style.startswith("gen4"):
-                style = ab._gen_sample(rng, True, 8)
+                from ..routes import gen_sample
+                style = gen_sample(rng, True, 8)
             if lead_start(sb, t_in, 8) is None:
                 style = "rhyfirst4"
 
@@ -547,7 +559,8 @@ def entry(kb: str, t_land: float) -> float:
     return t_land
 
 
-def in_song(cur: dict, key: str, p: float, tj: float, n_jump: int, n_lead: int, rng, boss: bool = False, fight: bool = False):
+def in_song(cur: dict, key: str, p: float, tj: float, n_jump: int, n_lead: int, rng, boss: bool = False, fight: bool = False,
+            big: bool = False):
     """In-song moves at song position p (clip time DEC): the song's jump points leaving within 8 s (director:
     jump_wait), seamed like the director (score >= 0.85: 0.15 s, else 0.3 s, linear) - and moves into the song's
     own build-up / breakdown with a 2-bar blend. Always n_jump + n_lead items (repeats pad; none = stay)."""
@@ -558,7 +571,7 @@ def in_song(cur: dict, key: str, p: float, tj: float, n_jump: int, n_lead: int, 
     if st is not None:
         js = [(frm, to, sc) for frm, to, sc in st.get("jumps", []) if 0.6 <= frm - p <= 8.0
               and (not SEAMLESS or sc >= SEAM_MIN) and (not boss or at_peak(key, to + 0.05))
-              and (not fight or hot_at(key, to + 0.05))]
+              and (not fight or hot_at(key, to + 0.05, big))]
         js.sort(key=lambda j: -(j[2] - 0.04 * (j[0] - p)))
         if st.get("len", 1e9) - p < RUNWAY_S:                     # 2026-12-10: song running out - offer the loops
             js.sort(key=lambda j: j[1] > j[0] - RUNWAY_GAIN)       # back (to >= 30 s earlier) first; stable sort
@@ -594,7 +607,7 @@ def in_song(cur: dict, key: str, p: float, tj: float, n_jump: int, n_lead: int, 
                 continue                                           # not the build we're in / just came through
             if boss and not at_peak(key, nxt + 0.05):
                 continue
-            if fight and not hot_at(key, nxt + 0.05):
+            if fight and not hot_at(key, nxt + 0.05, big):
                 continue
             to_ = nxt if boss or fight else a                      # a boss: land ON the peak, its build plays in the blend
             j = join(cur, key, key, to_, tj, *(("layer*", "lead") if SEAMLESS else ("xfade2", "direct")), rng)

@@ -63,9 +63,9 @@ def join_name(style: str) -> str:
     """What a join is called in the log (2026-11-29: "gen4_..." read like an old generation - the number is
     the blend's length in bars). Ids stay as they are: your ratings and the models are keyed on them."""
     import re
-    from .states import StateDirector
+    from .song_roles import UNLOCKED
     style = style or ""
-    if style == StateDirector.UNLOCKED:
+    if style == UNLOCKED:
         return "fallback AI blend (4 bars, fixed: beats not steady)"
     m = re.match(r"gen(\d+)_", style)
     if m:

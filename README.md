@@ -4,6 +4,8 @@
 
 There's also a **standalone mode** that needs no game. You get a web page with Calm / Tension / Fight / Horde / Boss buttons, made for tabletop sessions.
 
+Needs a graphics card with 8 GB or more (NVIDIA; AMD on Linux is untested). Without one, Conductor stays off and the game's own music plays.
+
 - **Players:** grab the zip from [Releases](../../releases) and follow **[INSTALL.md](INSTALL.md)**. It's a drop-in mod folder with everything inside.
 - **Developers:** read on.
 
@@ -14,20 +16,22 @@ There's also a **standalone mode** that needs no game. You get a web page with C
 ```
  Darktide ─▶ Lua mod (mod/) ─▶ events.jsonl ─▶ GameState + profile ─▶ Conductor net ─────▶ Player
             music states,                       (scene, combat,        picks the song,      renders the blend,
-            enemies, voices                      crowd, health)        blend and stems      ducks under voices
+            enemies, voices                      crowd, health)        blend and levels     ducks under voices
                                                                               ▲
-                          your playlist ─▶ ingest: beats, sections, stems, song map ─▶ Library
+                          your playlist ─▶ ingest: beats, sections, drums/bass/melody, song map ─▶ Library
 ```
 
 - **Ingest** (`conductor/ingest.py`) runs once per song. It analyses:
   - the beat and downbeat grid ([Beat This](https://github.com/CPJKU/beat_this));
   - song sections ([All-In-One](https://github.com/mir-aidj/all-in-one));
-  - drums / bass / vocals / other stems ([Demucs](https://github.com/facebookresearch/demucs));
+  - drums / bass / vocals / other parts ([Demucs](https://github.com/facebookresearch/demucs));
   - loudness and energy curves, loops, hits and "call-out" sounds.
-- **The Conductor net** (`conductor/nn/conductor_net.py`, `conductor/net_director.py`) chooses the music in missions: one small neural network that reads the game's telemetry and the song playing. It picks the next section or song, the blend into it, and how the drums, bass and melody react to the fight.
-  - It needs an NVIDIA card with 8 GB or more. Where the net doesn't run (the hub, loading screens, other PCs), a simple rule-based fallback picks the music.
+- **The Conductor net** (`conductor/nn/conductor_net.py`, `conductor/net_director.py`) is the only thing that chooses the music, in missions and in the hub: one small neural network that reads the game's telemetry and the song playing. It picks the next section or song, the blend into it, and how loud the drums, bass and melody are as the fight goes on.
+  - It needs a graphics card with 8 GB or more: NVIDIA, or AMD on Linux (untested). On other PCs Conductor stays off and the game's own music plays. AMD on Windows is not supported.
+  - Before the net has seen 10 seconds of the game, a calm part of a random song plays. A downvote masks the song out and the net picks again. If the net fails, Conductor fades out, the game's music plays, and the net restarts.
   - **It trains itself:** it replays recorded missions, proposes moves, renders them on the GPU, and learns from teacher networks that score them. The teachers are used in training only and don't ship.
   - The goals it is checked against are in **[docs/goals.md](docs/goals.md)**. How it all fits together is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+- **The AI strip** (`conductor/ai_strip.py`) is an optional overlay at the top of the screen that shows the net's moves: the songs on two decks, the blends, and what it plans next.
 - **Routes and joins** (`conductor/routes.py`, `conductor/grid.py`) render the change:
   - cuts, crossfades and DJ-style blends;
   - multi-bar **layered blends** that hand drums, bass and melody across separately, beat-locked;
@@ -44,13 +48,13 @@ Nothing in the core is Darktide-specific. A game plugs in with a bridge that wri
 | `state` | `group, value` | a music state group changed |
 | `param` | `name, value` | a continuous music parameter (throttled) |
 | `stinger` | `event` | one-shot music event |
-| `user` | `action, value` | player input (ratings, playlist actions) |
+| `user` | `action[, id]` | player input (`downvote`, `undownvote`, playlist actions) |
 
 ---
 
 ## Running from source
 
-Windows, Python 3.13 and an NVIDIA GPU are recommended for ingest.
+Windows, Python 3.13 and an NVIDIA GPU with 8 GB or more are recommended.
 
 ```
 python -m venv .venv-ml
@@ -64,22 +68,26 @@ python -m conductor ingest --music "<music folder>"    # analyse a folder (GPU p
 python -m conductor run                                 # play along with the game (settings in config.json)
 python -m conductor standalone [--lan]                  # the tabletop page on http://127.0.0.1:8770
 python -m conductor watch                               # print live bridge events
-python -m conductor ratings                             # list song ratings
+python -m conductor downvotes [--remove TEXT]            # list downvoted songs per playlist, or bring songs back
 ```
 
 Data lives next to the code when run from source: `config.json`, `cache/` and `review/`. All of these are git-ignored.
 
 ### Training
 
+The training tools are for the maintainer's own data (recordings, ratings and songs, none of which are in the repo). They are listed here so the loop is reproducible.
+
 ```
 python -m conductor.review_server m0 "" 8768            # serves review/ ; the trainer is /ab.html
-python -m conductor.moments make 10 "<playlist name>"   # render rated-moment sets from recorded missions
-python -m conductor.nn.decisions build && python -m conductor.nn.decisions cv   # judge network, cross-validated
+python -m conductor.nn.rounds plan <pass> --parent <net.pt>   # one self-training pass: rollout, train, fit check, scoreboard
+python -m conductor.nn.rounds run <pass>
+python -m conductor.nn.scoreboard run <net.pt>          # live-path renders on held-out missions, with intervals
+python -m conductor.nn.goal_check board <board.json>    # the G1-G9 ticks
 ```
 
-The neural-network commands are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#commands).
+The rest of the commands are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#commands).
 
-`config.json` can set `train_music` (the folder the trainer draws songs from) and `train_folders` (the folders the critic learns from). Both default to your playlists.
+`config.json` can set `train_music` (the folder the trainer draws songs from). It defaults to your playlists.
 
 ### Building the drop-in mod
 
@@ -91,13 +99,12 @@ See [packaging/README-build.md](packaging/README-build.md). Running `python pack
 
 | Path | What |
 |---|---|
-| `conductor/` | the app: ingest, library, the live director, routes and joins, players (with the action log), trainer back end, standalone |
-| `conductor/nn/` | the Conductor net, its GPU renderer and self-training, the teachers (training only), the gate and the goal check |
-| `docs/` | architecture, goals and the training plan |
+| `conductor/` | the app: ingest, library, the live net director, routes and joins, players (with the action log), the downvote list, the AI strip, trainer back end, standalone |
+| `conductor/nn/` | the Conductor net, its GPU renderer and self-training rounds, the teachers (training only), the scoreboard and the goal check |
+| `docs/` | architecture, goals and release notes |
 | `mod/` | the Darktide mod (Lua, for the Darktide Mod Framework) |
 | `profiles/` | game profiles: game music states mapped to intent |
 | `review/` | trainer and review pages (served by `conductor.review_server`) |
-| `lab_site/` | Critic Lab: a training dashboard |
 | `tools/` | research tools for Darktide's own Wwise score. They need your own copy of the game. |
 | `packaging/` | drop-in build: boot/first-start installer, Linux launcher, pinned requirements |
 
@@ -111,7 +118,7 @@ Conductor stands on these open-source projects:
 |---|---|
 | [Beat This](https://github.com/CPJKU/beat_this) | beat and downbeat tracking |
 | [All-In-One](https://github.com/mir-aidj/all-in-one) | song structure / sections |
-| [Demucs](https://github.com/facebookresearch/demucs) | stem separation |
+| [Demucs](https://github.com/facebookresearch/demucs) | splitting songs into drums, bass, vocals and the rest |
 | [madmom](https://github.com/CPJKU/madmom) | audio feature extraction. Note that its bundled models are licensed CC BY-NC-SA, non-commercial only. |
 | [librosa](https://librosa.org) | analysis |
 | [PyTorch](https://pytorch.org) | model inference |

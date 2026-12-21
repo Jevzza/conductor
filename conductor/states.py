@@ -1,13 +1,13 @@
-"""State-machine director, modelled on how Darktide's own soundtrack works (decoded from its banks):
-one piece per mission, a fixed set of states, each state served by its own cuts of that piece,
-and one fixed kind of transition per pair of states. Fights start fast (next beat, short fade);
-they end on a phrase through an outro. Few decisions, so nothing happens without a reason.
+"""State-machine director (2026-11/12). TRAINING-DATA TOOL ONLY: it no longer plays anything in the game - the
+Conductor net is the only thing that picks music live (net_director.py). It is kept because moments.replay runs old
+recorded missions through it to rebuild what played in them (the training moments and the net's "director" state
+input of those missions), and standalone mode (standalone_net.py) still answers with it what the net can't.
+
+Modelled on how Darktide's own soundtrack works (decoded from its banks): one piece per mission, a fixed set of states,
+each state served by its own cuts of that piece, and one fixed kind of transition per pair of states.
 
 States (from the game intent):  calm · build · fight · horde · boss
-Each state draws from the sections you labelled in the Song Map (POOL). The song only changes
-when it has nothing for the new state, or in a calm stretch after it has played a long time.
-
-Outside missions (hub, menus, loadout, Valkyrie, victory…) the original Director runs unchanged.
+Outside missions (hub, menus, loadout, Valkyrie, victory…) the original Director runs (director.py, replay only).
 """
 from __future__ import annotations
 
@@ -18,40 +18,17 @@ import numpy as np
 
 from .director import Cue, Director, Tuning
 from .library import Library, Segment, Track
-from .ratings import BAN, LIKE
+from .song_roles import POOL, RANK, ROLE_RANK, LOUD_BRIDGE, UNLOCKED as _UNLOCKED, role_of, serves, state_of  # noqa: F401
+from .state_label import UP_HOLD, DOWN_WAIT, DOWN_HOLD, CALM_WAIT  # noqa: F401
 
 FLOW = os.environ.get("CONDUCTOR_FLOW", "1") != "0"     # let a fighting song play its own build-ups / short breathers
 FLOW_BREATH = 16.0                                       # s: a breakdown this short is a breather, not a mood change
 FLOW_CROWD = 6.0                                         # ...and only with fewer enemies than this within 20 m
-POOL = {   # Song Map roles that serve each state, best first
-    "calm": ("explore", "bridge"),
-    "build": ("build",),
-    "fight": ("skirmish", "horde"),
-    "horde": ("horde", "peak"),
-    "boss": ("peak", "horde"),
-}
-RANK = {"calm": 0, "build": 1, "fight": 2, "horde": 3, "boss": 4}
-ROLE_RANK = {"explore": 0, "bridge": 0, "build": 1, "skirmish": 2, "horde": 3, "peak": 4}
-LOUD_BRIDGE = float(os.environ.get("CONDUCTOR_LOUD_BRIDGE", 0.45))      # 2026-11-20: bridges this loud were marked "wrong for calm" (Mona Lisa, VLST...)
-
-
-def serves(seg, st: str) -> bool:
-    """Is this section the right kind of music for a state? Loud bridges don't count as calm."""
-    r = role_of(seg)
-    if r not in POOL[st]:
-        return False
-    if st in (getattr(seg, "wrong", None) or ()):     # you marked it "wrong music" for this state (2026-11-30)
-        return False
-    return not (st == "calm" and r == "bridge" and seg.energy >= LOUD_BRIDGE)
 
 
 MIN_LEN = 6.0           # never land on a sliver of a section
 SONG_TIRED = 420.0
 MIN_SONG = float(os.environ.get("CONDUCTOR_MIN_SONG", 150.0))   # user 2026-11-22: 44 song changes a session = 2x too many
-UP_HOLD = float(os.environ.get("CONDUCTOR_UP_HOLD", 15.0))       # s in a state before a step up (not boss/fight start)
-DOWN_WAIT = float(os.environ.get("CONDUCTOR_DOWN_WAIT", 8.0))    # s the lower state must hold before stepping down
-DOWN_HOLD = float(os.environ.get("CONDUCTOR_DOWN_HOLD", 20.0))   # s in a state before a step down between fight intensities
-CALM_WAIT = float(os.environ.get("CONDUCTOR_CALM_WAIT", 3.0))    # s of calm before leaving fight music
 _SPAN_CACHE: dict = {}
 _GRID: dict = {}
 
@@ -73,35 +50,12 @@ def _grid_score(track) -> float:
     return _GRID.get(track.title, 2.0)      # after this long, a calm stretch may bring in a fresh song
 
 
-def state_of(intent) -> str | None:
-    if intent is None or not intent.dynamic:
-        return None
-    if intent.mode != "combat":
-        return "calm"
-    return {2: "horde", 3: "boss"}.get(intent.tier, "fight")
-
-
-def role_of(seg: Segment) -> str | None:
-    """The Song Map role of a section (or a best guess for unlabelled ones)."""
-    if seg.skip:
-        return None
-    if seg.bridge:
-        return "bridge"
-    r = getattr(seg, "user_role", None)
-    if r:
-        return None if r == "skip" else r
-    if seg.role == "build":
-        return "build"
-    if seg.role == "combat":
-        return "peak" if seg.energy >= 0.85 else "horde" if seg.energy >= 0.7 else "skirmish"
-    return "explore"
-
-
 class StateDirector:
     def __init__(self, library: Library, tuning: Tuning | None = None, seed: int | None = None,
-                 ratings=None):
-        self.legacy = Director(library, tuning, seed=seed, ratings=ratings)
-        self.ratings = ratings
+                 downvotes=None, ratings=None):
+        downvotes = downvotes if downvotes is not None else ratings   # `ratings=` kept as an alias (net_director.py still passes it)
+        self.legacy = Director(library, tuning, seed=seed, downvotes=downvotes)
+        self.downvotes = downvotes
         self.rng = random.Random(seed)
         self.state: str | None = None
         self.state_since = 0.0
@@ -128,6 +82,9 @@ class StateDirector:
     def track(self) -> Track | None:
         return self.legacy.track
 
+    def _down(self, track) -> bool:
+        return self.downvotes is not None and self.downvotes.has(track)
+
     def skip(self) -> None:
         self._skip = True
         self.legacy.skip()
@@ -141,14 +98,6 @@ class StateDirector:
             self._deciding = False
         if cue is not None:
             self._warm_quiet_until = now + 6.0    # let the change build first
-        # 2026-11-23 in game: the critic heard only 12% of decisions because the lookahead ran only at the end
-        # of _tick, which returns early through every hold after a change. Now: after any quiet tick.
-        if cue is None and getattr(self, "livecritic", None) is not None and position is not None \
-                and self.state is not None and self.legacy.track is not None:
-            try:
-                self._lookahead(now, position)
-            except Exception as e:                       # listening ahead must never break the music
-                print("live critic lookahead failed:", e, flush=True)
         if position is not None and self.state is not None and self.legacy.track is not None:
             self._warm_next(now, position)
         return cue
@@ -248,9 +197,8 @@ class StateDirector:
         try:
             from . import grid, routes
             L, cur = self.legacy, self.legacy.track
-            pool = [t for t in L.lib.tracks if t is not cur and not (self.ratings is not None and self.ratings.get(t.path) == BAN)]
+            pool = [t for t in L.lib.tracks if t is not cur and not self._down(t)]
             base = {t.path: sum(min(60.0, self._material(t, s)) / 60.0 for s in RANK)
-                    + (0.5 if self.ratings is not None and self.ratings.get(t.path) == LIKE else 0.0)
                     - (0.6 if t.path in L.recent else 0.0) for t in pool}
             mid = lambda t: t.duration / 2
             picked, like = [], ([cur] if cur is not None else [])
@@ -424,7 +372,7 @@ class StateDirector:
     def _choose_song(self, st: str, exclude: Track | None = None, near: Track | None = None) -> Track | None:
         """A song for this mission: must serve `st`; best if it serves every state (a whole piece)."""
         L = self.legacy
-        best = None
+        best, pool_ = None, []
         # 2026-12-01 in game: 4 of 6 bosses got a non-boss song (recent / tempo penalties outweighed the bonus).
         # A boss only ever gets a boss song when the playlist has them.
         only = self._boss_songs() if st == "boss" else set()
@@ -435,7 +383,7 @@ class StateDirector:
                 continue
             if only and t.path not in only:
                 continue
-            if self.ratings is not None and self.ratings.get(t.path) == BAN:
+            if self._down(t):
                 continue
             score = sum(min(60.0, self._material(t, s)) / 60.0 for s in RANK)   # enough music for every state
             boss_set = self._boss_songs()
@@ -443,8 +391,6 @@ class StateDirector:
                 score += 2 * max([s.energy for s in t.segments if self._ok(s, "boss", t)] or [0]) + (3.0 if t.path in boss_set else 0.0)
             elif t.path in boss_set:
                 score -= 2.5                              # kept for the bosses
-            if self.ratings is not None and self.ratings.get(t.path) == LIKE:
-                score += 0.5
             if t.path in L.recent:
                 score -= 2.0 * (1 + list(L.recent)[::-1].index(t.path)) ** -0.5
             if near is not None and not L.tempo_ok(near, t):
@@ -454,7 +400,19 @@ class StateDirector:
                 score += 0.8
             if best is None or score > best[0]:
                 best = (score, t)
-        return best[1] if best else None
+            pool_.append((score, t))
+        if not pool_:
+            return None
+        # 2026-12-15 user: "Dream Clinic, Cybernetika, I'm so sick of hearing" - it won this score at every start. A draw
+        # among the songs within 1.0 of the best, the better ones more likely.
+        top = max(x[0] for x in pool_)
+        near_ = [(x[0] - top + 1.0, x[1]) for x in pool_ if x[0] >= top - 1.0]
+        r_ = self.rng.random() * sum(w for w, _ in near_)
+        for w, t in near_:
+            r_ -= w
+            if r_ <= 0:
+                return t
+        return near_[-1][1]
 
     # 2026-12-01: measured over 30 missions, fight / horde / boss music had the same intensity (0.82 / 0.84 / 0.87): the
     # roles alone don't separate them. Parts are now also placed by how strong they are INSIDE their own song.
@@ -513,10 +471,11 @@ class StateDirector:
     def _boss_songs(self) -> set:
         """The most intense songs are kept for bosses: the top fifth that have a real boss part (4 to 10 songs)."""
         lib = self.legacy.lib
-        if getattr(self, "_boss_lib", None) is not lib:
-            self._boss_lib = lib
+        dv = getattr(self.downvotes, "version", 0)
+        if getattr(self, "_boss_lib", None) is not lib or getattr(self, "_boss_dv", None) != dv:   # a downvote changes the set
+            self._boss_lib, self._boss_dv = lib, dv
             ok = [t for t in lib.tracks if self._serves(t, "boss") and self._material(t, "boss") >= 30
-                  and not (self.ratings is not None and self.ratings.get(t.path) == BAN)]
+                  and not self._down(t)]
             ok.sort(key=lambda t: -(self._power(t) + (0.05 if any(role_of(x) == "peak" for x in t.segments) else 0.0)))
             n = min(10, max(4, round(len(lib.tracks) / 5)))
             self._boss_set = {t.path for t in ok[:n]} if len(ok) >= 4 and len(lib.tracks) >= 12 else set()
@@ -604,7 +563,7 @@ class StateDirector:
                 else:
                     lead = None
             if lead is None and force_song is None and not down:   # down: only the song already playing
-                others = [t for t in L.lib.tracks if t is not song and self._serves(t, st)
+                others = [t for t in L.lib.tracks if t is not song and self._serves(t, st) and not self._down(t)
                           and (st != "boss" or not self._boss_songs() or t.path in self._boss_songs())]
                 self.rng.shuffle(others)
                 for t in others[:8]:
@@ -850,27 +809,7 @@ class StateDirector:
             sc = ab.taste_many(by, ok)
             k = int(np.argmax(sc))
             top = sorted(range(len(ok)), key=lambda i: -sc[i])[:3]
-            # 2026-11-23: the live critic LISTENED to some of these ahead of time (critic + style ~68% vs
-            # trees ~63% on your A/B picks). If it has heard at least 2 of the trees' top 4, it decides.
             by_who, heard = "trees", {}
-            lc = getattr(self, "livecritic", None)
-            if lc is not None:
-                top4 = sorted(range(len(ok)), key=lambda i: -sc[i])[:4]
-                from .livecritic import key as _lkey
-                sent = sum(_lkey(ok[i]) in lc.sent_keys for i in top4)
-                lc.stats["top4_total"] += len(top4)
-                lc.stats["top4_sent_before"] += sent
-                heard = {i: lc.score(ok[i]) for i in top4}
-                heard = {i: v for i, v in heard.items() if v is not None}
-                if len(heard) >= 2:
-                    k = max(heard, key=heard.get)
-                    by_who = f"critic ({len(heard)}/{len(top4)} heard)"
-                    lc.stats["used"] += 1
-                else:
-                    lc.stats["missed"] += 1
-                    # why not: never asked about these (lookahead guessed other options) vs asked but not answered yet
-                    by_who = f"trees (critic heard {len(heard)}/{len(top4)}, asked about {sent}/{len(top4)}" \
-                             f"{', still busy' if lc.busy() else ''})"
             print(head + f"  ·  decided by {by_who}", flush=True)
             for rank, i in enumerate(top, 1):
                 ear = f"  ear {heard[i]:+.2f}" if i in heard else ""
@@ -946,7 +885,7 @@ class StateDirector:
 
     # no beat lock: A's drums+bass leave over bar 1-2, the melodies cross (B's from bar 2, A's out by bar 4),
     # B's beat lands on the landing. One hook bar at bar 3 (vocal guard applies). Beats never sound together.
-    UNLOCKED = "gen4_113442111001h31t0"
+    UNLOCKED = _UNLOCKED
 
     def _layered(self, r, cur, pos, now, unlocked=False):
         """Upgrade the planner's chosen change to a layered blend when it can be done properly: one step,
@@ -1137,7 +1076,7 @@ class StateDirector:
                     continue                    # never loop back into a part heard <3 min ago
                 if same_only and fin != cur.title:
                     continue
-                if self.ratings is not None and self.ratings.get(by[fin].path) == BAN:
+                if self._down(by[fin]):
                     continue
                 if steps[0]["t_in"] < 0.5:
                     continue
@@ -1168,63 +1107,8 @@ class StateDirector:
                 ok = [r for r in ok if r["steps"][-1]["b"] == cur.title or r["steps"][-1]["b"] in ros]
         return pool, ok
 
-    # ── live critic lookahead (2026-11-23): listen to the likely next changes BEFORE they're needed ──
-    LOOK_EVERY = 3.0
     NEXT_STATES = {"calm": ("fight",), "build": ("fight", "calm"), "fight": ("horde", "calm"), "horde": ("fight",),
                    "boss": ()}
-
-    def _lookahead(self, now, pos):
-        """Throttled, cheap on the music loop: builds candidate pools for (1) the end of the current part and
-        (2) the likeliest state change from here, and sends the trees' top 4 of each to the critic process.
-        Skipped in horde / boss (keep the GPU for the game) and while the critic is still busy."""
-        lc = getattr(self, "livecritic", None)
-        if lc is None or not lc.ready or lc.busy() or self.state is None:
-            return
-        # horde / boss: only the part-ending listen (one short burst per part), no state-change guesses
-        self._look_light = self.state in ("horde", "boss")
-        if now - getattr(self, "_look_at", -1e9) < self.LOOK_EVERY:
-            return
-        self._look_at = now
-        if not hasattr(self, "_look_rng"):
-            import random as _r
-            self._look_rng = _r.Random(31)
-        keep_rng, self.rng = self.rng, self._look_rng          # _pick's dice: the director's own stay untouched
-        try:
-            self._lookahead_jobs(now, pos, lc)
-        finally:
-            self.rng = keep_rng
-
-    def _lookahead_jobs(self, now, pos, lc):
-        from . import ab
-        L = self.legacy
-        cur = L.track
-        seg = cur.segment_at(pos)
-        a_end = self._span(cur, seg)[1]
-        jobs = []
-        # (1) part ending: what _continue will ask for at the end of this part (same song first)
-        if 2.5 < a_end - pos < 30 and getattr(self, "_look_seg", None) != (id(cur), seg.start):
-            self._look_seg = (id(cur), seg.start)
-            dest = self._pick(cur, self.state, now, self.state, after=seg)
-            if dest is not None:
-                jobs.append((self.state, self.state, cur, self._land(cur, dest), True,
-                             cur.beat_after(min(a_end, seg.end) - 0.03)))
-        # (2) the likeliest state change, decided "now" (refreshed every 20 s as the song moves on)
-        elif now - getattr(self, "_look_state_at", -1e9) > (40 if getattr(self, "_look_light", False) else 20) \
-                and self.state != "boss":
-            self._look_state_at = now
-            for nxt in self.NEXT_STATES.get(self.state, ()):
-                dest = self._pick(cur, nxt, now, self.state, after=seg)
-                start = self._land(cur, dest) if dest is not None else pos
-                jobs.append((nxt, self.state, cur, start, False, cur.next_bar(pos + 1.6)))
-        music = getattr(self, "music", None)
-        for st, prev, song, start, same_only, at in jobs:
-            pool, ok = self._candidates(st, prev, now, song, start, same_only, at, rng=self._look_rng)
-            if len(ok) < 2:
-                continue
-            sc = ab.taste_many(self._by, ok)
-            top4 = [ok[i] for i in sorted(range(len(ok)), key=lambda i: -sc[i])[:4]]
-            if music:
-                lc.submit(music, top4)
 
     def _commit_planned(self, song, start, fade, at, pos, now, reason, style, fade_in, same_only):
         planned = self._plan(self.state, self.state, now, pos, song, start, same_only,

@@ -83,9 +83,6 @@ end
 HudElementConductorViz.update = function(self, dt, t, ui_renderer, render_settings, input_service)
 	HudElementConductorViz.super.update(self, dt, t, ui_renderer, render_settings, input_service)
 	local w = self._widgets_by_name.viz
-	local on = mod:get("visualiser") ~= false
-	w.visible = on
-	if not on then return end
 	self._timer = self._timer + dt
 	if self._timer < 0.1 then return end
 	self._timer = 0

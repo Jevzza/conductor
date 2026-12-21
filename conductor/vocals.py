@@ -83,3 +83,9 @@ def whole_phrase(track, t0: float, length: float) -> bool:
         return True
     edge = max(1, int(0.25 * HZ))
     return not c[:edge].any() and not c[-edge:].any()
+
+
+def insert_sung(track, t_src: float, length: float) -> bool:
+    """CONDUCTOR_INSERT_OVER_BLEND: any singing in an insert's cut window (its 0.5 s lead-in to its 0.4 s tail). The live
+    refusal (reflex._over_blend_ok) and the training move list (nn/tiers.moves) both ask here, so they cannot drift."""
+    return frac(track, t_src - 0.5, t_src + length + 0.4) > 0.0

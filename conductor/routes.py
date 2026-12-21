@@ -83,7 +83,7 @@ def as_route(j: dict) -> dict:
 
 
 def _role(track, t):
-    from .states import role_of
+    from .song_roles import role_of
     return role_of(track.segment_at(t + 0.05)) or ""
 
 
@@ -94,7 +94,7 @@ def _auto(A, t_out, B, t_in) -> str:
 # ── candidates ──────────────────────────────────────────────────────────────
 def _builds_into(track, seg):
     """(build start for its last 2 bars) when `seg` is preceded by a build/bridge in its song."""
-    from .states import role_of
+    from .song_roles import role_of
     segs = track.segments
     k = segs.index(seg)
     if k == 0 or role_of(segs[k - 1]) not in ("build", "bridge"):
@@ -104,7 +104,7 @@ def _builds_into(track, seg):
 
 
 def _own_builds(track, after: float):
-    from .states import role_of
+    from .song_roles import role_of
     return [s for s in track.segments if role_of(s) in ("build", "bridge") and s.end - s.start >= 4]
 
 
@@ -156,7 +156,7 @@ def natural_routes(lib, j: dict, state: str, down: bool, rng) -> list[dict]:
     """The song's own move: enter a passage that the song itself carries into a part for `state`
     (up: a build-up into its drop; down: an intense part into the calmer part after it), entered
     1, 2 or 4 bars before the boundary with an easing style, then the song plays on."""
-    from .states import POOL, role_of, serves
+    from .song_roles import POOL, role_of, serves
     by = {t.title: t for t in lib.tracks}
     A = by[j["a"]]
     out = []
@@ -2038,3 +2038,32 @@ def _render_core(lib_by, r):
                 wash = tail                         # the old song's top end, carrying on past the drop
         cur, t_old = T, s["t_in"] + dur
     return np.vstack(out), seams
+
+
+# 2026-12-20: moved here from ab.py (the live net's candidate blends and the trainer clips both draw recipes from it)
+def gen_sample(rng, tm: bool, bars: int | None = None) -> str:
+    """One random blend plan (routes.gen_name). tm = the two beats can run together; if not, B's drums and
+    bass only come in once A's are gone."""
+    L = bars or rng.choice((4, 8))
+    a = [rng.randint(1, L) for _ in range(3)]
+    b = [rng.randint(0, L) for _ in range(3)]
+    # user 2026-11-25: the new song always FADED in - B's early layers snap in on the bar more often
+    fade = rng.choices((0, 1, 2), (0.3, 0.5, 0.2), k=3) + rng.choices((0, 1, 2), (0.5, 0.35, 0.15), k=3)
+    hook = (rng.randint(1, L - 1), rng.choice((1, 2))) if rng.random() < 0.7 else (0, 0)
+    if not tm:
+        # user 2026-11-26 "still offbeat": beats that can't lock never sound together. A's drums+bass leave
+        # (fade included) -> breakdown: A's melody with B's melody/hook over it -> A's melody leaves -> B's beat.
+        fb = lambda i: (1, 1, 2)[fade[i]]
+        gone = min(L, max(a[0] + fb(0), a[1] + fb(1)))
+        a[2] = rng.randint(min(L, max(a[0], a[1])), L)
+        b[2] = rng.randint(gone, L)
+        b[0] = b[1] = min(L, max(gone, a[2] + fb(2)))
+        hook = (rng.randint(gone + 1, L - 1), 1) if hook[0] and gone + 1 <= L - 1 else (0, 0)
+    loud = int(rng.random() < 0.5)               # ...and teases at full level, solo and on the beat
+    # 2026-11-30: long blends bring B in through the whole blend, not in the last bar: most new
+    # recipes ramp B up or tease it in bursts; 1 in 4 keeps the old switch-on shape so the model can compare
+    # 2026-12-12 user: "micro ducking ... muting the channels and unmuting them for like a quarter of a bar ... doesn't
+    # follow our bar rule": that was the 1-2 beat teasers (ramp 2 / 3). No new blend uses them.
+    ramp = rng.choices((0, 1), (0.4, 0.6))[0]
+    return gen_name({"L": L, "a": a, "b": b, "fade": fade, "hook": hook, "loud": loud,
+                    "trail": int(rng.random() < 0.4), "ramp": ramp})

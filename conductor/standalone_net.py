@@ -3,8 +3,8 @@ the telemetry the net was trained on: a made-up fight whose numbers move the way
 
   FakeGame       .states / .params / .intent(now), like profile.GameState, from the buttons pressed so far
   TableDirector  the live NetDirector on top of it. In the game the net may take its time; here a button press is
-                 answered at once, with a move into a part that fits the button. Whatever it can't do (a song it doesn't
-                 know, an error, no net) is the StateDirector, as before.
+                 answered at once, with a move into a part that fits the button, and that part loops until the next
+                 press (2026-12-20: the net is the only player, here as in the game; no net = standalone stays off).
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import numpy as np
 
 from .net_director import NetDirector
 from .profile import Intent
-from .states import RANK
+from .song_roles import RANK
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -160,40 +160,35 @@ class FakeGame:
 # song parts a press goes to, best first (a boss: the net only offers peak parts then)
 GOAL = {"calm": (("explore", "bridge"),), "build": (("build",), ("bridge", "explore")),
         "fight": (("skirmish", "horde"), ("peak",)), "horde": (("horde", "peak"), ("skirmish",)), "boss": (("horde", "peak"),)}
-# parts the net's own moves may go to
+# parts the net's moves may go to
 LAND = {"calm": ("explore", "bridge", "build"), "build": ("explore", "bridge", "build"),
         "fight": ("skirmish", "horde", "peak"), "horde": ("skirmish", "horde", "peak"), "boss": None}
-# parts the song may run on into by itself before something has to be done about it
+# parts that already fit an easing-off press (the song is there: nothing to change)
 NEAR = {"calm": ("explore", "bridge", "build"), "build": ("explore", "bridge", "build", "skirmish"),
         "fight": ("build", "skirmish", "horde", "peak"), "horde": ("build", "skirmish", "horde", "peak")}
 SOON = 10.0                     # s: a press prefers moves that have landed by then, when the song has one
-TRIES = 3                       # decisions without a playable answer before the StateDirector answers
-DRIFT_S = 6.0                   # s in a part that doesn't fit the button
-_MINE = {"_want", "_settled", "_off", "_ready", "_changing", "_warmed"}
+TRIES = 3                       # decisions without a playable answer: the press is dropped, the music plays on
 
 
 class TableDirector(NetDirector):
+    """2026-12-20 (user): the net is the only player here too. A button sets the net's game input (FakeGame), the net
+    picks the song / part and the blend into it, and that part loops until the next press. Nothing else moves it."""
     KEEP_SAY = True
 
     def __init__(self, lib, ratings=None, player=None):
         super().__init__(lib, ratings=ratings)
         self.gs, self.player = FakeGame(), player
+        self.forced_state = "calm"                   # the button (the session sets it)
         self._want = None                            # a press (or "next song") the music hasn't answered yet
         self._settled = "calm"                       # the last button it did answer
-        self._off = None                             # since when the part playing hasn't fitted the button
+        self._looped = None                          # (song key, part start) held in a loop
         self._changing = False                       # the blend running now goes to another song
         self._ready = False
         self._warmed = None
         threading.Thread(target=self._prepare, daemon=True, name="net-prepare").start()
 
-    def __setattr__(self, n, v):
-        if n in _MINE:
-            object.__setattr__(self, n, v)
-        else:
-            super().__setattr__(n, v)
-
     def _prepare(self):
-        """The slow parts that need no GPU, before the first press: until they're done the StateDirector plays."""
+        """The slow parts that need no GPU, before the first press."""
         try:
             from .nn import conductor_net as CN, decisions, event_feats, gpu_render, gpu_routes as GR, selftrain, shadow, \
                 song_prep, stem_room, thoughts  # noqa: F401
@@ -201,29 +196,31 @@ class TableDirector(NetDirector):
             GR.struct()
             self._ready = True
         except Exception:
-            print("Conductor net unavailable, the state director plays:\n" + traceback.format_exc(limit=3), flush=True)
-            self.errors = 3
+            print("Conductor net unavailable:\n" + traceback.format_exc(limit=3), flush=True)
 
     # ── what the page and the session see ──
     @property
     def state(self):
-        return self.gs.state if self.net_active else self.inner.state
+        return self.gs.state
+
+    @property
+    def track(self):
+        return self.player.now_playing() if self.player is not None else None
 
     @property
     def engine(self) -> str:
-        """Who answers the next press: "net" or "director"."""
-        waiting = self.errors < 3 and self.player is not None and self.player.now_playing() is None
-        return "net" if self.net_active or waiting else "director"
+        return "net"
 
     @property
     def say(self):
         return (self.said or {}).get("say") if self.net_active else None
 
     def skip(self) -> None:
+        self._unloop()
         if self.net_active:
             self._want = {"skip": True, "tries": 0, "last": -1e9}
         else:
-            self.inner.skip()
+            self._calm_next = "next song"
 
     def idle(self) -> None:
         """Paused for a while: the net leaves the GPU (it is loaded again by the next decision)."""
@@ -231,24 +228,18 @@ class TableDirector(NetDirector):
 
     def forget(self) -> None:
         """Its last cue was never played (paused just then, and something else was asked for since)."""
-        self._busy_until, self._changing = 0.0, False
+        self._busy_until, self._changing, self._looped = 0.0, False, None
 
     def give_up(self) -> None:
-        """Something broke outside the net's own error handling: the StateDirector plays from here on."""
-        self.errors = 3
-        if self.net_active:
-            self._hand_back()
+        """Something broke outside the net's own error handling: out, and restarted as in the game."""
+        self._fail("tick")
 
     # ── tick ──
     def tick(self, intent, now, position):
-        st = getattr(self.inner, "forced_state", None) or "calm"
+        st = self.forced_state or "calm"
         if st != self.gs.state:
             self._press(st, now)
         self.gs.step(now)
-        if self.errors >= 3:
-            if self.net_active:
-                self._hand_back()
-            return self.inner.tick(intent, now, position)
         if self._was_mission and not self.net_active:         # the rows it needs can be made up: no 10 s wait
             self._t0 = now - 11.0 if self._ready else now
         if self.net_active and position is not None:
@@ -257,17 +248,13 @@ class TableDirector(NetDirector):
                 self._hand_back()
             else:
                 self._warm_song()
-                self._drift(now, position)
-                if self._want is not None and self._hurry(now):
-                    return self._inner_answer(intent, now, position)
-        was = self.net_active
-        cue = super().tick(intent, now, position)
-        if cue is not None and not was and not self.net_active:
-            self._want, self._settled = None, st              # the StateDirector answered it
-        return cue
-
-    def _inner_tick(self, intent, now, position):
-        return None if self.net_active else self.inner.tick(intent, now, position)
+                if self._want is not None:
+                    if self._hurry(now):
+                        print(f"♪ nothing to play for {st}: the music plays on", flush=True)
+                        self._want, self._settled = None, st
+                else:
+                    self._hold(now, position)
+        return super().tick(intent, now, position)
 
     def _row(self, now, position):
         super()._row(now, position)
@@ -276,7 +263,7 @@ class TableDirector(NetDirector):
     def _press(self, st, now):
         """The button as the game would have shown it: the last seconds of telemetry are rewritten with its onset."""
         from .moments import _presence
-        from .states import state_of
+        from .song_roles import state_of
         t0 = self.gs.press(st, now)
         for q in self.rows:
             if q["t"] >= t0:
@@ -286,10 +273,11 @@ class TableDirector(NetDirector):
                          eta5=p["eta_5"], kills=p["kills_5s"], inten=p["player_attack_intensity"], tens=p["tension"],
                          combat=s["music_combat"])
         self._want = None if st == self._settled else {"st": st, "up": RANK[st] > RANK[self._settled], "tries": 0, "last": -1e9}
-        self._off = None
+        if self._want is not None:
+            self._unloop()
 
     def _hurry(self, now) -> bool:
-        """A press is waiting: decide now. True = the net had its tries, the StateDirector should answer."""
+        """A press is waiting: decide now. True = the net had its tries and found nothing."""
         w = self._want
         if now < self._busy_until:
             if self._sched:                                   # a stem move: every channel back on the next bar
@@ -306,19 +294,25 @@ class TableDirector(NetDirector):
             w["last"], self._last_dec = now, -1e9
         return False
 
-    def _drift(self, now, position):
-        """The song ran on into a part that doesn't fit the button (a drop under Calm): that has to change too."""
-        st = self.gs.state
-        if self._want is not None or st not in NEAR or now < self._busy_until or now - self._last_move < 8.0:
-            self._off = None
+    # ── the part it landed on loops until the next press ──
+    def _hold(self, now, position):
+        if now < self._busy_until or not hasattr(self.player, "set_loop") or not self.rows:
             return
-        if self._part(self.rows[-1]["key"] if self.rows else None, position) in NEAR[st]:
-            self._off = None
-        elif self._off is None:
-            self._off = now
-        elif now - self._off >= DRIFT_S:
-            self._off = None
-            self._want = {"st": st, "up": False, "tries": 0, "last": -1e9}
+        key = self.rows[-1]["key"]
+        from .nn import gpu_routes as GR
+        st = GR.struct().get(key)
+        p = GR.part_at(st, position) if st else None
+        if p is None:
+            return
+        if self._looped is not None and self._looped[0] == key and self._looped[1] <= position + 0.05 < self._looped[2]:
+            return                                            # looping it already
+        self.player.set_loop((float(p[0]), float(p[1])))
+        self._looped = (key, float(p[0]), float(p[1]))
+
+    def _unloop(self):
+        if self._looped is not None and hasattr(self.player, "set_loop"):
+            self.player.set_loop(None)
+        self._looped = None
 
     def _warm_song(self):
         """The stems of the song playing, read before the first blend needs them."""
@@ -344,20 +338,21 @@ class TableDirector(NetDirector):
         return tr
 
     def _decide(self, now, position, stems_only=False):
+        w = self._want
+        if w is None:                                         # only a press (or "next song") moves it
+            return None
         if self._net is None:
             self._load()
-        w = self._want
         cue = super()._decide(now, position, stems_only)
         if cue is not None:
             cur = self.player.now_playing()
             self._changing = cur is None or cue.track.path != cur.path
-            self._off = None
-            if w is not None and w is self._want:
+            if w is self._want:
                 self._want = None
                 if w.get("skip") and (self.said or {}).get("say"):
                     self.said["say"]["why"] = "You asked for another song."
             self._settled = self.gs.state
-        elif w is not None and w is self._want and not stems_only:
+        elif w is self._want and not stems_only:
             w["tries"] += 1
         return cue
 
@@ -413,46 +408,6 @@ class TableDirector(NetDirector):
                     return (q if (q & ~change).any() or st == "boss" and q.any() else k), True
         return real & False, True
 
-    # ── the StateDirector's turn ──
-    def _rejoin(self):
-        """It hasn't been asked since the net took over: what is playing, since when, and no old waits."""
-        L = self.inner.legacy
-        L.track, L.song_since = self.player.now_playing() or L.track, self._song[1]
-        self.inner._busy_until = self.inner._hold_until = self.inner._hold_strong_until = 0.0
-        self.inner._lead = None
-
-    def _inner_answer(self, intent, now, position):
-        w, self._want = self._want, None
-        self._settled = self.gs.state
-        self._rejoin()
-        if w.get("skip"):
-            self.inner.state = None                           # else a fight keeps its song, whatever was asked
-            self.inner.skip()
-        try:
-            cue = self.inner.tick(intent, now, position)
-        except Exception:
-            print("state director:\n" + traceback.format_exc(limit=3), flush=True)
-            return None
-        if cue is None or cue.action != "play":
-            return cue
-        cur = self.player.now_playing()
-        self._changing = cur is None or cue.track.path != cur.path
-        beat = cue.track._period()
-        if cur is not None and self._changing and (cue.route or {}).get("style", "punch") in ("punch", "echo", "game"):
-            cue.route = {"style": "xfade2", "dur": 8 * beat + 0.05, "lead": False, "fallback": "blend"}   # songs always blend
-            cue.style = "blend"
-        self._last_move = now
-        self._busy_until = now + cue.delay + float((cue.route or {}).get("dur") or 8 * beat) + 1.0
-        return cue
-
-    def _hand_back(self):
-        w, self._want = self._want, None
-        super()._hand_back()
-        self._rejoin()
-        if w is not None and w.get("skip"):
-            self.inner.state = None
-            self.inner.skip()
-
     def _release(self):
         had = self._net is not None
         super()._release()
@@ -465,20 +420,37 @@ class TableDirector(NetDirector):
                 pass
 
 
+WHY = None                                           # why the last make() gave no director (the page shows it)
+
+
 def make(lib, ratings, player):
-    """The net's director when it can run here (net installed, a CUDA card, not switched off), else None."""
+    """The net's director when it can run here (net installed, a graphics card it can use, not switched off), else None
+    (WHY says why: standalone mode then stays off, as the game does)."""
+    global WHY
     try:
         from . import playlists
         from .app import net_on, net_switches
-        if not net_on(playlists._load()):            # the game's own rule: the setting, the net, a card that can run it
+        why = net_on(playlists._load())              # the game's own rule: the setting, the net, a card that can run it
+        from .app import on_cpu_instead
+        cpu = why if on_cpu_instead(why) else None   # 2026-12-20: no usable card - the processor, if fast enough
+        if why is not None and cpu is None:
+            WHY = why
             return None
         net_switches()                               # the rules the net was trained with: before anything of it is imported
+        from .nn import gpu as _gpu
+        _gpu.live()                                  # (the processor may stand in for the card, as in the game)
         import conductor as _pkg
         _pkg.LIVE_APP = True
-        import torch
-        if not torch.cuda.is_available():
-            return None
-        return TableDirector(lib, ratings=ratings, player=player)
+        d = TableDirector(lib, ratings=ratings, player=player)
+        if cpu is not None:
+            from .app import cpu_start
+            slow = cpu_start(d, cpu)
+            if slow:
+                WHY = slow
+                return None
+        WHY = None
+        return d
     except Exception as e:
-        print("Conductor net unavailable, the state director plays:", e, flush=True)
+        WHY = f"the Conductor net could not start ({e})"
+        print("Conductor net unavailable:", e, flush=True)
         return None

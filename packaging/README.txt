@@ -27,17 +27,15 @@ ADD MUSIC
   Or put your own songs in a new folder in mods\conductor\data\playlists\ and pick it in the
   Playlist list (marked not processed until you do). Paste a Spotify playlist link
   and press Enter. Conductor downloads it (spotDL, into mods\conductor\data\playlists\), gets
-  every song ready (beats, sections, stems - this is the slow part) and switches to it when
+  every song ready (beats, sections, instruments - this is the slow part) and switches to it when
   done. Re-adding the same link later only fetches new songs.
 
 REQUIREMENTS
-  - Windows 10/11, 64-bit
-  - NVIDIA GPU (GTX 16 series, RTX 20 series or newer) to process new songs in reasonable time.
-    AMD works too: on Windows songs are processed on the CPU (several minutes each), on Linux an
-    RX 7000/9000 does it. The neural net needs NVIDIA.
-    Playing songs that are already processed works on any PC.
-  - For the neural net that chooses the music in missions: such a card with 8 GB or more. It switches
-    itself on; on any other PC simpler built-in rules play.
+  - Windows 10/11, 64-bit (or Linux with Steam + Proton, see below)
+  - A graphics card with 8 GB of memory or more: NVIDIA (GTX 16 series, RTX 20 series or newer),
+    or AMD Radeon RX 7000/9000 on Linux (untested). Conductor's neural net chooses all the music
+    and runs on it. On any other PC Conductor stays off and the game's own music plays.
+    AMD on Windows is not supported.
   - ~6 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
   - Internet for the first start and for adding playlists
 
@@ -50,7 +48,8 @@ LINUX (Steam + Proton)
      Already have launch options? Keep them first and put Conductor's part AT THE END, not at the start:
        <your options> "<path>/launch.sh" %command%
   5. Start the game. The first start downloads Python + PyTorch for your graphics card:
-     NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm) ~4 GB, otherwise CPU-only ~1 GB.
+     NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm, untested) ~4 GB, otherwise CPU-only ~1 GB
+     (CPU-only is too slow for Conductor's net: it stays off).
   The launch script starts Darktide directly (skipping Fatshark's launcher): with mods on, the
   launcher's empty window otherwise covers the game in Steam Big Picture / gamescope (black screen
   while the game runs). Set CONDUCTOR_KEEP_LAUNCHER=1 in the launch options to keep the launcher.

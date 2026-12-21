@@ -142,7 +142,7 @@ def _has_mel(key: str) -> bool:
 def _find_hooks(tr) -> None:
     """In a worker process: the song's hooks (hooks.find caches them)."""
     try:
-        from ..tune import _low_priority
+        from ..train_libs import _low_priority
         _low_priority()
         from .. import hooks
         hooks.find(tr)
@@ -182,9 +182,9 @@ def _plan(folder: str) -> list[dict]:
         if not d.get("ml"):
             j["why"] = "not analysed"
         elif float(d.get("duration") or 0) < MIN_S:
-            j["why"] = "too short, the state director plays it"
+            j["why"] = "too short: the net leaves it out"
         elif j["mel"] and len(d.get("downbeats") or []) < 16:
-            j["why"] = "no steady beat, the state director plays it"
+            j["why"] = "no steady beat: the net leaves it out"
         elif j["mel"] and not os.path.exists(os.path.join(CACHE, "stems", k + "_rhythm.flac")):
             j["why"] = "no stems"
         jobs.append(j)
@@ -195,23 +195,24 @@ def _mel_and_profile(key: str, mel, want_mel: bool):
     """-> (magnitudes or None when they exist, their json, profile)."""
     import torch
     from . import conductor_net as CN, seam
+    from .gpu import device
     m, info = seam.song_mel(key, mel) if want_mel else (np.load(os.path.join(MEL_DIR, key + ".npy")), None)
     with torch.no_grad():
-        pf = CN.song_profile(torch.from_numpy(m).cuda().float())
+        pf = CN.song_profile(torch.from_numpy(m).to(device()).float())
     return (m if want_mel else None), info, pf
 
 
 def prep(folder: str) -> dict:
     """Make whatever the folder's songs are missing. Prints ingest's progress lines."""
-    from ..tune import _low_priority
+    from ..train_libs import _low_priority
     _low_priority()
     jobs = _plan(folder)
     if not jobs:
         return {"songs": 0, "failed": 0}
-    import torch
-    if not torch.cuda.is_available():                       # the net itself only runs on the card
-        print("[1/1] FAIL no CUDA graphics card: the Conductor net can't run here, the state director plays", flush=True)
-        return {"songs": 0, "failed": len(jobs)}
+    from .gpu import live
+    live()                                                  # (song processing is for playing: the processor may do it)
+    import torch                                            # 2026-12-20: on the graphics card, else the processor (gpu.device):
+                                                            # the net can play on the processor too (net_director)
     n, k, made, failed, changed = len(jobs), 0, 0, 0, False
     for j in jobs:
         if j["why"]:
@@ -234,7 +235,8 @@ def prep(folder: str) -> dict:
                     backfill_drums(undrummed)
             except Exception as e:
                 print(f"drum stems: {e!r}"[:200], file=sys.stderr, flush=True)
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         tracks = {cache_key(t.path): t for t in _library(folder).tracks} if any(j["struct"] for j in todo) else {}
         find = [j["key"] for j in todo if j["new"] and j["key"] in tracks
                 and not os.path.exists(os.path.join(hooks.CACHE, j["key"] + ".json"))]

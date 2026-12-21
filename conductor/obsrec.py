@@ -19,6 +19,7 @@ import threading
 import time
 
 GAME_SOURCE = "Conductor: game audio"
+MUSIC_SOURCE = "Darktide + Conductor"   # 2026-12-15 user: record the game WITH the music (config "obs_with_music")
 STOP_AFTER_S = 20.0           # out of the mission this long -> stop (cinematics/loading blips don't)
 
 
@@ -39,6 +40,9 @@ def _obs_settings(cfg: dict):
 class MissionRecorder:
     def __init__(self, cfg: dict, log_dir: str, game_exe: str = "Darktide.exe"):
         self.cfg, self.game_exe = cfg, game_exe
+        # with music: the app stays in Darktide's process tree, so one capture of Darktide.exe has both (no double capture)
+        self.with_music = bool(cfg.get("obs_with_music"))
+        self.src = MUSIC_SOURCE if self.with_music else GAME_SOURCE
         self.log_path = os.path.join(log_dir, "obs.jsonl")
         os.makedirs(log_dir, exist_ok=True)
         self.recording = False
@@ -124,7 +128,7 @@ class MissionRecorder:
         cl = self._client()
         if cl.get_record_status().output_active:
             st = self._load_state()
-            if st and not cl.get_input_mute(GAME_SOURCE).input_muted:      # ours, from before an app restart
+            if st and not cl.get_input_mute(self.src).input_muted:         # ours, from before an app restart
                 self.muted_before, self.started = st["muted_before"], st["start"]
                 print("♪ obs: carrying on with the recording started before the restart", flush=True)
             else:
@@ -133,19 +137,19 @@ class MissionRecorder:
             return
         scene = cl.get_current_program_scene().current_program_scene_name
         names = {i["inputName"]: i["inputKind"] for i in cl.get_input_list().inputs}
-        if GAME_SOURCE not in names:
-            cl.create_input(scene, GAME_SOURCE, "wasapi_process_output_capture",
+        if self.src not in names:
+            cl.create_input(scene, self.src, "wasapi_process_output_capture",
                             {"window": f"Darktide::{self.game_exe}", "priority": 2}, True)
         self.muted_before = {}
-        for n, k in names.items():
-            if n != GAME_SOURCE and k in ("wasapi_output_capture", "wasapi_input_capture"):
+        for n, k in names.items():                       # everything else that hears the music would double it
+            if n != self.src and k in ("wasapi_output_capture", "wasapi_input_capture", "wasapi_process_output_capture"):
                 self.muted_before[n] = cl.get_input_mute(n).input_muted
                 cl.set_input_mute(n, True)
-        cl.set_input_mute(GAME_SOURCE, False)
+        cl.set_input_mute(self.src, False)
         cl.start_record()
         self.started = time.time()
         self._save_state()
-        print("♪ obs: recording the mission (game audio only)", flush=True)
+        print("♪ obs: recording the mission" + (" (game + music)" if self.with_music else " (game audio only)"), flush=True)
 
     def _stop(self):
         if self.started is None:
@@ -155,7 +159,8 @@ class MissionRecorder:
         if cl.get_record_status().output_active:
             path = cl.stop_record().output_path
         end = time.time()
-        cl.set_input_mute(GAME_SOURCE, True)
+        if not self.with_music:
+            cl.set_input_mute(self.src, True)
         for n, was in self.muted_before.items():
             try:
                 cl.set_input_mute(n, was)
@@ -164,7 +169,7 @@ class MissionRecorder:
         off = getattr(self, "_off", None)          # game clock at frame 0 (tick); None = no events seen
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"file": path, "start": round(self.started, 3), "end": round(end, 3),
-                                "audio": "game only",
+                                "audio": "game + music" if self.with_music else "game only",
                                 "vt0": None if off is None else round(self.started - off, 2)}) + "\n")
         self._off = None
         self._save_state(clear=True)

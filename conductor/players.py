@@ -15,7 +15,7 @@ from collections import OrderedDict
 import os
 import numpy as np
 
-from .director import Cue
+from .cue import Cue
 
 
 class Player:
@@ -124,7 +124,29 @@ class _Deck:
             setattr(self, "_ease_" + name, (a, b, n, k))
         return v.astype(np.float32)
 
-    def render(self, frames: int) -> np.ndarray:
+    def _lane(self, chunk, lane, gm, gl, gd):
+        """Moment accents: what the net rides (gm melody, gl drums + bass, gd drums) held under the lane's caps and over
+        its floors. Computed as the difference, so a song without a moment sounds exactly as before."""
+        n = len(chunk)
+        full, r = self.data[self.pos - n:self.pos], self.rhythm[self.pos - n:self.pos]
+        if len(full) < n or len(r) < n:
+            return chunk
+        M = np.broadcast_to(np.asarray(gm, np.float32).reshape(-1), (n,))
+        L = np.broadcast_to(np.asarray(gl, np.float32).reshape(-1), (n,))
+        D = np.broadcast_to(np.asarray(gd, np.float32).reshape(-1), (n,))
+        R = 1.0 - M * (1.0 - L)
+        M2 = np.maximum(lane[3], np.minimum(lane[0], M))
+        R2 = np.maximum(lane[4], np.minimum(lane[1], R))
+        out = chunk + (M2 - M)[:, None] * (full - r) + (R2 - R)[:, None] * r
+        if self.drums is not None:
+            dd = self.drums[self.pos - n:self.pos]
+            if len(dd) == n:
+                D2 = np.maximum(lane[5], np.minimum(lane[2], D))
+                out -= ((1.0 - D2) * R2 - (1.0 - D) * R)[:, None] * dd
+        return out.astype(np.float32)
+
+    def render(self, frames: int, lane=None) -> np.ndarray:
+        gm = gl = gd = 1.0
         chunk = self.data[self.pos:self.pos + frames]
         self.pos += frames
         if len(chunk) < frames:
@@ -147,6 +169,7 @@ class _Deck:
             if len(r) < frames:
                 r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
             chunk = chunk - (1.0 - g) * r
+            gl = g
         mt = self.mel_target
         if self.rhythm is not None and not self.built and (self.mel != mt or self.mel < 1.0):
             ev = self._eased("mel", frames)
@@ -161,6 +184,7 @@ class _Deck:
             if len(r) < frames:
                 r = np.vstack([r, np.zeros((frames - len(r), 2), dtype=np.float32)])
             chunk = r + g * (chunk - r)                 # drums + bass carry on, the rest is ducked
+            gm = g
         dt = getattr(self, "dr_target", 1.0)
         if self.drums is not None and not self.built and (self.dr != dt or self.dr < 1.0):
             ev = self._eased("dr", frames)
@@ -176,6 +200,9 @@ class _Deck:
                 dd = np.vstack([dd, np.zeros((frames - len(dd), 2), dtype=np.float32)])
             coef = 1.0 - self.mel * (1.0 - self.layer) if self.rhythm is not None else 1.0
             chunk = chunk - (1.0 - g) * coef * dd           # the drums leave; bass and melody carry on
+            gd = g
+        if lane is not None and self.rhythm is not None and not self.built and not self.tail:
+            chunk = self._lane(chunk, lane, gm, gl, gd)
         direction = 1.0 if self.target > self.gain else -1.0
         ramp = self.gain + direction * self.step * np.arange(1, frames + 1, dtype=np.float32)
         ramp = np.clip(ramp, min(self.gain, self.target), max(self.gain, self.target))
@@ -281,7 +308,7 @@ class LocalPlayer(Player):
                 print("action log unavailable:", e, flush=True)
         self._lock = threading.RLock()     # RLock: logged setters may be called while the lock is already held
         self._volume = volume
-        self._act("init", volume=volume, sr=self.SR, cache_size=cache_size)
+        self._act("init", volume=volume, sr=self.SR, cache_size=cache_size, stem_level=1)
         self._decks: list[_Deck] = []
         self._current: _Deck | None = None
         self._rest_release = None
@@ -381,7 +408,7 @@ class LocalPlayer(Player):
     def preload(self, path: str) -> None:
         threading.Thread(target=self._decode, args=(path,), daemon=True).start()
 
-    def _render(self, frames: int) -> np.ndarray:
+    def _render(self, frames: int, lane=None) -> np.ndarray:
         """Mix all decks, splitting the block exactly at a loop seam so it lands sample-accurately."""
         mix = np.zeros((frames, 2), dtype=np.float32)
         done = 0
@@ -403,7 +430,7 @@ class LocalPlayer(Player):
                     continue
                 n = min(n, until)
             for d in self._decks:
-                mix[done:done + n] += d.render(n)
+                mix[done:done + n] += d.render(n, None if lane is None else lane[:, done:done + n])
             done += n
         self._decks = [d for d in self._decks if not d.finished or d is self._current]
         return mix
@@ -500,7 +527,7 @@ class LocalPlayer(Player):
             self.trim_time = max(0.01, seconds)
 
     # ── stingers: one-shots over the music (game events), with the music ducked underneath ──
-    def stinger(self, path: str, duck: float = 0.9, gain: float = 1.0) -> bool:
+    def stinger(self, path: str, duck: float = 0.9, gain: float = 1.0, bar: bool = False) -> bool:
         try:
             import soundfile as sf
             data, sr = sf.read(path, dtype="float32", always_2d=True)
@@ -510,11 +537,13 @@ class LocalPlayer(Player):
         if sr != self.SR or data.shape[1] < 2:
             data = np.repeat(data[:, :1], 2, axis=1) if data.shape[1] < 2 else data
         with self._lock:
-            self._act("stinger", path=path, duck=duck, gain=gain)
+            self._act("stinger", path=path, duck=duck, gain=gain, **({"bar": True} if bar else {}))
             wait = 0
             cur = self._current
             if cur is not None and cur.track is not None:      # land on the music's next beat
                 nb = cur.track.beat_after(cur.pos / self.SR + 0.03)
+                if bar:                                        # 2026-12-13 user: big hits land on the bar line
+                    nb = next((x for x in cur.track.downbeats or [] if cur.pos / self.SR + 0.18 <= x < cur.pos / self.SR + 8), nb)
                 wait = max(0, int((nb - cur.pos / self.SR) * self.SR))
             self._oneshots = getattr(self, "_oneshots", []) + [[data * gain, -wait]]
             self._duck = getattr(self, "_duck", 1.0)
@@ -542,6 +571,132 @@ class LocalPlayer(Player):
                 sh[1] = pos + frames
             self._oneshots = [sh for sh in shots if sh[1] < len(sh[0])]
         return music
+
+    # ── moment accents (reflex.py): parts of the song laid over it, and a lane of stem caps / floors on top of what the
+    #    net rides, so the two never fight. Everything is in output frames, fixed when asked: sample-exact and rebuildable.
+    LANE_OPEN = (1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)   # caps melody / drums + bass / drums, floors the same, whole music
+
+    def _part(self, path: str):
+        c = self.__dict__.setdefault("_parts", OrderedDict())
+        if path not in c:
+            import soundfile as sf
+            d = sf.read(path, dtype="float32", always_2d=True)[0]
+            c[path] = np.repeat(d[:, :1], 2, axis=1) if d.shape[1] < 2 else d[:, :2]
+            while len(c) > 64:
+                c.popitem(last=False)
+        return c[path]
+
+    def accent(self, shots=(), pts=(), cut: bool = False) -> None:
+        """shots [(wav, output frame it starts on, seconds into the wav, gain)], pts [(output frame, lane values, seconds)].
+        New points replace the ones still waiting; cut=True also fades what is still sounding when the first one lands."""
+        # 2026-12-18 user: a crash hit has to carry what the song is doing - drums / bass / melody turned down in the
+        # song are turned down in the hit too. A crash cut with its pieces (accents.build_crashes: <name>_f/_r/_d.wav)
+        # is mixed block by block with the playing deck's own levels (_mix_accents), as _Deck.render mixes the song.
+        def piece(p):
+            b = p[:-4]
+            if not p.endswith(".wav") or "_crash" not in os.path.basename(p) or not all(os.path.exists(f"{b}_{x}.wav") for x in "frd"):
+                return None
+            return tuple(self._part(f"{b}_{x}.wav") for x in "frd")
+        loaded = [(self._part(p), int(f), int(skip * self.SR), float(g), piece(p)) for p, f, skip, g in shots]
+        cur = self._current
+        dr = self._drums_for(cur.track) if cur is not None and any(min(v[2], 1 - v[5]) < 1 for _, v, _ in pts) else None
+        with self._lock:
+            self._act("accent", shots=[list(s) for s in shots], pts=[[int(f), list(v), s] for f, v, s in pts], cut=cut)
+            if cur is not None and cur.drums is None and dr is not None and len(dr) >= len(cur.data) - self.SR:
+                cur.drums = dr
+            acc = self.__dict__.setdefault("_accents", [])
+            if cut:
+                at = max(self._frames, min([f for _, f, _, _, _ in loaded] + [int(f) for f, _, _ in pts] + [1 << 62]))
+                for a in acc:
+                    a[3] = min(a[3], at)
+            acc += [[d[sk:] * g, f, sk > 0, 1 << 62] + ([tuple(x[sk:] * g for x in pc)] if pc is not None else [])
+                    for d, f, sk, g, pc in loaded]
+            if pts:
+                self._lane_pts = sorted((int(f), tuple(v), float(s)) for f, v, s in pts)
+
+    def _lane_block(self, frames: int):
+        """Lock held: the lane over this block, (7, frames), or None when it's open and nothing waits."""
+        pts = getattr(self, "_lane_pts", None)
+        st = getattr(self, "_lane_st", None)           # [value now, target, frames left]
+        if not pts and st is None:
+            return None
+        if st is None:
+            o = np.array(self.LANE_OPEN, np.float32)
+            st = self._lane_st = [o, o.copy(), 0]
+        out, k = np.empty((7, frames), np.float32), 0
+        while k < frames:
+            while pts and pts[0][0] <= self._frames + k:
+                _, v, s = pts.pop(0)
+                st[1], st[2] = np.array(v, np.float32), max(1, int(s * self.SR))
+            n = min(frames - k, (pts[0][0] - self._frames - k) if pts else frames)
+            m = min(n, st[2])
+            if m > 0:
+                x = np.arange(1, m + 1, dtype=np.float32) / st[2]
+                out[:, k:k + m] = st[0][:, None] + (st[1] - st[0])[:, None] * x
+                st[0], st[2] = out[:, k + m - 1].copy(), st[2] - m
+            if st[2] <= 0:
+                st[0] = st[1].copy()
+            if n > m:
+                out[:, k + m:k + n] = st[0][:, None]
+            k += n
+        if not pts and st[2] <= 0 and np.array_equal(st[0], np.array(self.LANE_OPEN, np.float32)):
+            self._lane_st = None
+        return out
+
+    def _mix_accents(self, frames: int, mix: np.ndarray) -> None:
+        acc = getattr(self, "_accents", None)
+        if not acc:
+            return
+        t0, fade, keep = self._frames, int(0.06 * self.SR), []
+        lv = None
+        for a in acc:
+            d, at, soft, end = a[:4]
+            lo, hi = max(t0, at), min(t0 + frames, at + len(d), end + fade)
+            if hi > lo:
+                x = d[lo - at:hi - at]
+                if len(a) > 4:                           # a crash in pieces: the song's own levels right now
+                    if lv is None:
+                        c = self._current
+                        on = c is not None and not c.built and c.rhythm is not None
+                        lv = (float(getattr(c, "mel", 1.0)) if on else 1.0, float(getattr(c, "layer", 1.0)) if on else 1.0,
+                              float(getattr(c, "dr", 1.0)) if on and getattr(c, "drums", None) is not None else 1.0)
+                    m_, l_, d_ = lv
+                    F, R, D = (p[lo - at:hi - at] for p in a[4])
+                    x = R + m_ * (F - (1.0 - l_) * R - R) - (1.0 - d_) * (1.0 - m_ * (1.0 - l_)) * D
+                    x = (0.95 * np.tanh(x / 0.95)).astype(np.float32)
+                if soft and lo - at < fade:              # taken from inside the part: no click
+                    x = x * np.minimum(1.0, np.arange(lo - at, hi - at) / fade, dtype=np.float32)[:, None]
+                if hi > end:
+                    x = x * np.clip(1.0 - (np.arange(lo, hi) - end) / fade, 0, 1).astype(np.float32)[:, None]
+                mix[lo - t0:hi - t0] += x
+            if t0 + frames < min(at + len(d), end + fade):
+                keep.append(a)
+        self._accents = keep
+
+    def clock(self) -> dict | None:
+        """For placing an accent: output frame now, the song and where it is, and when a waiting switch fires."""
+        with self._lock:
+            c = self._current
+            if c is None or c.track is None:
+                return None
+            return {"f": self._frames, "pos": c.pos / self.SR, "left": (len(c.data) - c.pos) / self.SR, "track": c.track, "built": bool(c.built), "data": c.data, "drums": c.drums, "rhythm": c.rhythm, "deck": id(c.track),
+                    "loop": (c.loop[0] / self.SR, (c.loop[1] - c.loop_xf) / self.SR, c.loop_xf / self.SR) if c.loop else None,
+                    "stems": c.rhythm is not None, "switches": getattr(self, "switches", 0), "switch": None if self._pending is None else (self._pending[2] - c.pos) / self.SR}
+
+    def left_over(self, seconds: float = 3.0):
+        """Loudness (dB against the full song there) of (drums + bass alone, everything else alone, all but the drums)
+        over the next seconds."""
+        c = self._current
+        if c is None or c.rhythm is None:
+            return None
+        s = slice(c.pos, c.pos + int(seconds * self.SR), 7)
+        d, r = c.data[s], c.rhythm[s]
+        n = min(len(d), len(r))
+        if n < 1000:
+            return None
+        db = lambda x: 10 * np.log10(float((x[:n] ** 2).mean()) + 1e-9)
+        q = c.drums[s] if c.drums is not None else None
+        return db(r) - db(d), db(d[:n] - r[:n]) - db(d), db(d[:n] - q[:n]) - db(d) if q is not None and len(q) >= n else None
 
     def _callback(self, outdata, frames, _time, _status):
         _c0 = time.perf_counter()
@@ -613,8 +768,12 @@ class LocalPlayer(Player):
         """One block of the final output (lock held). Everything that shapes the sound happens here, in one place,
         so the offline rebuild (reconstruct.py) runs exactly this code on exactly the logged actions."""
         self._run_levels(frames)
-        mix = self._render(frames)
+        lane = self._lane_block(frames)
+        mix = self._render(frames, lane)
+        if lane is not None:
+            mix = mix * lane[6][:, None]
         mix = self._mix_oneshots(frames, mix)
+        self._mix_accents(frames, mix)
         try:
             mix = self._apply_tone(mix)
             mix = self._apply_scoop(mix)
@@ -642,14 +801,16 @@ class LocalPlayer(Player):
         its stem levels, and whether it is a built join (the new song with the blend baked in up to built_end)."""
         with self._lock:
             out = []
+            ln = getattr(self, "_lane_st", None)
             for d in self._decks:
                 if d.finished and d is not self._current:
                     continue
                 tr = d.track
+                held = (lambda i, v: max(float(ln[0][i + 3]), min(float(ln[0][i]), v))) if ln and not d.built else lambda i, v: v
                 out.append({"path": getattr(tr, "path", None), "title": getattr(tr, "title", None),
                             "pos": round(d.pos / self.SR, 2), "gain": round(float(d.gain), 3),
-                            "target": round(float(d.target), 3), "mel": round(float(d.mel), 3),
-                            "layer": round(float(getattr(d, "layer", 1.0)), 3), "dr": round(float(getattr(d, "dr", 1.0)), 3),
+                            "target": round(float(d.target), 3), "mel": round(held(0, float(d.mel)), 3),
+                            "layer": round(held(1, float(getattr(d, "layer", 1.0))), 3), "dr": round(held(2, float(getattr(d, "dr", 1.0))), 3),
                             "plan": getattr(d, "plan", None) if d.built else None,
                             "built": bool(d.built), "tail": bool(d.tail), "cur": d is self._current,
                             "built_end": round(getattr(d, "built_end", 0) / self.SR, 2) if d.built else None,
@@ -706,6 +867,17 @@ class LocalPlayer(Player):
             return int((fi if fi else self.PUNCH_PRE) * self.SR)
         return 0
 
+    def _stem_level(self, path: str, stem: np.ndarray) -> np.ndarray:
+        """2026-12-13: the songs are level-matched when decoded, the stems were not: "drums out" left up to 45 % of them
+        and "drums + bass only" came out up to 5 dB too loud. The same gain for both (old action logs: as it was)."""
+        if getattr(self, "_raw_stems", False):
+            return stem
+        from . import routes
+        if path not in routes._GAIN:
+            self._decode(path)
+        stem *= routes._GAIN.get(path, 1.0)
+        return stem
+
     def _rhythm_for(self, track, load: bool = True):
         """drums+bass stem for vertical layering (cache/stems/<key>_rhythm.flac), if analysed.
         2026-11-29: this ran INSIDE the audio callback on
@@ -732,7 +904,7 @@ class LocalPlayer(Player):
             from .analysis import cache_key
             p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
                              cache_key(track.path) + "_rhythm.flac")
-            r = sf.read(p, dtype="float32", always_2d=True)[0] if os.path.exists(p) else None
+            r = self._stem_level(track.path, sf.read(p, dtype="float32", always_2d=True)[0]) if os.path.exists(p) else None
         except Exception:
             r = None
         self._cache[key] = r
@@ -763,7 +935,7 @@ class LocalPlayer(Player):
             from .analysis import cache_key
             p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
                              cache_key(track.path) + "_drums.flac")
-            r = sf.read(p, dtype="float32", always_2d=True)[0] if os.path.exists(p) else None
+            r = self._stem_level(track.path, sf.read(p, dtype="float32", always_2d=True)[0]) if os.path.exists(p) else None
         except Exception:
             r = None
         self._cache[key] = r

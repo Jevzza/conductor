@@ -44,12 +44,32 @@ svg text{fill:var(--muted);font-size:11px}
 .feed{font-family:Consolas,monospace;font-size:.76rem;color:var(--muted);max-height:190px;overflow:auto;white-space:pre-wrap}
 .feed div:first-child{color:var(--fg)}
 .tip{position:fixed;pointer-events:none;background:#0d0f12;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:.8rem;display:none;z-index:9}
+.plan{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+@media (max-width:980px){.plan{grid-template-columns:1fr}}
+.plan ol{list-style:none;margin:0;padding:0;display:grid;gap:6px;align-content:start}
+.plan li span{color:var(--muted);font-size:.82rem}
+.plan ol li{padding-left:24px;position:relative;color:var(--muted)}
+.plan ol li::before{content:"○";position:absolute;left:2px}
+.plan ol li.done::before{content:"✓";color:var(--good)}.plan ol li.active::before{content:"▶";color:var(--brass)}.plan ol li.failed::before{content:"✗";color:var(--bad)}
+.plan ol li.active,.plan ol li.failed{color:var(--fg);font-weight:600}.plan ol li span{font-weight:400}
+.plan ul{margin:2px 0 12px;padding-left:18px}
+.plan table{border-collapse:collapse;width:100%;max-width:420px}.plan td,.plan th{text-align:right;padding:4px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.plan td:first-child,.plan th:first-child{text-align:left;padding-left:0}.plan th{color:var(--muted);font-weight:400}
 </style>
 <main>
   <header class="w12" style="display:flex;flex-direction:column;gap:4px">
     <h1>Conductor net · self-training</h1>
     <div class="sub"><span class="pulse off" id="pulse"></span><span id="status">waiting for a training job…</span></div>
   </header>
+
+  <section class="card w12" id="plancard" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"><h2 id="plantitle" style="font-size:1.25rem"></h2><b id="planeta" style="color:var(--brass);font-size:1.15rem"></b></div>
+    <div class="plan">
+      <ol id="plansteps"></ol>
+      <div><div class="muted small">What's new in this one</div><ul id="plannew"></ul><div class="muted small" id="plantt"></div><table id="plantable"></table></div>
+    </div>
+    <div class="log" id="plangate" style="display:none"></div>
+  </section>
 
   <section class="card w12">
     <div class="pipe" id="pipe"></div>
@@ -298,6 +318,25 @@ async function poll() {
 }
 poll();
 
+async function planPoll() {                    // the run as a whole, in plain words (nn/plan.json, when something writes it)
+  try {
+    const r = await fetch('nn/plan.json?' + Date.now(), {cache: 'no-store'});
+    if (r.ok) {
+      const d = await r.json(), old = Date.now() / 1000 - d.t, esc = x => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      $('plancard').style.display = old > 43200 ? 'none' : '';
+      $('plantitle').textContent = d.title + (d.state === 'done' ? ': finished' : d.state === 'failed' ? ': stopped on an error' : ': training');
+      $('planeta').textContent = d.state === 'running' ? (old > 60 ? `no update for ${fmt(old)}` : `ready about ${d.eta[0]}–${d.eta[1]}`) : '';
+      $('plansteps').innerHTML = d.steps.map(x => `<li class="${esc(x.state)}">${esc(x.name)}${x.note ? `<br><span>${esc(x.note)}</span>` : ''}</li>`).join('');
+      $('plannew').innerHTML = d.new.map(x => `<li>${esc(x)}</li>`).join('');
+      $('plantt').textContent = d.table.title;
+      $('plantable').innerHTML = `<tr>${d.table.head.map(x => `<th>${esc(x)}</th>`).join('')}</tr>` + d.table.rows.map(q => `<tr>${q.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`).join('');
+      $('plangate').style.display = d.gate ? '' : 'none'; $('plangate').textContent = d.gate || '';
+    }
+  } catch (e) { }
+  setTimeout(planPoll, 3000);
+}
+planPoll();
+
 async function sysPoll() {
   try {
     const r = await fetch('nn/sys.json?' + Date.now(), {cache: 'no-store'});
@@ -312,8 +351,8 @@ async function sysPoll() {
         (pr && pr.total ? ` · ${pr.done.toLocaleString()}/${pr.total.toLocaleString()} ${pr.unit || ''}` + (pr.eta_s != null ? ` · ~${fmt(pr.eta_s)} left` : '') : '') +
         (d.job_reported_s_ago != null ? ` · job last reported ${fmt(d.job_reported_s_ago)} ago` : '') +
         (d.feed && d.feed.length ? ` · ${d.feed[0]}` : '');
-      const e = d.eta;
-      $('syseta').textContent = e ? `Done ~${e.at} (in ${fmt(e.total_s)}) · likely ${e.range[0]}–${e.range[1]} · ${e.conf}` : (j ? 'ETA – (no phase yet)' : 'no job running');
+      const planned = $('plancard').style.display !== 'none', e = planned ? null : d.eta;   // one finish time on the page
+      $('syseta').textContent = e ? `Done ~${e.at} (in ${fmt(e.total_s)}) · likely ${e.range[0]}–${e.range[1]} · ${e.conf}` : planned ? '' : (j ? 'ETA – (no phase yet)' : 'no job running');
       $('sysetarest').innerHTML = e ? '<br>' + e.lines.map(l => l.replace(/&/g, '&amp;').replace(/</g, '&lt;')).join('<br>') : '';
       const rows = [
         ['RAM (system)', d.ram.used_gb / d.ram.total_gb, `${d.ram.used_gb} / ${d.ram.total_gb} GB`, '--steel'],

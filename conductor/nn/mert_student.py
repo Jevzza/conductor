@@ -1,4 +1,4 @@
-"""MERT student (plan stage R2, docs/self_training_plan.md). Training-only, never shipped.
+"""MERT student (plan stage R2, docs/ARCHITECTURE.md). Training-only, never shipped.
 
 The judge hears more with MERT (5-fold pairs 0.564 -> 0.600, "wrong song" tag AUC 0.69 -> 0.83), but MERT needs
 real audio, while self-play renders millions of candidates as spectrograms. So a small student learns to predict

@@ -68,14 +68,14 @@ def key_for(title_or_path: str) -> str | None:
 
 
 def song(key: str):
-    """(3, 80, T) magnitude spectrogram on the GPU, fp16, cached."""
+    """(3, 80, T) magnitude spectrogram on the live device (gpu.device()), fp16, cached."""
     import torch
     if key in _SONGS:
         _SONGS[key] = _SONGS.pop(key)             # most recently used goes last
     else:
         while len(_SONGS) >= MAX_SONGS:           # keep VRAM bounded (~5 MB a song); oldest out first
             _SONGS.pop(next(iter(_SONGS)))
-        _SONGS[key] = torch.from_numpy(np.load(os.path.join(MEL_DIR, key + ".npy"))).cuda()
+        _SONGS[key] = torch.from_numpy(np.load(os.path.join(MEL_DIR, key + ".npy"))).to(_gpu.device())
     return _SONGS[key]
 
 
@@ -103,7 +103,7 @@ def _centres():
         import torchaudio
         fb = torchaudio.functional.melscale_fbanks(1025, 0.0, SR / 2, N_MELS, SR)
         f = torch.linspace(0, SR / 2, 1025)
-        _C = ((fb * f[:, None]).sum(0) / fb.sum(0).clamp_min(1e-9)).cuda()
+        _C = ((fb * f[:, None]).sum(0) / fb.sum(0).clamp_min(1e-9)).to(_gpu.device())
     return _C
 
 
@@ -168,7 +168,8 @@ def render_batch(cands: list[list[dict]], dur: float, chunk: int = 128):
     offs = dict(zip(keys, np.cumsum([0] + lens[:-1]).tolist()))
     lens = dict(zip(keys, lens))
     F = int(dur * FPS) + 1
-    t = torch.arange(F, device="cuda", dtype=torch.float32) / FPS
+    dev = bank.device
+    t = torch.arange(F, device=dev, dtype=torch.float32) / FPS
     K = max([2] + [len(p) for c in cands for s in c for p in (s.get("gains") or {}).values()])
     outs = []
     # 2026-12-10 night: chunks are sized by their OWN segment count (B x S <= chunk x 4). One long generated plan
@@ -203,22 +204,22 @@ def render_batch(cands: list[list[dict]], dur: float, chunk: int = 128):
                         xs[b, si, k] = [p[0] for p in pts]
                         xs[b, si, k] += np.arange(K) * 1e-5             # strictly increasing for searchsorted
                         ys[b, si, k] = [p[1] for p in pts]
-        n = torch.from_numpy(num).cuda()
+        n = torch.from_numpy(num).to(dev)
         off, T, at, t0, t1, rate, fi, fo = [n[..., i:i + 1] for i in range(8)]           # (B, S, 1)
         pos = (at + (t - t0) * rate) * FPS                                               # (B, S, F)
         idx = pos.round()
-        live = (t >= t0 - fi) & (t < t1 + fo) & (idx >= 0) & (idx < T) & torch.from_numpy(valid).cuda()[..., None]
-        ep = torch.from_numpy(eqp).cuda()
+        live = (t >= t0 - fi) & (t < t1 + fo) & (idx >= 0) & (idx < T) & torch.from_numpy(valid).to(dev)[..., None]
+        ep = torch.from_numpy(eqp).to(dev)
         shape = lambda x: torch.where(ep > 0, torch.sin(x * (np.pi / 2)), x)              # equal-power or linear
         env = torch.where(fi > 0, shape(((t - (t0 - fi)) / fi.clamp_min(1e-6)).clamp(0, 1)), torch.ones_like(pos))
         env = env * torch.where(fo > 0, shape((((t1 + fo) - t) / fo.clamp_min(1e-6)).clamp(0, 1)), torch.ones_like(pos))
         env = env * live
-        g = _interp(t, torch.from_numpy(xs).cuda(), torch.from_numpy(ys).cuda())         # (B, S, 3, F)
+        g = _interp(t, torch.from_numpy(xs).to(dev), torch.from_numpy(ys).to(dev))         # (B, S, 3, F)
         w2 = (env[:, :, None] * g) ** 2                                                   # (B, S, 3, F)
         gi = (off + idx.clamp_min(0).minimum((T - 1).clamp_min(0))).long()   # padded segments have T=0                              # (B, S, F)
         mag = bank.index_select(0, gi.reshape(-1)).view(B, S, F, 3, N_MELS).float()      # (B, S, F, 3, 80)
         if band.any():                                                                   # frequency splits
-            bd = torch.from_numpy(band).cuda()
+            bd = torch.from_numpy(band).to(dev)
             c = _centres()
             keep = ((c >= bd[..., :1]) & (c < torch.where(bd[..., 1:] > 0, bd[..., 1:], torch.full_like(bd[..., 1:], 1e9)))
                     | (bd.sum(-1, keepdim=True) == 0)).float()                                 # (B, S, 80)
@@ -244,13 +245,13 @@ def features_batch(P, ticks: int):
     """P (B, F, 80) -> (B, ticks, 6): loudness, low, mid, high (dB, raw), flux, has-audio - the judge's 'heard' inputs."""
     import torch
     global _B
-    if _B is None:
-        _B = torch.stack([b.float() for b in _bands()]).cuda()                     # (3, 80)
+    if _B is None or _B.device != P.device:
+        _B = torch.stack([b.float() for b in _bands()]).to(P.device)                     # (3, 80)
     per = int(round(TICK * FPS))
     B = P.shape[0]
     n = min(ticks, P.shape[1] // per)
     X = P[:, :n * per].reshape(B, n, per, N_MELS).mean(2)                            # (B, n, 80)
-    h = torch.zeros(B, ticks, 6, device="cuda")
+    h = torch.zeros(B, ticks, 6, device=P.device)
     db = lambda v: 10 * torch.log10(v + 1e-10)
     h[:, :n, 0] = db(X.sum(-1))
     h[:, :n, 1:4] = db(X @ _B.T / _B.sum(-1))

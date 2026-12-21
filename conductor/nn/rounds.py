@@ -1,0 +1,790 @@
+"""Self-training rounds (training fix 2026-12-19, plan phase D): the loop that makes the Conductor net train itself.
+
+One round k:
+  rollout     the parent net plays every training mission on the live path (rollout.py --strict, its own switch file,
+              the director's dice = k) -> r<k>/rollouts
+  train       conductor_net run with CONDUCTOR_ROUNDS=1: the decisions the parent took become the moments (the state it
+              had BEFORE deciding), older rounds' moments join thinned to the budget, the candidates are rendered on the
+              GPU with a fresh song seed, the teachers score them (package C's exam first: exit 3 = they fail), the net
+              learns from the parent, half of each batch from the newest round -> r<k>/conductor_net_<pass>_r<k>.pt
+  fit         teacher_target fit on the round's report (exit 4 = the net does not fit its teachers)
+  sidecar     preflight write + check: the round net's switch file from the frozen switches
+  scoreboard  package A's scoreboard on the held-out missions (live path, no audio)
+  decide      scoreboard compare against the best net so far: improved / flat / mixed / worse. Two rounds in a row
+              without "improved" stop the pass (stop on plateau); 5 rounds at most.
+One change per round: round 1 runs the plan's switches (pass 20's + phases B and C); a later round differs from the one
+before only by the one change queued with `change` (or not at all).
+Promotion (`report`): the best round's net against the installed net: the scoreboard's rule (better on fit and on
+silence with intervals apart, clearly worse on nothing), G1-G9 no worse on the live-path renders, and the paired gate as
+a guard (it blocks only when it says the old net is better). G10 is the user's ear. Nothing is installed.
+
+    python -m conductor.nn.rounds plan <pass> --parent NET [--seed-base 2200]      (switches = the CONDUCTOR_* of the call)
+    python -m conductor.nn.rounds change <pass> --name TEXT K=V ...
+    python -m conductor.nn.rounds preflight <pass>
+    python -m conductor.nn.rounds run <pass> [--rounds-tonight 2] [--max-rounds 5] [--until HH:MM] [--workers N]
+    python -m conductor.nn.rounds status <pass>
+    python -m conductor.nn.rounds report <pass>
+    python -m conductor.nn.rounds smoke [--parent NET] [--minutes 2]     (one short rollout + its moments; no training)
+Exit codes: 0 ok, 75 Darktide is running (stopped, resumable), 3 teacher exam failed, 4 net does not fit, 5 preflight,
+1 anything else. Everything is written under cache/nn/rounds/<pass>/ (nothing new in models/).
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.join(HERE, "cache", "nn", "rounds")
+P = "CONDUCTOR_"
+EXIT_GAME, EXIT_TEACHER, EXIT_FIT, EXIT_FLAGS = 75, 3, 4, 5
+MAX_ROUNDS, FLAT_STOP = 5, 2
+STEPS, COPIES = 4000, 4                                       # pass 20's steps and made-up copies (round 1 changes only B + C)
+PHASES = ("rollout", "train", "fit", "sidecar", "scoreboard", "decide")
+# never frozen into a pass: the driver sets these per round, or they would point training at the live files
+OWN = (P + "ROUNDS", P + "ROUND_DIR", P + "ROUND", P + "SONG_SEED", P + "INIT", P + "OUT_MODEL", P + "ROLLOUTS", P + "MODEL",
+       P + "RCACHE_ADOPT", P + "ROLLOUT_MIX")
+FEATURES = (P + "STATE_IN", P + "TGT_PREFLIGHT", P + "TGT_EXAM", P + "MARKS", P + "FB_REST_SPAN",
+            P + "JUDGE_REMAP", P + "JUDGE_RELIABILITY", P + "FB_GUESS_CHECK", P + "FB_ROUGH_CALM_DROP",
+            P + "INSERT_OVER_BLEND")   # preflight: must be "1"
+
+
+# ── small helpers ──────────────────────────────────────────────────────────────────────────────────────────
+def pdir(pass_: str) -> str:
+    return os.path.join(ROOT, pass_)
+
+
+def rdir(pass_: str, k: int) -> str:
+    return os.path.join(pdir(pass_), f"r{k}")
+
+
+def sha1(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def write_json(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=1, default=str)
+    os.replace(path + ".tmp", path)
+
+
+def load_state(pass_: str) -> dict:
+    return json.load(open(os.path.join(pdir(pass_), "state.json"), encoding="utf-8"))
+
+
+def save_state(st: dict) -> None:
+    write_json(os.path.join(pdir(st["pass"]), "state.json"), st)
+
+
+def log(st: dict, k, phase: str, event: str, **kv) -> None:
+    line = f"{datetime.datetime.now().isoformat(timespec='seconds')} {st['pass']} r{k} {phase} {event} " + \
+           " ".join(f"{a}={b}" for a, b in kv.items())
+    print(line, flush=True)
+    with open(os.path.join(pdir(st["pass"]), "log.txt"), "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def game_running() -> bool:
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=30).stdout
+        else:
+            out = subprocess.run(["pgrep", "-fil", "darktide"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return False
+    return "darktide" in out.lower()
+
+
+def clean_env(extra: dict | None = None) -> dict:
+    """The shell's environment without any CONDUCTOR_* switch, plus `extra`: a child never inherits a stray switch."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(P)}
+    env.update({k: str(v) for k, v in (extra or {}).items()})
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def frozen_env() -> dict:
+    return {k: v for k, v in os.environ.items() if k.startswith(P)}
+
+
+def kill_tree(pid: int) -> None:
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        for c in p.children(recursive=True):
+            c.kill()
+        p.kill()
+    except Exception:
+        pass
+
+
+class GameStarted(Exception):
+    pass
+
+
+def call(cmd: list, env: dict, logfile: str, watch_s: float = 20.0) -> int:
+    """Run one phase's process; every watch_s the game is looked for: if it runs, the process tree is killed (GameStarted)."""
+    os.makedirs(os.path.dirname(logfile), exist_ok=True)
+    with open(logfile, "a", encoding="utf-8") as fh:
+        fh.write(f"\n=== {datetime.datetime.now().isoformat(timespec='seconds')} {' '.join(cmd)}\n")
+        fh.flush()
+        pr = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        while True:
+            try:
+                return pr.wait(timeout=watch_s)
+            except subprocess.TimeoutExpired:
+                if game_running():
+                    kill_tree(pr.pid)
+                    pr.wait()
+                    raise GameStarted(" ".join(cmd[:4]))
+
+
+# ── decisions (pure: unit-tested) ──────────────────────────────────────────────────────────────────────────
+def verdict(rows: list) -> dict:
+    """One round's scoreboard against the best so far (scoreboard.pair_rows, a = best so far, b = this round): a measure
+    is better / worse only when the two 95 % intervals do not overlap."""
+    better = [r["measure"] for r in rows if r.get("separate_dir") == "b better"]
+    worse = [r["measure"] for r in rows if r.get("separate_dir") == "a better"]
+    v = "improved" if better and not worse else "worse" if worse and not better else "mixed" if better else "flat"
+    return {"verdict": v, "better on": better, "worse on": worse}
+
+
+def after_round(st: dict, k: int, v: str, net: dict) -> dict:
+    """Book-keeping after round k's verdict: best net, flat run, the next parent, whether the pass stops."""
+    if v == "improved":
+        st["best"], st["flat_run"] = k, 0
+    else:
+        st["flat_run"] = st.get("flat_run", 0) + 1
+    best_net = st["parent0"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"]
+    st["next_parent"] = best_net if v == "worse" else net
+    if st["flat_run"] >= FLAT_STOP:
+        st["status"], st["why"] = "finished", f"flat for {FLAT_STOP} rounds (stop on plateau)"
+    elif k >= st.get("max_rounds", MAX_ROUNDS):
+        st["status"], st["why"] = "finished", f"{k} rounds (the most a pass runs)"
+    return st
+
+
+def round_flags(st: dict, k: int) -> tuple:
+    """The switches of round k and its one change: round 1 = the plan's; later = the round before + at most one queued
+    change. Raises when the queue holds more than one."""
+    if k == 1:
+        return dict(st["flags"]), {"name": "phases B and C on pass 20's switches (the plan)", "env": {}}
+    prev = dict(st["rounds"][k - 2]["flags"])
+    q = st.get("queued") or []
+    if len(q) > 1:
+        raise SystemExit(f"rounds: {len(q)} changes queued for round {k}; one change per round")
+    if not q:
+        return prev, {"name": "none (same switches, new rollouts and song seed)", "env": {}}
+    ch = q[0]
+    bad = [n for n in ch["env"] if not n.startswith(P) or n in OWN]
+    if bad:
+        raise SystemExit(f"rounds: the change sets switches the driver owns: {bad}")
+    new = dict(prev)
+    for n, v in ch["env"].items():
+        if v == "":
+            new.pop(n, None)
+        else:
+            new[n] = v
+    return new, ch
+
+
+def flag_diff(a: dict, b: dict) -> dict:
+    return {n: [a.get(n), b.get(n)] for n in sorted(set(a) | set(b)) if a.get(n) != b.get(n)}
+
+
+def tick_rank(ok) -> int:
+    return 2 if ok is True else 0 if ok is False else 1
+
+
+def goals_no_worse(live_ticks: dict, cand_ticks: dict) -> list:
+    """G1-G9 ticks where the candidate is worse than the live net (tick > ? > cross). G10 is the user's ear: never here."""
+    out = []
+    for g, v in (cand_ticks.get("goals") or {}).items():
+        if g.startswith("G10"):
+            continue
+        lv = (live_ticks.get("goals") or {}).get(g, {}).get("ok")
+        if tick_rank(v.get("ok")) < tick_rank(lv):
+            out.append(g)
+    return out
+
+
+def promotion(score_pr: dict, gate: dict, goals_worse: list) -> dict:
+    """The plan's promotion rule on top of the scoreboard's own (scoreboard.promotion: better on fit and silence with
+    intervals apart, clearly worse on nothing); the gate only guards; G1-G9 no worse than the live net."""
+    why = []
+    if not score_pr.get("passes"):
+        why.append(f"scoreboard: better on {score_pr.get('better on') or 'nothing'}, clearly worse on "
+                   f"{score_pr.get('clearly worse on') or 'nothing'}")
+    if gate.get("blocks"):
+        why.append("the gate says the old net is better")
+    if goals_worse:
+        why.append(f"goals worse than the live net: {goals_worse}")
+    return {"offer": not why, "why not": why}
+
+
+# ── plan ───────────────────────────────────────────────────────────────────────────────────────────────────
+def _manifest(out: str) -> None:
+    """(child process, frozen switches) The missions training uses, each with its number as net_director.snippet counts
+    them, found by START TIME (training drops the hub stretches and numbers on, the snippet does not)."""
+    from .. import moments as M
+    from . import selftrain as ST
+    from .conductor_net import _hold_recordings
+    hold = _hold_recordings()
+    rows_by, spans = [], {}
+    for name, rows in ST.missions(None):
+        if not rows:
+            continue
+        if name not in spans:
+            path = os.path.join(HERE, "recordings", name)
+            spans[name] = [s for s in M._missions(M._events(path)) if s[1] - s[0] > 120]
+        t0, t1 = float(rows[0]["t"]), float(rows[-1]["t"])
+        # (both the replay's rows and the snippet's steps start 1 s before the stretch: moments.replay, net_director.snippet)
+        k = next((i for i, s in enumerate(spans[name]) if abs(float(s[0]) - 1.0 - t0) <= 0.5), None)
+        rows_by.append({"recording": name, "k": k, "t0": t0, "t1": t1, "n_rows": len(rows), "minutes": round((t1 - t0) / 60, 1),
+                        "role": "held" if name in hold else "train"})
+    bad = [r for r in rows_by if r["role"] == "train" and r["k"] is None]
+    write_json(out, {"missions": rows_by, "no snippet mission": bad, "hold": sorted(hold)})
+
+
+def plan(pass_: str, parent: str, seed_base: int = 2200) -> dict:
+    d = pdir(pass_)
+    if os.path.exists(os.path.join(d, "state.json")):
+        raise SystemExit(f"rounds: {pass_} is planned already ({d})")
+    env = frozen_env()
+    own = [n for n in env if n in OWN or n.startswith(P + "ROUND")]
+    if own:
+        raise SystemExit(f"rounds plan: these switches are the driver's own, unset them: {own}")
+    parent = os.path.abspath(parent)
+    if not os.path.exists(parent) or not os.path.exists(os.path.splitext(parent)[0] + ".env.json"):
+        raise SystemExit(f"rounds plan: the parent net or its switch file is missing: {parent}")
+    os.makedirs(d, exist_ok=True)
+    mf = os.path.join(d, "missions.json")
+    rc = subprocess.run([sys.executable, "-m", "conductor.nn.rounds", "_manifest", mf], cwd=HERE, env=clean_env(env))
+    if rc.returncode or not os.path.exists(mf):
+        raise SystemExit("rounds plan: the mission list could not be made")
+    man = json.load(open(mf, encoding="utf-8"))
+    if man["no snippet mission"]:
+        raise SystemExit(f"rounds plan: {len(man['no snippet mission'])} training missions have no live-path mission "
+                         f"with the same start: {man['no snippet mission'][:3]}")
+    st = {"pass": pass_, "created": datetime.datetime.now().isoformat(timespec="seconds"), "flags": env,
+          "parent0": {"path": parent, "sha1": sha1(parent)}, "seed_base": int(seed_base), "rounds": [], "best": None,
+          "flat_run": 0, "queued": [], "status": "planned", "max_rounds": MAX_ROUNDS,
+          "train missions": sum(r["role"] == "train" for r in man["missions"])}
+    save_state(st)
+    log(st, 0, "plan", "DONE", parent=os.path.basename(parent), train_missions=st["train missions"],
+        train_min=round(sum(r["minutes"] for r in man["missions"] if r["role"] == "train")),
+        flags=len(env))
+    return st
+
+
+def change(pass_: str, name: str, kv: list) -> dict:
+    st = load_state(pass_)
+    if st.get("queued"):
+        raise SystemExit(f"rounds: a change is queued already ({st['queued'][0]['name']}); one change per round")
+    env = {}
+    for x in kv:
+        n, _, v = x.partition("=")
+        env[n] = v
+    st["queued"] = [{"name": name, "env": env}]
+    round_flags(dict(st, rounds=st["rounds"] or [{"flags": st["flags"]}]), max(2, len(st["rounds"]) + 1))   # (checks it)
+    save_state(st)
+    log(st, len(st["rounds"]) + 1, "change", "DONE", name=repr(name), env=env)
+    return st
+
+
+# ── the phases ─────────────────────────────────────────────────────────────────────────────────────────────
+def _train_missions(st: dict) -> list:
+    man = json.load(open(os.path.join(pdir(st["pass"]), "missions.json"), encoding="utf-8"))
+    return [r for r in man["missions"] if r["role"] == "train"]
+
+
+def _rollout_ok(st: dict, k: int, rnd: dict) -> bool:
+    from . import rollout as RO
+    d = os.path.join(rdir(st["pass"], k), "rollouts")
+    rows = {}
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f.startswith("index") and f.endswith(".json"):
+            rows.update(json.load(open(os.path.join(d, f), encoding="utf-8")))
+    for r in _train_missions(st):
+        x = rows.get(os.path.basename(RO.path_of(d, r["recording"], r["k"])))
+        if not x or not x["complete"] or x["model_sha"] != rnd["parent"]["sha1"] or x["seed"] != k:
+            return False
+    return True
+
+
+def phase_rollout(st: dict, k: int, rnd: dict, workers: int) -> None:
+    d = os.path.join(rdir(st["pass"], k), "rollouts")
+    os.makedirs(d, exist_ok=True)
+    by = {}
+    for r in _train_missions(st):
+        by.setdefault(r["recording"], []).append([r["recording"], r["k"], r["t0"], r["t1"]])
+    recs = sorted(by, key=lambda n: -sum(x[3] - x[2] for x in by[n]))
+    parts = [[] for _ in range(max(1, workers))]
+    for n in recs:                                             # a recording's missions stay in order in one process
+        min(parts, key=lambda p: sum(x[3] - x[2] for x in p)).extend(by[n])
+    procs = []
+    for j, part in enumerate(p for p in parts if p):
+        mf = os.path.join(d, f"_missions_w{j}.json")
+        write_json(mf, part)
+        cmd = [sys.executable, "-u", "-m", "conductor.net_director", "rollout", rnd["parent"]["path"], "--out", d,
+               "--missions", mf, "--strict", "--worker", f"w{j}", "--seed", str(k)]
+        fh = open(os.path.join(d, f"rollout_w{j}.log"), "a", encoding="utf-8")
+        procs.append((subprocess.Popen(cmd, cwd=HERE, env=clean_env(), stdout=fh, stderr=subprocess.STDOUT), fh))
+    try:
+        while any(p.poll() is None for p, _ in procs):
+            time.sleep(20)
+            if game_running():
+                for p, _ in procs:
+                    kill_tree(p.pid)
+                raise GameStarted("rollout")
+    finally:
+        for p, fh in procs:
+            p.wait()
+            fh.close()
+    bad = [p.returncode for p, _ in procs if p.returncode]
+    if bad or not _rollout_ok(st, k, rnd):
+        raise RuntimeError(f"rollout: exit codes {bad}; complete: {_rollout_ok(st, k, rnd)} (see {d}/rollout_w*.log)")
+
+
+def train_env(st: dict, k: int, rnd: dict) -> dict:
+    rd = rdir(st["pass"], k)
+    return dict(rnd["flags"], CONDUCTOR_ROUNDS="1", CONDUCTOR_ROUND_DIR=rd, CONDUCTOR_ROUND=str(k),
+                CONDUCTOR_SONG_SEED=str(rnd["song_seed"]), CONDUCTOR_INIT=rnd["parent"]["path"],
+                CONDUCTOR_ROLLOUTS=os.path.join(rd, "rollouts"), CONDUCTOR_OUT_MODEL=os.path.join(rd, "last.pt"))
+
+
+def net_path(st: dict, k: int) -> str:
+    return os.path.join(rdir(st["pass"], k), f"conductor_net_{st['pass']}_r{k}.pt")
+
+
+def phase_train(st: dict, k: int, rnd: dict) -> None:
+    rd = rdir(st["pass"], k)
+    cmd = [sys.executable, "-u", "-m", "conductor.nn.conductor_net", "run", "all", "5", str(STEPS), str(COPIES), "2.0", "-", "1", "live"]
+    rc = call(cmd, clean_env(train_env(st, k, rnd)), os.path.join(rd, "train.log"))
+    if rc == EXIT_TEACHER:
+        raise Stop(EXIT_TEACHER, "teacher exam failed")
+    if rc:
+        raise RuntimeError(f"train: exit {rc} (see {rd}/train.log)")
+    nb = os.path.join(rd, "night_best.pt")
+    if not os.path.exists(nb):
+        raise RuntimeError("train: no night_best.pt in the round folder")
+    shutil.copyfile(nb, net_path(st, k))
+    rnd["net"] = {"path": net_path(st, k), "sha1": sha1(net_path(st, k))}
+
+
+def phase_fit(st: dict, k: int, rnd: dict) -> None:
+    rd = rdir(st["pass"], k)
+    rc = call([sys.executable, "-m", "conductor.nn.teacher_target", "fit", os.path.join(rd, "report.json")],
+              clean_env(rnd["flags"]), os.path.join(rd, "fit.log"))
+    if rc == EXIT_FIT:
+        raise Stop(EXIT_FIT, "net fit failed")
+    if rc:
+        raise RuntimeError(f"fit: exit {rc}")
+
+
+def phase_sidecar(st: dict, k: int, rnd: dict) -> None:
+    rd, net = rdir(st["pass"], k), net_path(st, k)
+    side = os.path.splitext(net)[0] + ".env.json"
+    env = clean_env(rnd["flags"])
+    for cmd in (["write", side], ["check", "--sidecar", side, "--model", net]):
+        rc = call([sys.executable, "-m", "conductor.nn.preflight"] + cmd, env, os.path.join(rd, "sidecar.log"))
+        if rc:
+            raise Stop(EXIT_FLAGS, f"switch file: preflight {cmd[0]} exit {rc} (see {rd}/sidecar.log)")
+    side_ = json.load(open(side, encoding="utf-8"))
+    if any(n.startswith(P + "ROUND") for n in side_):
+        raise Stop(EXIT_FLAGS, "switch file holds a ROUND switch")
+
+
+def board_of(model: str) -> str:
+    from . import scoreboard as SB
+    return SB.board_path(model)
+
+
+def scoreboard(st: dict, model: str, logfile: str) -> None:
+    if os.path.exists(board_of(model)):
+        return
+    rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "run", model, "--only", "held"], clean_env(), logfile)
+    if rc == EXIT_GAME:
+        raise GameStarted("scoreboard")
+    if rc or not os.path.exists(board_of(model)):
+        raise RuntimeError(f"scoreboard {os.path.basename(model)}: exit {rc} (see {logfile})")
+
+
+def compare_rows(a: str, b: str, logfile: str) -> dict:
+    from . import scoreboard as SB
+    ta, tb = SB.tag_of(a), SB.tag_of(b)
+    p = os.path.join(SB.root(), f"compare_{ta}_vs_{tb}.json")
+    if not os.path.exists(p):
+        rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "compare", a, b], clean_env(), logfile)
+        if rc == EXIT_GAME:
+            raise GameStarted("compare")
+        if rc or not os.path.exists(p):
+            raise RuntimeError(f"scoreboard compare: exit {rc} (see {logfile})")
+    return json.load(open(p, encoding="utf-8"))
+
+
+def phase_scoreboard(st: dict, k: int, rnd: dict) -> None:
+    lf = os.path.join(rdir(st["pass"], k), "scoreboard.log")
+    ref = st["parent0"]["path"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"]["path"]
+    scoreboard(st, ref, lf)                                   # (the first reference: the parent's board, once)
+    scoreboard(st, rnd["net"]["path"], lf)
+
+
+def phase_decide(st: dict, k: int, rnd: dict) -> None:
+    ref = st["parent0"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"]
+    cmp = compare_rows(ref["path"], rnd["net"]["path"], os.path.join(rdir(st["pass"], k), "scoreboard.log"))
+    v = verdict(cmp["pairs"])
+    rnd["verdict"] = dict(v, against=os.path.basename(ref["path"]))
+    after_round(st, k, v["verdict"], rnd["net"])
+    log(st, k, "decide", "ROUND", verdict=v["verdict"], better=",".join(v["better on"]) or "-",
+        worse=",".join(v["worse on"]) or "-", best=f"r{st['best']}" if st.get("best") else "parent", flat_run=st["flat_run"],
+        next="stop" if st["status"] == "finished" else f"r{k + 1}")
+
+
+class Stop(Exception):
+    def __init__(self, code: int, why: str):
+        super().__init__(why)
+        self.code, self.why = code, why
+
+
+def _proof_ok(st: dict, k: int, rnd: dict, ph: str) -> bool:
+    """A phase marked done counts only if what it made is still there and the same."""
+    if ph == "rollout":
+        return _rollout_ok(st, k, rnd)
+    if ph in ("train", "fit"):
+        return bool(rnd.get("net")) and os.path.exists(rnd["net"]["path"]) and sha1(rnd["net"]["path"]) == rnd["net"]["sha1"]
+    if ph == "sidecar":
+        return os.path.exists(os.path.splitext(net_path(st, k))[0] + ".env.json")
+    if ph == "scoreboard":
+        return bool(rnd.get("net")) and os.path.exists(board_of(rnd["net"]["path"]))
+    return ph == "decide" and "verdict" in rnd
+
+
+def _new_round(st: dict, k: int) -> dict:
+    flags, ch = round_flags(st, k)
+    parent = st["parent0"] if k == 1 else st["next_parent"]
+    if k > 1:
+        log(st, k, "plan", "CHANGE", name=repr(ch["name"]), diff=json.dumps(flag_diff(st["rounds"][k - 2]["flags"], flags)))
+        st["queued"] = []
+    return {"k": k, "parent": parent, "song_seed": st["seed_base"] + k, "director_seed": k, "change": ch, "flags": flags,
+            "phases": {}}
+
+
+def _lock(st: dict):
+    lp = os.path.join(pdir(st["pass"]), "lock")
+    if os.path.exists(lp):
+        try:
+            import psutil
+            if psutil.pid_exists(int(open(lp).read().strip() or 0)):
+                raise SystemExit(f"rounds: another driver runs this pass (pid in {lp})")
+        except ValueError:
+            pass
+    open(lp, "w").write(str(os.getpid()))
+    return lp
+
+
+def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until: str | None = None, workers: int | None = None) -> int:
+    st = load_state(pass_)
+    if st["status"] in ("finished", "teacher exam failed", "net fit failed"):
+        print(f"rounds: {pass_} is {st['status']}" + (f" ({st.get('why')})" if st.get("why") else ""))
+        return 0 if st["status"] == "finished" else {"teacher exam failed": EXIT_TEACHER, "net fit failed": EXIT_FIT}[st["status"]]
+    st["max_rounds"] = max_rounds
+    dl = None
+    if until:
+        h, m = map(int, until.split(":"))
+        now = datetime.datetime.now()
+        dl = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if dl <= now:
+            dl += datetime.timedelta(days=1)
+    if workers is None:
+        from .gpu import free_mb
+        workers = 2 if (free_mb() or 0) >= 9000 else 1
+    lp = _lock(st)
+    done_tonight = 0
+    try:
+        while st["status"] != "finished" and done_tonight < rounds_tonight:
+            if not st["rounds"] or "verdict" in st["rounds"][-1]:
+                k = len(st["rounds"]) + 1
+                if k > max_rounds:
+                    st["status"], st["why"] = "finished", f"{max_rounds} rounds"
+                    break
+                st["rounds"].append(_new_round(st, k))
+                save_state(st)
+            rnd = st["rounds"][-1]
+            k = rnd["k"]
+            st["status"] = "running"
+            for ph in PHASES:
+                rec = rnd["phases"].get(ph) or {}
+                if rec.get("status") == "done" and _proof_ok(st, k, rnd, ph):
+                    log(st, k, ph, "SKIP")
+                    continue
+                if game_running():
+                    raise GameStarted(ph)
+                last = rec.get("secs") or next((r["phases"].get(ph, {}).get("secs") for r in reversed(st["rounds"][:-1])
+                                                if r["phases"].get(ph, {}).get("secs")), 0)
+                if dl and datetime.datetime.now() + datetime.timedelta(seconds=last) > dl:
+                    st["status"] = "paused"
+                    log(st, k, ph, "STOP", why=f"would run past {until}")
+                    save_state(st)
+                    return 0
+                t0 = time.time()
+                rnd["phases"][ph] = {"status": "running", "t0": datetime.datetime.now().isoformat(timespec="seconds")}
+                save_state(st)
+                log(st, k, ph, "START", parent=os.path.basename(rnd["parent"]["path"]), song_seed=rnd["song_seed"])
+                {"rollout": lambda: phase_rollout(st, k, rnd, workers), "train": lambda: phase_train(st, k, rnd),
+                 "fit": lambda: phase_fit(st, k, rnd), "sidecar": lambda: phase_sidecar(st, k, rnd),
+                 "scoreboard": lambda: phase_scoreboard(st, k, rnd), "decide": lambda: phase_decide(st, k, rnd)}[ph]()
+                rnd["phases"][ph].update(status="done", secs=round(time.time() - t0))
+                save_state(st)
+                log(st, k, ph, "DONE", secs=round(time.time() - t0))
+            done_tonight += 1
+            save_state(st)
+        save_state(st)
+        if st["status"] == "finished":
+            log(st, len(st["rounds"]), "pass", "DONE", why=repr(st.get("why")), best=f"r{st['best']}" if st.get("best") else "none")
+        return 0
+    except GameStarted as e:
+        _mark(st, "stopped", "stopped (game)")
+        log(st, st["rounds"][-1]["k"] if st["rounds"] else 0, str(e), "STOP", why="Darktide is running")
+        return EXIT_GAME
+    except Stop as e:
+        _mark(st, "failed", e.why)
+        log(st, st["rounds"][-1]["k"], "-", "FAIL", why=repr(e.why))
+        return e.code
+    except Exception as e:
+        _mark(st, "failed", "failed")
+        log(st, st["rounds"][-1]["k"] if st["rounds"] else 0, "-", "FAIL", why=repr(f"{type(e).__name__}: {e}"[:300]))
+        return 1
+    finally:
+        if os.path.exists(lp):
+            os.remove(lp)
+
+
+def _mark(st: dict, phase_status: str, status: str) -> None:
+    if st["rounds"]:
+        for v in st["rounds"][-1]["phases"].values():
+            if v.get("status") == "running":
+                v["status"] = phase_status
+    st["status"] = status
+    save_state(st)
+
+
+# ── preflight, status, report ──────────────────────────────────────────────────────────────────────────────
+def preflight(pass_: str) -> int:
+    st = load_state(pass_)
+    res = []
+
+    def chk(name, ok, val=""):
+        res.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'}  {name}  {val}", flush=True)
+
+    chk("Darktide not running", not game_running())
+    from .gpu import free_mb
+    fm = free_mb() or 0
+    chk("graphics memory free >= 8000 MB", fm >= 8000, f"{fm} MB")
+    du = shutil.disk_usage(HERE)
+    chk("disk free >= 40 GB", du.free >= 40e9, f"{du.free / 1e9:.0f} GB")
+    shell = frozen_env()
+    chk("the shell's switches equal the plan's", shell == st["flags"], json.dumps(flag_diff(st["flags"], shell)) if shell != st["flags"] else "")
+    k = len(st["rounds"]) + (0 if st["rounds"] and "verdict" not in st["rounds"][-1] else 1)
+    flags = st["rounds"][-1]["flags"] if st["rounds"] and "verdict" not in st["rounds"][-1] else round_flags(st, k)[0]
+    off = [n for n in FEATURES if flags.get(n) != "1"]
+    chk("key features on", not off, f"off: {off}" if off else " ".join(n[len(P):] for n in FEATURES))
+    if os.environ.get("CONDUCTOR_PASS23_CHECK", "0") == "1" or flags.get(P + "W_MOMENTS") is not None:   # pass 23: moment weighting
+        try:
+            wm_ = float(flags.get(P + "W_MOMENTS", "1"))
+        except ValueError:
+            wm_ = 0.0
+        chk("major/medium moments weighted up (W_MOMENTS > 1)", wm_ > 1.0, str(flags.get(P + "W_MOMENTS")))
+    probe = ("from conductor.nn import mark_reward as MR, conductor_net as CN, state_in as SI; import sys; "
+             "sys.exit(0 if (MR.ON and MR.ROUGH_ON and MR.COMEBACK and CN.ROUNDS and SI.ON and not SI.BAD) else 1)")
+    rc = subprocess.run([sys.executable, "-c", probe], cwd=HERE, env=clean_env(dict(flags, CONDUCTOR_ROUNDS="1")),
+                        capture_output=True, text=True)
+    chk("module switches read as on (marks, guesses, come-back, rounds, state inputs)", rc.returncode == 0, rc.stderr.strip()[-200:])
+    rc = subprocess.run([sys.executable, "-m", "conductor.nn.preflight", "check"], cwd=HERE, env=clean_env(flags),
+                        capture_output=True, text=True)
+    chk("switch check (nn/preflight.py)", rc.returncode == 0, (rc.stdout + rc.stderr).strip().splitlines()[-1:] or "")
+    rc = subprocess.run([sys.executable, "-m", "conductor.nn.teacher_target", "flags", "--need", "TGT_GO,TGT_PREFLIGHT",
+                         "--steps", str(STEPS)], cwd=HERE, env=clean_env(flags), capture_output=True, text=True)
+    chk("teacher switches (teacher_target flags)", rc.returncode == 0, (rc.stdout + rc.stderr).strip().splitlines()[-1:] or "")
+    p0 = st["parent0"]["path"]
+    chk("parent net and its switch file", os.path.exists(p0) and os.path.exists(os.path.splitext(p0)[0] + ".env.json")
+        and sha1(p0) == st["parent0"]["sha1"], os.path.basename(p0))
+    seed = st["seed_base"] + k
+    chk("song seed new for this pass and not 20", seed != 20 and all(r["song_seed"] != seed for r in st["rounds"][:-1]), str(seed))
+    from .scoreboard import HELD
+    man = json.load(open(os.path.join(pdir(pass_), "missions.json"), encoding="utf-8"))
+    leak = [h for h in HELD if any(r["recording"].startswith(h[0]) and r["role"] == "train" for r in man["missions"])]
+    chk("the scoreboard's held-out missions never train", not leak, str(leak) if leak else "")
+    live = os.path.join(HERE, "models", "conductor_net.pt")
+    outs = [os.path.normcase(os.path.abspath(train_env(st, r["k"], r)["CONDUCTOR_OUT_MODEL"])) for r in st["rounds"]] + \
+           [os.path.normcase(os.path.abspath(net_path(st, max(1, k))))]
+    chk("no round writes the live model", os.path.normcase(os.path.abspath(live)) not in outs
+        and all(os.path.dirname(o).startswith(os.path.normcase(os.path.abspath(pdir(pass_)))) for o in outs))
+    try:
+        import psutil
+        others = [p.pid for p in psutil.process_iter(["cmdline"]) if "conductor.nn.conductor_net" in " ".join(p.info["cmdline"] or [])
+                  and "run" in (p.info["cmdline"] or [])]
+    except Exception:
+        others = []
+    chk("no other training running", not others, str(others) if others else "")
+    print("preflight: " + ("all PASS" if all(res) else f"{res.count(False)} FAIL"), flush=True)
+    return 0 if all(res) else EXIT_FLAGS
+
+
+def status(pass_: str) -> int:
+    st = load_state(pass_)
+    print(f"{pass_}: {st['status']}" + (f" ({st.get('why')})" if st.get("why") else "")
+          + f"; best {('r' + str(st['best'])) if st.get('best') else 'the parent'}; flat run {st.get('flat_run', 0)}")
+    for r in st["rounds"]:
+        ph = " ".join(f"{p}:{(r['phases'].get(p) or {}).get('status', 'todo')}" for p in PHASES)
+        print(f"  r{r['k']} parent {os.path.basename(r['parent']['path'])} seed {r['song_seed']} change {r['change']['name']!r}"
+              f" | {ph} | {(r.get('verdict') or {}).get('verdict', '')}")
+    return 0
+
+
+def report(pass_: str) -> int:
+    from . import goal_check as GC
+    st = load_state(pass_)
+    d = pdir(pass_)
+    lines = []
+    if not st.get("best"):
+        lines.append(f"{pass_}: no round beat its parent on the scoreboard; nothing to offer.")
+        open(os.path.join(d, "promotion.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        print("\n".join(lines))
+        return 0
+    cand = st["rounds"][st["best"] - 1]["net"]["path"]
+    live = os.path.join(HERE, "models", "conductor_net.pt")
+    lf = os.path.join(d, "report.log")
+    scoreboard(st, live, lf)
+    scoreboard(st, cand, lf)
+    tk_c = GC.ticks(json.load(open(board_of(cand), encoding="utf-8")))
+    tk_l = GC.ticks(json.load(open(board_of(live), encoding="utf-8")))
+    lines.append("Goals tick list (live-path renders of the held-out missions; G10 = the user's ear, never assumed)")
+    lines.append(GC.show(tk_c))
+    lines.append("")
+    lines.append("The installed net, same renders:")
+    lines.append(GC.show(tk_l))
+    cmp = compare_rows(live, cand, lf)
+    pr = (cmp.get("promotion") or [{}])
+    pr = pr[0] if isinstance(pr, list) else pr
+    rc = call([sys.executable, "-m", "conductor.nn.gate_compare", "guard", live, cand], clean_env(), lf)
+    gate = {"blocks": rc == 2}
+    worse = goals_no_worse(tk_l, tk_c)
+    prom = promotion(pr, gate, worse)
+    lines += ["", f"scoreboard: better on {pr.get('better on')}, clearly worse on {pr.get('clearly worse on')}",
+              f"gate (a guard only): {'BLOCKS: the old net is better' if gate['blocks'] else 'does not block'}",
+              f"G1-G9 worse than the installed net: {worse or 'none'}", ""]
+    lines.append("rounds:")
+    for r in st["rounds"]:
+        lines.append(f"  r{r['k']}: change {r['change']['name']!r}; {(r.get('verdict') or {}).get('verdict', 'not decided')}")
+    side = os.path.splitext(cand)[0] + ".env.json"
+    if prom["offer"]:
+        lines += ["", f"OFFER FOR INSTALL: {os.path.basename(cand)} (then the user's ear decides)",
+                  f"  cp \"{cand}\" models/conductor_net_{pass_}_best.pt; cp \"{side}\" models/conductor_net_{pass_}_best.env.json",
+                  f"  then install_net.sh with models/conductor_net_{pass_}_best.pt (nothing was installed)"]
+    else:
+        lines += ["", "NOT offered: " + "; ".join(prom["why not"])]
+    txt = "\n".join(lines)
+    open(os.path.join(d, "promotion.txt"), "w", encoding="utf-8").write(txt + "\n")
+    write_json(os.path.join(d, "promotion.json"), {"candidate": cand, "live": live, "promotion": prom, "scoreboard": pr,
+                                                   "gate": gate, "goals worse": worse})
+    print(txt)
+    return 0
+
+
+# ── smoke: one short rollout and the moments training would build from it (no training) ───────────────────
+def _smoke_moments(d: str, rec: str, t0: float, out: str) -> None:
+    """(child process, ROUNDS on) The round's moments of one rolled-out mission, with every cache inside d."""
+    from . import conductor_net as CN, selftrain as ST
+    CN.DENSE = os.path.join(d, "dense_smoke.pkl")              # never the shared dense cache
+    miss = [(n, r) for n, r in ST.missions(None) if n == rec and r and abs(float(r[0]["t"]) - t0) <= 1.0]
+    real = CN._round_moments(miss, 2.0)
+    write_json(out, {"info": CN.ROUND_INFO, "moments": len(real),
+                     "with state": sum("dec_t" in m for m in real), "first": {k: v for k, v in (real[0] if real else {}).items()
+                                                                            if k in ("src", "song_s", "since_move", "since_accent",
+                                                                                     "blend_left", "busy", "levels", "dec_t")}})
+
+
+def smoke(parent: str, minutes: float = 2.0) -> int:
+    if game_running():
+        print("not run: game running")
+        return EXIT_GAME
+    from .gpu import free_mb
+    if (free_mb() or 0) < 6000:
+        print(f"not run: {free_mb()} MB of graphics memory free (6000 needed)")
+        return 1
+    d = os.path.join(ROOT, "smoke_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+    rd = os.path.join(d, "r1")
+    os.makedirs(os.path.join(rd, "rollouts"), exist_ok=True)
+    mf = os.path.join(d, "missions.json")
+    rc = subprocess.run([sys.executable, "-m", "conductor.nn.rounds", "_manifest", mf], cwd=HERE, env=clean_env(frozen_env()))
+    man = json.load(open(mf, encoding="utf-8"))
+    r = min((x for x in man["missions"] if x["role"] == "train" and x["k"] is not None), key=lambda x: x["minutes"])
+    msf = os.path.join(d, "one.json")
+    write_json(msf, [[r["recording"], r["k"], r["t0"], r["t1"]]])
+    t = time.time()
+    rc = call([sys.executable, "-u", "-m", "conductor.net_director", "rollout", os.path.abspath(parent), "--out",
+               os.path.join(rd, "rollouts"), "--missions", msf, "--strict", "--worker", "w0", "--seed", "1",
+               "--minutes", str(minutes)], clean_env(), os.path.join(d, "rollout.log"))
+    print(f"smoke rollout: exit {rc}, {time.time() - t:.0f} s ({r['recording']} mission {r['k']}, {minutes} min)", flush=True)
+    if rc:
+        return 1
+    out = os.path.join(d, "moments.json")
+    env = clean_env(dict(frozen_env(), CONDUCTOR_ROUNDS="1", CONDUCTOR_ROUND_DIR=rd, CONDUCTOR_ROUND="1",
+                         CONDUCTOR_ROLLOUTS=os.path.join(rd, "rollouts")))
+    rc = call([sys.executable, "-m", "conductor.nn.rounds", "_smoke_moments", d, r["recording"], str(r["t0"]), out], env,
+              os.path.join(d, "moments.log"))
+    print(f"smoke moments: exit {rc}")
+    if os.path.exists(out):
+        print(open(out, encoding="utf-8").read())
+    print(f"smoke folder: {d}")
+    return 0 if rc == 0 else 1
+
+
+def main(a: list) -> int:
+    opt = lambda n, dflt=None: a[a.index(n) + 1] if n in a and a.index(n) + 1 < len(a) else dflt
+    if not a:
+        print(__doc__)
+        return 1
+    cmd = a[0]
+    if cmd == "_manifest":
+        _manifest(a[1])
+        return 0
+    if cmd == "_smoke_moments":
+        _smoke_moments(a[1], a[2], float(a[3]), a[4])
+        return 0
+    if cmd == "plan":
+        plan(a[1], opt("--parent"), int(opt("--seed-base", 2200)))
+        return 0
+    if cmd == "change":
+        change(a[1], opt("--name", "unnamed"), [x for x in a[2:] if "=" in x and x.startswith(P)])
+        return 0
+    if cmd == "preflight":
+        return preflight(a[1])
+    if cmd == "run":
+        return run(a[1], int(opt("--rounds-tonight", 2)), int(opt("--max-rounds", MAX_ROUNDS)), opt("--until"),
+                   int(opt("--workers")) if opt("--workers") else None)
+    if cmd == "status":
+        return status(a[1])
+    if cmd == "report":
+        return report(a[1])
+    if cmd == "smoke":
+        return smoke(opt("--parent", os.path.join(HERE, "models", "conductor_net_pass20_best.pt")), float(opt("--minutes", 2.0)))
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main(sys.argv[1:]))

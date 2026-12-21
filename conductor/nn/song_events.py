@@ -46,21 +46,26 @@ def _bars(db, n_frames):
     return np.stack([db, nxt], 1)
 
 
+def _dev():
+    from .gpu import device
+    return device()
+
+
 def bar_feats(key, db):
     """(bars, feats): drums/bass/other dB, total dB, brightness - one GPU pass per song."""
     import torch
-    M = torch.from_numpy(np.load(os.path.join(MEL_DIR, key + ".npy"))).cuda().float()     # (3, 80, T) magnitude
+    M = torch.from_numpy(np.load(os.path.join(MEL_DIR, key + ".npy"))).to(_dev()).float()     # (3, 80, T) magnitude
     B = _bars(db, M.shape[-1])
     if B is None:
         return None, None, None, None
     P = M ** 2                                                                              # power
-    f0 = torch.tensor((B[:, 0] * FPS).astype(int), device="cuda").clamp(0, M.shape[-1] - 1)
-    f1 = torch.tensor((B[:, 1] * FPS).astype(int), device="cuda").clamp(1, M.shape[-1])
+    f0 = torch.tensor((B[:, 0] * FPS).astype(int), device=M.device).clamp(0, M.shape[-1] - 1)
+    f1 = torch.tensor((B[:, 1] * FPS).astype(int), device=M.device).clamp(1, M.shape[-1])
     cs = torch.cat([torch.zeros_like(P[..., :1]), P.cumsum(-1)], -1)                       # (3, 80, T+1)
     per = (cs[..., f1] - cs[..., f0]) / (f1 - f0).clamp_min(1).float()                      # (3, 80, bars)
     stem = 10 * torch.log10(per.sum(1) + 1e-9)                                              # (3, bars)
     tot = 10 * torch.log10(per.sum((0, 1)) + 1e-9)
-    w = torch.arange(80, device="cuda").float()
+    w = torch.arange(80, device=M.device).float()
     bright = (per.sum(0) * w[:, None]).sum(0) / per.sum((0, 1)).clamp_min(1e-9) / 80.0
     # 2026-12-11 v2: how busy each stem is (onset flux), the top end of "everything else" (risers live there), and
     # the "everything else" stem per beat in 20 bands (melody/hook shape, for repetition)

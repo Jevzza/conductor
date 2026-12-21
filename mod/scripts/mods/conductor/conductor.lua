@@ -12,7 +12,9 @@
 		state   {group, value}                         — a Wwise state group changed value
 		stinger {event}                                — a one-shot music event fired
 		param   {name, value}                          — a continuous music parameter (throttled)
-		user    {action="rate", value=1|-1}            — player pressed thumbs up / down
+		user    {action="downvote"}                    — player pressed the downvote key
+		user    {action="undownvote", id="<8 hex>"}    — player clicked X on a downvoted song in the options page
+		volume  {..., hud=true|false}                  — the HUD switch (the app does no HUD work while it is off)
 
 	Where the data comes from:
 		WwiseGameSyncManager:_set_state(group, state) is called every frame for every
@@ -75,7 +77,7 @@ local function emit(kind, fields)
 	_seq = _seq + 1
 	local parts = { '"k":' .. json_value(kind), '"seq":' .. _seq }
 	local t = game_time()
-	if t then parts[#parts + 1] = '"t":' .. json_value(t) end
+	if t then parts[#parts + 1] = '"t":' .. string.format("%.2f", t) end   -- %.4g rounded the clock to 1 s after 17 min of uptime, 10 s after 2 h 47
 	for key, value in pairs(fields) do
 		parts[#parts + 1] = '"' .. key .. '":' .. json_value(value)
 	end
@@ -221,14 +223,52 @@ local function _note_kill(now)
 	_tel.kills[#_tel.kills + 1] = now
 end
 
+-- 2026-12-16: my own blows, as they land. The user marks "hit here" on their big hits, kills of specials / monsters
+-- and blasts; kills_5s (every 0.5 s) could not show those. Blows are summed over 0.1 s and sent as one "strike":
+-- dmg (all), max (the biggest one), n, kills, weak (weak-spot hits), crit, top (kind of the enemy hit hardest).
+local _strike = { n = 0, dmg = 0, max = 0, kills = 0, weak = 0, crit = 0, top = nil, breed = nil, t = 0 }
+local function _note_strike(attacked, weak, dmg, result, crit)
+	local s = _strike
+	dmg = tonumber(dmg) or 0
+	s.n, s.dmg = s.n + 1, s.dmg + dmg
+	if result == "died" then
+		s.kills = s.kills + 1
+		-- 2026-12-17 user: record kills verbosely. Every kill of mine, as it happens, with what it was. What matters for
+		-- the music is the importance of the enemy (a special after a run of lesser ones), never the damage.
+		local kind, name = "other", nil
+		if attacked then kind, name = _breed_of(attacked) end
+		emit("game", { event = "kill", kind = kind, breed = name, weak = weak and true or nil, crit = crit and true or nil })
+	end
+	if weak then s.weak = s.weak + 1 end
+	if crit then s.crit = s.crit + 1 end
+	if dmg >= s.max or s.top == nil then
+		s.max = math.max(s.max, dmg)
+		if attacked then s.top, s.breed = _breed_of(attacked) end
+	end
+end
+mod.strike_tick = function(dt)
+	local s = _strike
+	s.t = s.t + dt
+	if s.n == 0 or s.t < 0.1 then return end
+	emit("game", { event = "strike", dmg = math.floor(s.dmg + 0.5), max = math.floor(s.max + 0.5), n = s.n, kills = s.kills,
+		weak = s.weak, crit = s.crit, kind = s.top, breed = s.breed })
+	s.n, s.dmg, s.max, s.kills, s.weak, s.crit, s.top, s.breed, s.t = 0, 0, 0, 0, 0, 0, nil, nil, 0
+end
+
 pcall(function()
-	mod:hook_safe("AttackReportManager", "add_attack_result", function(_self, _dp, _attacked, attacking_unit, _dir, _pos, _weak, _dmg, attack_result)
+	mod:hook_safe("AttackReportManager", "add_attack_result", function(_self, _dp, attacked, attacking_unit, _dir, _pos, weak, dmg, attack_result, _type, _eff, crit)
 		local me = _safe_local_player()
-		if attack_result == "died" and me and attacking_unit == me.player_unit then _note_kill(game_time() or 0) end
+		if not (me and attacking_unit == me.player_unit) then return end
+		if attack_result == "died" then _note_kill(game_time() or 0) end
+		pcall(_note_strike, attacked, weak, dmg, attack_result, crit)
 	end)
-	mod:hook_safe("AttackReportManager", "rpc_add_attack_result", function(_self, _ch, _dp, _a, _alu, _b, _dir, _pos, _weak, _dmg, attack_result_id)
+	mod:hook_safe("AttackReportManager", "rpc_add_attack_result", function(_self, _ch, _dp, attacked_id, _alu, _b, _dir, _pos, weak, dmg, attack_result_id, _type, _eff, crit)
 		local res = NetworkLookup and NetworkLookup.attack_results and NetworkLookup.attack_results[attack_result_id]
 		if res == "died" then _note_kill(game_time() or 0) end     -- reports sent to me are my own attacks
+		pcall(function()
+			local unit = attacked_id and Managers.state.unit_spawner and Managers.state.unit_spawner:unit(attacked_id)
+			_note_strike(unit, weak, dmg, res, crit)
+		end)
 	end)
 end)
 
@@ -250,6 +290,7 @@ do
 	local group_of = setmetatable({}, { __mode = "k" })  -- unit -> its group
 	local breed = setmetatable({}, { __mode = "k" })
 	local groups, next_id, audit_at, map_at, last_now = {}, 1, 0, -1, -1
+	local notable = {}                                   -- specials / elites / monsters seen alive: { unit, kind, breed, group }
 	local order = {}
 	local function new_group(u, x, y, z, now, kind)
 		local g = { id = next_id, leader = u, x = x, y = y, z = z, t = now, first = now, v = 0, n = 0, kind = kind }
@@ -275,8 +316,25 @@ do
 	mod._enemy_scan = function(list, px, py, pz, now)
 		if now < last_now then                            -- a new level: start over
 			groups, group_of = {}, setmetatable({}, { __mode = "k" })
+			notable = {}
 		end
 		last_now = now
+		-- 2026-12-17: a special / elite / monster going down near me, whoever killed it ("enemy_down"). dead = its body is
+		-- still there (killed); otherwise it is gone (killed and cleared, or despawned): told apart by `dead`.
+		pcall(function()
+			for i = #notable, 1, -1 do
+				local e = notable[i]
+				local here = ALIVE[e[1]]
+				if not (here and (HEALTH_ALIVE == nil or HEALTH_ALIVE[e[1]])) then
+					local g = e[4]
+					local d = g and math.sqrt((g.x - px) ^ 2 + (g.y - py) ^ 2 + (g.z - pz) ^ 2) or nil
+					if d == nil or d <= 40 then
+						emit("game", { event = "enemy_down", kind = e[2], breed = e[3], dist = d and math.floor(d) or nil, dead = here and true or false })
+					end
+					table.remove(notable, i)
+				end
+			end
+		end)
 		local reads, added, fresh, total = 0, 0, 0, 0
 		for i = 1, #groups do local g = groups[i]; g.n, g.spare, g.seen = 0, nil, false end
 		for i = 1, #list do
@@ -292,6 +350,9 @@ do
 						if not b then local kind, name = _breed_of(u); b = { kind, name }; breed[u] = b end
 						g = place(u, x, y, z, now, b[1], true)
 						local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+						if b[1] == "special" or b[1] == "elite" or b[1] == "monster" then
+							notable[#notable + 1] = { u, b[1], b[2], g }
+						end
 						if d <= 60 and (b[1] == "special" or b[1] == "elite" or b[1] == "monster") then
 							emit("game", { event = "enemy_near", kind = b[1], breed = b[2], dist = math.floor(d) })
 						end
@@ -351,6 +412,13 @@ do
 					end
 				end
 				local d = g.d or 999
+				-- the music reacts only to what is close to the player. enemy_near is sent once, where the enemy spawns
+				-- (mostly 15-60 m, often behind walls); this one is sent when a special / elite group gets close.
+				if not g.close and d <= 15 and (g.kind == "special" or g.kind == "elite") then
+					g.close = true
+					local b = breed[g.leader]
+					emit("game", { event = "enemy_close", kind = g.kind, breed = b and b[2] or nil, dist = math.floor(d), n = g.n })
+				end
 				if now - g.first <= 5 then fresh = fresh + g.n end
 				if d <= RANGE then
 					if d < nearest then nearest = d end
@@ -401,7 +469,8 @@ do
 			local s = {}
 			for i = 1, math.min(no, 24) do
 				local g = order[i]
-				s[i] = string.format("%d,%d,%d,%d,%s", math.floor(g.x), math.floor(g.y), g.n, math.floor(g.eta), string.sub(g.kind or "o", 1, 1))
+				-- 2026-12-18 user: enemies are tracked in 3 dimensions - height (z) rides along as the 6th field
+				s[i] = string.format("%d,%d,%d,%d,%s,%d", math.floor(g.x), math.floor(g.y), g.n, math.floor(g.eta), string.sub(g.kind or "o", 1, 1), math.floor(g.z))
 			end
 			emit("map", { me = string.format("%d,%d,%d", math.floor(px), math.floor(py), math.floor(pz)), g = table.concat(s, ";") })
 		end
@@ -493,6 +562,288 @@ local function telemetry_tick()
 	end)
 end
 
+-- >>> B6 zones v1
+-- 2026-12-19 (plan B6): airlocks, checkpoints and the mission-start zone, recorded only (nothing here acts on them).
+-- OFF unless the mod setting "tele_zones" is true (dev command "zones on" / "zones off"; kept across restarts).
+-- Off: nothing is hooked, no engine call is made, no line is written.
+-- How the game knows them (its own level data, read on this client):
+--   gate   a Trigger volume whose condition is "all_players_inside_no_enemies": the room the squad must all stand in
+--          before the game seals it (airlocks, lifts). kind "airlock" when an Airlock unit is within 30 m of it.
+--   start  a SafeVolume: the spawn area the director holds spawns in until someone leaves it.
+--   door   a door changing state within 30 m of me (DoorExtension, server and client).
+--   location  the area name the HUD shows on entering a new area.
+-- Cost: the level's trigger list is read once, 40 a tick; after that a few distance sums each 0.5 s and a volume test
+-- only for gates within 50 m. Three ticks over 4 ms close together, or more than one every 5 min for a while (a slow
+-- one is forgotten after 600 quick ones), and it switches itself off until the next level.
+do
+	local NEAR, AIR_R, DOOR_R, DOOR_NEAR, NEAR_R = 50, 30, 15, 30, 8      -- metres
+	local SCAN, BUDGET_MS, DEFS = 40, 4, 12
+	local GATE_COND, VOL = "all_players_inside_no_enemies", "c_volume"
+	local Z = { on = mod:get("tele_zones") == true }
+	local door_last = setmetatable({}, { __mode = "k" })
+	local door_win, door_n = 0, 0
+
+	local function lxyz(u)                                   -- a level unit's position as numbers (nil if gone)
+		if not u or not Unit.alive(u) then return nil end
+		local v = Unit.world_position(u, 1)
+		if not v then return nil end
+		return v.x, v.y, v.z
+	end
+	local function clear_params(zones)
+		_pending_param.airlock, _pending_param.safe_zone, _pending_param.zones = 0, 0, zones
+	end
+	local function new_level(cs)
+		Z.cs, Z.gates, Z.safes, Z.airs, Z.seen = cs, {}, {}, {}, setmetatable({}, { __mode = "k" })
+		Z.trig_i, Z.trig_n, Z.small, Z.scanned, Z.told = 0, -1, false, false, -1
+		Z.cur, Z.all, Z.sealed, Z.miss, Z.since = nil, false, false, 0, nil
+		Z.safe, Z.safe_done, Z.loc, Z.bad, Z.dead, Z.shut = false, false, nil, 0, false, nil
+		door_last = setmetatable({}, { __mode = "k" })
+		clear_params(-1)
+	end
+	local function add_gate(u, how, force)
+		local x, y, z = lxyz(u)
+		if not x then return end
+		local kind, best = "gate", nil
+		for i = 1, #Z.airs do
+			local a = Z.airs[i]
+			local d = math.sqrt((a[1] - x) ^ 2 + (a[2] - y) ^ 2 + (a[3] - z) ^ 2)
+			if d <= AIR_R and (best == nil or d < best) then best, kind = d, "airlock"; a.used = true end
+		end
+		Z.gates[#Z.gates + 1] = { id = #Z.gates + 1, unit = u, x = x, y = y, z = z, kind = force or kind, how = how, air = best }
+	end
+	local function scan(cs)
+		if not Z.small then                                  -- the short lists, at once
+			Z.small = true
+			local al = cs:get_units_from_component_name("Airlock")
+			for i = 1, #al do
+				local x, y, z = lxyz(al[i])
+				if x then Z.airs[#Z.airs + 1] = { x, y, z, unit = al[i] } end
+			end
+			local sl = cs:get_units_from_component_name("SafeVolume")
+			for i = 1, #sl do
+				local x, y, z = lxyz(sl[i])
+				if x and Unit.has_volume(sl[i], VOL) then Z.safes[#Z.safes + 1] = { unit = sl[i], x = x, y = y, z = z } end
+			end
+		end
+		local list = cs:get_units_from_component_name("Trigger")
+		local n = #list
+		local stop = math.min(n, Z.trig_i + SCAN)
+		for i = Z.trig_i + 1, stop do
+			local u = list[i]
+			if u and not Z.seen[u] then
+				Z.seen[u] = true
+				if Unit.alive(u) then
+					local comps = cs:get_components(u, "Trigger")
+					local c = comps and comps[1]
+					if c and c:get_data(u, "trigger_condition") == GATE_COND then
+						add_gate(u, Unit.has_volume(u, VOL) and "volume" or "near")   -- never test a volume the unit lacks
+					end
+				end
+			end
+		end
+		Z.trig_i = stop
+		if stop < n then return end
+		Z.scanned, Z.trig_n = true, n
+		for i = 1, #Z.airs do                                -- an Airlock unit with no gate volume near it: by distance
+			local a = Z.airs[i]
+			if not a.used and not a.gate then a.gate = true; add_gate(a.unit, "near", "airlock") end
+		end
+		if #Z.gates ~= Z.told then
+			Z.told = #Z.gates
+			emit("game", { event = "zone_scan", triggers = n, gates = #Z.gates, airlocks = #Z.airs, safe = #Z.safes })
+			for i = 1, math.min(#Z.gates, DEFS) do
+				local g = Z.gates[i]
+				emit("game", { event = "zone_def", id = g.id, kind = g.kind, how = g.how, x = math.floor(g.x), y = math.floor(g.y), z = math.floor(g.z),
+					air = g.air and math.floor(g.air) or nil })
+			end
+		end
+		_pending_param.zones = #Z.gates
+	end
+	local function inside(g, pos, x, y, z)
+		if g.how == "near" then
+			return (g.x - x) ^ 2 + (g.y - y) ^ 2 + (g.z - z) ^ 2 <= NEAR_R * NEAR_R
+		end
+		return Unit.alive(g.unit) and Unit.is_point_inside_volume(g.unit, VOL, pos) and true or false
+	end
+	local function level_param()
+		_pending_param.airlock = Z.cur == nil and 0 or (Z.sealed and 3 or (Z.all and 2 or 1))
+	end
+	local function leave(now, why)
+		local g = Z.cur
+		if not g then return end
+		emit("game", { event = "airlock", what = "out", id = g.id, kind = g.kind, why = why, dur = Z.since and math.floor(now - Z.since) or nil })
+		Z.cur, Z.all, Z.sealed, Z.miss, Z.since = nil, false, false, 0, nil
+		level_param()
+	end
+	local function tick()
+		if not Z.on then return end
+		local now = game_time()
+		local em = Managers.state and Managers.state.extension
+		local cs = em and em:system("component_system")
+		if not now or not cs then return end
+		if cs ~= Z.cs then leave(now, "level"); new_level(cs) end
+		if Z.dead then return end
+		local c0 = _os and _os.clock and _os.clock()
+		if not Z.scanned or #cs:get_units_from_component_name("Trigger") ~= Z.trig_n then
+			if Z.scanned then Z.scanned, Z.trig_i = false, 0 end   -- levels loaded later: read the list again (known units are skipped)
+			scan(cs)
+		end
+		local me = _safe_local_player()
+		local unit = me and me.player_unit
+		if not unit or not ALIVE[unit] then                    -- dead / not spawned: nowhere
+			leave(now, "gone")
+			if Z.safe then Z.safe = false; emit("game", { event = "safe", on = false, why = "gone" }); _pending_param.safe_zone = 0 end
+			return
+		end
+		local px, py, pz = mod._xyz(unit)
+		if not px then return end
+		local pos = Unit.world_position(unit, 1) + Vector3.up() * 0.25
+		-- gates
+		local g = Z.cur
+		if g and not inside(g, pos, px, py, pz) then g = nil end
+		if not g then
+			for i = 1, #Z.gates do
+				local h = Z.gates[i]
+				if (h.x - px) ^ 2 + (h.y - py) ^ 2 + (h.z - pz) ^ 2 <= NEAR * NEAR and inside(h, pos, px, py, pz) then g = h; break end
+			end
+		end
+		if g ~= Z.cur then
+			if g == nil then
+				Z.miss = Z.miss + 1
+				if Z.miss >= 2 then leave(now, "left") end       -- two ticks outside: not a step over the edge
+			else
+				leave(now, "moved")
+				Z.cur, Z.since, Z.miss = g, now, 0
+				emit("game", { event = "airlock", what = "in", id = g.id, kind = g.kind, how = g.how })
+				local c = Z.shut                                 -- a door that shut within 3 s, right here: it shut behind me
+				if c and now - c[1] <= 3 and now >= c[1] and (g.x - c[2]) ^ 2 + (g.y - c[3]) ^ 2 + (g.z - c[4]) ^ 2 <= DOOR_R * DOOR_R then
+					Z.sealed = true
+					emit("game", { event = "airlock", what = "sealed", id = g.id, kind = g.kind })
+				end
+			end
+		else
+			Z.miss = 0
+		end
+		g = Z.cur
+		if g and Z.miss == 0 then                              -- is everyone in? (the game's own condition, less its enemy check)
+			local n_in, n = 0, 0
+			for _, p in pairs(Managers.player:players()) do
+				local u = p.player_unit
+				if u and ALIVE[u] then
+					n = n + 1
+					if u == unit then
+						n_in = n_in + 1
+					else
+						local ax, ay, az = mod._xyz(u)
+						if ax and inside(g, Unit.world_position(u, 1) + Vector3.up() * 0.25, ax, ay, az) then n_in = n_in + 1 end
+					end
+				end
+			end
+			local all = n > 0 and n_in == n
+			if all and not Z.all then emit("game", { event = "airlock", what = "all", id = g.id, kind = g.kind, n = n }) end
+			Z.all = all
+		end
+		level_param()
+		-- the start zone: until I first step out of it
+		if not Z.safe_done and #Z.safes > 0 then
+			local s_in = false
+			for i = 1, #Z.safes do
+				local s = Z.safes[i]
+				if Unit.alive(s.unit) and Unit.is_point_inside_volume(s.unit, VOL, pos) then s_in = true; break end
+			end
+			if s_in ~= Z.safe then
+				Z.safe = s_in
+				emit("game", { event = "safe", on = s_in })
+				if not s_in then Z.safe_done = true end
+			end
+		end
+		_pending_param.safe_zone = Z.safe and 1 or 0
+		if c0 then
+			if (_os.clock() - c0) * 1000 > BUDGET_MS then
+				Z.bad = Z.bad + 1
+				if Z.bad > 2.5 then
+					Z.dead = true
+					leave(now, "budget")
+					clear_params(-1)
+					emit("tele_err", { where = "zones", err = "over " .. BUDGET_MS .. " ms three times: off until the next level" })
+				end
+			elseif Z.bad > 0 then
+				Z.bad = math.max(0, Z.bad - 1 / 600)               -- a rare hitch from somewhere else is let go, not kept for the whole level
+			end
+		end
+	end
+	local hooks
+	mod._zone_tick = function() guard("zones", tick) end
+	mod._zones_set = function(on)
+		Z.on = on and true or false
+		mod:set("tele_zones", Z.on, false)
+		if Z.on then
+			hooks()
+		else
+			local now = game_time() or 0
+			leave(now, "off")
+			Z.cs = nil                                         -- read the level again when switched back on
+			clear_params(-1)
+		end
+	end
+
+	local function hook_doors()
+		mod:hook_safe("DoorExtension", "_set_current_state", function(self, state)
+			if not Z.on or Z.dead or not Z.cs then return end
+			local u = self._unit
+			if not u or door_last[u] == state then return end
+			door_last[u] = state
+			local me = _safe_local_player()
+			local pu = me and me.player_unit
+			if not pu or not ALIVE[pu] then return end
+			local px, py, pz = mod._xyz(pu)
+			local dx, dy, dz = lxyz(u)
+			if not px or not dx then return end
+			local d = math.sqrt((dx - px) ^ 2 + (dy - py) ^ 2 + (dz - pz) ^ 2)
+			if d > DOOR_NEAR then return end
+			local g = Z.cur
+			local at = g and (g.x - dx) ^ 2 + (g.y - dy) ^ 2 + (g.z - dz) ^ 2 <= DOOR_R * DOOR_R
+			local t = game_time() or 0
+			if state == "closed" then Z.shut = { t, dx, dy, dz } end
+			if t < door_win or t - door_win >= 10 then door_win, door_n = t, 0 end
+			if door_n < 12 then                                -- never more than 12 door lines in 10 s
+				door_n = door_n + 1
+				emit("game", { event = "door", state = tostring(state), dist = math.floor(d), gate = at and g.id or nil })
+			end
+			if at then
+				local closed = state == "closed"
+				if closed and not Z.sealed then
+					Z.sealed = true
+					emit("game", { event = "airlock", what = "sealed", id = g.id, kind = g.kind })
+				elseif not closed and Z.sealed then
+					Z.sealed = false
+					emit("game", { event = "airlock", what = "open", id = g.id, kind = g.kind })
+				end
+				level_param()
+			end
+		end)
+	end
+	local function hook_location()
+		mod:hook_safe("HudElementAreaNotificationPopup", "event_player_set_new_location", function(self, player, full_text, short_text)
+			if not Z.on then return end
+			if self._player and self._player ~= player then return end
+			local name = tostring(full_text or short_text or "")
+			if name ~= "" and name ~= Z.loc then
+				Z.loc = name
+				emit("game", { event = "location", name = name })
+			end
+		end)
+	end
+	hooks = function()                                     -- hooked only once zone telemetry is on: off, the mod hooks nothing new
+		if Z.hooked then return end
+		Z.hooked = true
+		pcall(hook_doors)
+		pcall(hook_location)
+	end
+	if Z.on then hooks() end
+end
+-- <<< B6 zones v1
+
 local _fps = { n = 0, t = 0, worst = 0 }
 local function soft_reload()
 	mod._soft_reload_pending = nil
@@ -509,6 +860,7 @@ end
 
 mod.update = function(dt)
 	if mod._soft_reload_pending then return soft_reload() end
+	if mod.strike_tick then pcall(mod.strike_tick, dt) end
 	_fps.n, _fps.t, _fps.worst = _fps.n + 1, _fps.t + dt, math.max(_fps.worst, dt)
 	if _fps.t >= 5 then                     -- frame rate, worst frame, and the most our telemetry cost (ms)
 		_pending_param.fps = _fps.n / _fps.t
@@ -558,6 +910,7 @@ mod.update = function(dt)
 	if not ok_near then _pending_param.enemies_20m = -1 end
 	local _c0 = _os and _os.clock and _os.clock()
 	pcall(telemetry_tick)
+	if mod._zone_tick then pcall(mod._zone_tick) end     -- B6: airlocks / checkpoints (off unless tele_zones is set)
 	if _c0 then
 		local ms = (_os.clock() - _c0) * 1000
 		mod._tel_ms = math.max(mod._tel_ms or 0, ms)
@@ -582,35 +935,9 @@ mod.on_unload = function()
 	_file = nil
 end
 
--- ─── Song ratings (thumbs up / down) ─────────────────────────────────────────
--- The bridge only forwards the press; the Conductor app owns the ratings. For chat feedback
--- we read the app's now-playing file: line 1 = title, line 2 = current rating (-1/0/1).
-
+-- ─── Status file from the app ────────────────────────────────────────────────
+-- line 1 = title, line 2 = "dv <stamp>" (downvote list) or "idle", line 3 = heartbeat, line 4 = "<id>|<text>", line 5 = victory flag.
 local STATUS_PATH = temp_dir .. "\\conductor_status.txt"
-
-local function read_now_playing()
-	if not _io then return nil end
-	local f = _io.open(STATUS_PATH, "r")
-	if not f then return nil end
-	local title = f:read("*l")
-	local rating = tonumber(f:read("*l") or "0") or 0
-	f:close()
-	if not title or title == "" then return nil end
-	return title, rating
-end
-
-local function rate(value)
-	if not mod:is_enabled() then return end
-	local title, rating = read_now_playing()
-	if not title then
-		mod:echo("[Conductor] Nothing playing - is the Conductor app running?")
-		return
-	end
-	emit("user", { action = "rate", value = value })
-	-- The chat message comes from the app's confirmation (status line 4), so it always names
-	-- the right song and the actual result. Watch for it for a few seconds.
-	if mod.watch_feedback then mod.watch_feedback(3.0) end
-end
 
 -- ─── Confirmed feedback from the app → chat ──────────────────────────────────
 local _feedback_seen = nil      -- last feedback id shown (nil = not yet baselined)
@@ -634,18 +961,23 @@ local function check_feedback()
 	if id ~= _feedback_seen then
 		_feedback_seen = id
 		if text and text ~= "" then
-			mod:echo("[Conductor] " .. text)
+			mod:echo("%s", "[Conductor] " .. text)       -- "%s": echo runs string.format, a song title may contain %
+			local ok_v, open_ = pcall(function() return Managers.ui:view_active("dmf_options_view") end)
+			local page = ok_v and open_ and true or false
+			if page then mod:notify("%s", "Conductor: " .. text) end   -- chat is not drawn over the options page
 			if mod._link_at and text:find("^Already") then     -- a link was refused: say so where it can be seen
 				mod._link_at, mod._link_sent, mod.addlist = nil, nil, nil
-				mod:notify("Conductor: " .. text)
+				if not page then mod:notify("%s", "Conductor: " .. text) end
 			end
 		end
 		_feedback_watch = 0
 	end
 end
 
-mod.watch_feedback = function(seconds)
-	if _feedback_seen == nil then check_feedback() end
+mod.watch_feedback = function(seconds, show_current)
+	if _feedback_seen == nil then
+		if show_current then _feedback_seen = -1 else check_feedback() end   -- show_current: the message there now is for us
+	end
 	_feedback_watch = seconds
 end
 
@@ -668,7 +1000,7 @@ local function feed_tick(dt)
 		local id, text = line:match("^(%d+)|(.*)$")
 		id = tonumber(id)
 		if id and id > (_feed_seen or math.huge) and show then
-			mod:echo("[Conductor] " .. text)
+			mod:echo("%s", "[Conductor] " .. text)
 		end
 		if id and id > newest then newest = id end
 	end
@@ -678,46 +1010,16 @@ end
 
 mod.feed_tick = feed_tick
 
+local _feedback_poll = 0
 mod.feedback_tick = function(dt)
 	if _feedback_watch > 0 then
 		_feedback_watch = _feedback_watch - dt
-		check_feedback()
+		_feedback_poll = _feedback_poll + dt
+		if _feedback_poll >= 0.1 then          -- 10 reads a second, not one per frame
+			_feedback_poll = 0
+			check_feedback()
+		end
 	end
-end
-
-mod.thumbs_up = function()
-	rate(1)
-end
-
-mod.thumbs_down = function()
-	rate(-1)
-end
-
--- Rate the last music CHANGE (not the song): the app logs it for training
-local function rate_change(value, action)
-	if not mod:is_enabled() then return end
-	if not read_now_playing() then
-		mod:echo("[Conductor] Nothing playing - is the Conductor app running?")
-		return
-	end
-	emit("user", { action = action or "rate_change", value = value })
-	if mod.watch_feedback then mod.watch_feedback(3.0) end
-end
-
-mod.change_up = function()
-	rate_change(1)
-end
-
-mod.change_down = function()
-	rate_change(-1)
-end
-
-mod.timing_up = function()
-	rate_change(1, "rate_timing")
-end
-
-mod.timing_down = function()
-	rate_change(-1, "rate_timing")
 end
 
 local PLAYLISTS_TXT = [[..\mods\conductor\data\playlists.txt]]
@@ -778,9 +1080,9 @@ end
 -- Write one command per line to %TEMP%\conductor_cmd.txt; checked once a second from
 -- mod.update, so it works everywhere (hub, menus, missions), unlike HUD-driven watchers.
 --   reload     reload all DMF mods (picks up code changes without restarting the game)
---   rate_up    same as pressing the thumbs-up keybind
---   rate_down  same as pressing the thumbs-down keybind
+--   downvote   same as pressing the downvote keybind
 --   snapshot   re-send all current music states
+--   zones on / zones off   airlock / checkpoint telemetry (block "B6 zones"; saved as the setting tele_zones)
 
 local CMD_PATH = temp_dir .. "\\conductor_cmd.txt"
 local _cmd_timer = 0
@@ -799,15 +1101,16 @@ local function run_dev_command(cmd)
 		else
 			emit("dev", { cmd = cmd, ok = false, err = "no Managers.mod" })
 		end
-	elseif cmd == "rate_up" then
-		rate(1)
-		emit("dev", { cmd = cmd, ok = true })
-	elseif cmd == "rate_down" then
-		rate(-1)
+	elseif cmd == "downvote" then
+		if mod.downvote_song then mod.downvote_song() end
 		emit("dev", { cmd = cmd, ok = true })
 	elseif cmd == "snapshot" then
 		resend_snapshot()
 		emit("dev", { cmd = cmd, ok = true })
+	elseif cmd == "zones on" or cmd == "zones off" then
+		local on = (cmd == "zones on")
+		if mod._zones_set then mod._zones_set(on) end
+		emit("dev", { cmd = cmd, ok = mod._zones_set ~= nil, zones = on })
 	elseif cmd == "disable" or cmd == "enable" then
 		-- Kill switch: back to vanilla (game music on, app not relaunched), or undo that.
 		local on = (cmd == "enable")
@@ -896,13 +1199,23 @@ local function now_unix()
 	return ok and t or nil
 end
 
+local _victory_through = false   -- status line 5: the app's net plays the mission end (victory + results screen)
+
 local function app_alive()
 	if not _io then return false end
 	local f = _io.open(STATUS_PATH, "r")
-	if not f then return false end
+	if not f then _victory_through = false; return false end
 	f:read("*l")
-	mod._app_idle = f:read("*l") == "idle"
+	local l2 = f:read("*l") or ""
+	local was_idle = mod._app_idle
+	mod._app_idle = l2 == "idle"
+	-- 2026-12-20: "idle" = Conductor is out (no supported graphics card, or the net is restarting): show why in chat
+	-- (seen idle late, after a (re)load: the message already there is shown, not taken as old)
+	if mod._app_idle and not was_idle and mod.watch_feedback then mod.watch_feedback(15.0, true) end
+	mod._dv_stamp = l2:match("^dv (%d+)$") or mod._dv_stamp      -- the downvote list's stamp: a change = re-read the list
 	local beat = tonumber(f:read("*l") or "")
+	f:read("*l")
+	_victory_through = (f:read("*l") or "") == "victory_through=1"
 	f:close()
 	local now = now_unix()
 	if not beat or not now then return beat ~= nil end
@@ -941,11 +1254,15 @@ local _launched_at = nil
 
 -- 2026-12-08: cutscenes play the game's own score - Conductor steps aside (the app fades out on the same states).
 -- mission_briefing is the Valkyrie LOADING screen, not a cutscene: Conductor keeps playing there (user 2026-12-12).
-local CUTSCENE_STATES = { cinematic = true, cinematic_pot = true, mission_intro = true, victory = true, defeat = true }
+-- 2026-12-18 user: the mission intro (players walking in, mission_intro) is NOT a cutscene either: Conductor plays over it.
+local CUTSCENE_STATES = { cinematic = true, cinematic_pot = true, victory = true, defeat = true }
 local _cutscene = false
 local function in_cutscene()
-	if CUTSCENE_STATES[_last_state.music_game_state or ""] then return true end
-	if _last_state.music_game_state == "mission_briefing" then return false end   -- whatever the cinematic manager says
+	local gs = _last_state.music_game_state
+	-- the app says its net (trained on mission ends) plays victory + results: keep the game's music off there
+	if _victory_through and _alive and gs == "victory" then return false end
+	if CUTSCENE_STATES[gs or ""] then return true end
+	if gs == "mission_briefing" or gs == "mission_intro" then return false end   -- whatever the cinematic manager says
 	local cm = Managers and Managers.state and Managers.state.cinematic
 	if cm and cm.is_playing then
 		local ok, playing = pcall(cm.is_playing, cm)
@@ -991,20 +1308,144 @@ local function send_volume(force)
 		enabled = mod:is_enabled() and true or false,
 		playlist = mod:get("playlist"),
 		direction = mod:get("direction") or "conductor",
+		hud = mod:get("show_hud") == true,
 	}
-	local key = string.format("%s|%s|%s|%s|%s|%s", v.master, v.music, v.level, tostring(v.enabled),
-		tostring(v.playlist), tostring(v.direction))
+	local key = string.format("%s|%s|%s|%s|%s|%s|%s", v.master, v.music, v.level, tostring(v.enabled),
+		tostring(v.playlist), tostring(v.direction), tostring(v.hud))
 	if force or key ~= _last_volume then
 		_last_volume = key
 		emit("volume", v)
 	end
 end
 
+-- ─── Downvote: the only song feedback (2026-12-19) ─────────────────────────────────────────────────────────────
+-- The key tells the app; the app excludes the song from that playlist, leaves it with a blend and says so (status line 4 ->
+-- chat). The list in the options page is built from %TEMP%\conductor_downvotes.txt (see conductor_data.lua); an X sends
+-- "undownvote". Defined at every script load, not only on a rebuild: at first game start no rebuild runs.
+local DATA_FILE = "conductor/scripts/mods/conductor/conductor_data"
+local LOC_FILE = "conductor/scripts/mods/conductor/conductor_localization"
+
+local function app_running()
+	return _alive and not mod._app_idle
+end
+
+mod.downvote_song = function()
+	if not mod:is_enabled() then return end
+	local title
+	local f = _io and _io.open(STATUS_PATH, "r")
+	if f then title = f:read("*l"); f:close() end
+	if not app_running() or not title or title == "" then
+		mod:echo("%s", "[Conductor] Nothing is playing, so there is nothing to downvote.")
+		return
+	end
+	emit("user", { action = "downvote" })
+	if mod.watch_feedback then mod.watch_feedback(4.0) end
+end
+
+-- the clicked row goes at once: hide its template and make the open options page redraw
+local function hide_row(id)
+	local ui = Managers and Managers.ui
+	local view = ui and ui:view_instance("dmf_options_view")
+	local sets = view and view._options_templates and view._options_templates.dynamic_widget_sets
+	local set = sets and sets[mod:get_name()]
+	if not set or not set.templates then return end
+	for index, t in pairs(set.templates) do
+		if t.setting_id == "dv_song_" .. id then
+			t.hidden = true
+			set.templates[index] = nil
+			view._dynamic_options_changed_entry = t
+			return
+		end
+	end
+end
+
+local function undownvote(id)
+	if not app_running() then
+		mod:notify("%s", "Conductor: the music app isn't running, so nothing was changed.")
+		return
+	end
+	emit("user", { action = "undownvote", id = id })
+	if mod.watch_feedback then mod.watch_feedback(4.0) end
+	pcall(hide_row, id)
+end
+
+local function define_undownvote_functions()
+	for _, name in ipairs(mod._dv_fns or {}) do mod[name] = nil end       -- stale ones from a previous list
+	mod._dv_fns = {}
+	for _, r in ipairs(mod._dv_rows or {}) do
+		local name = "undownvote_" .. r.id
+		local id = r.id
+		mod[name] = function() undownvote(id) end
+		mod._dv_fns[#mod._dv_fns + 1] = name
+	end
+end
+define_undownvote_functions()
+
+-- Re-build the options page's data from the two option files (DMF builds the page from what it was given at game start;
+-- a new array put in this mod's slot is what the page reads the next time it opens).
+mod.rebuild_options = function()
+	local dmf = get_mod("DMF")
+	if not (dmf and dmf.initialize_mod_options and dmf.initialize_mod_localization and mod.io_dofile) then return false end
+	local ok, err = pcall(function()
+		local loc = mod:io_dofile(LOC_FILE)
+		local warning = mod.warning
+		mod.warning = function() end                           -- initialize_mod_localization warns when called again
+		local ok_l, err_l = pcall(dmf.initialize_mod_localization, mod, loc)
+		mod.warning = warning
+		if not ok_l then error(err_l) end
+		local data = mod:io_dofile(DATA_FILE)                  -- also refreshes mod._dv_rows / mod._dv_text
+		local all = dmf.options_widgets_data
+		local before = #all
+		dmf.initialize_mod_options(mod, data.options)
+		local fresh = table.remove(all)                        -- the appended array: move it to this mod's slot
+		for i = 1, before do
+			local a = all[i]
+			if a and a[1] and a[1].mod_name == mod:get_name() then all[i] = fresh; fresh = nil; break end
+		end
+		if fresh then all[#all + 1] = fresh end
+	end)
+	if ok then
+		define_undownvote_functions()
+	elseif not mod._rebuild_told then
+		mod._rebuild_told = true
+		mod:info("[Conductor] options page rebuild failed: %s", tostring(err))
+		mod:echo("%s", "[Conductor] The downvoted-songs list will update after a game restart.")
+	end
+	return ok
+end
+
+-- the app changed its list (status line 2 stamp): rebuild only when the file really differs from what the page was built with
+mod.check_downvote_list = function()
+	local f = _io and _io.open(temp_dir .. "\\conductor_downvotes.txt", "r")
+	local text = ""
+	if f then text = f:read("*a") or ""; f:close() end
+	if text ~= (mod._dv_text or "") then mod.rebuild_options() end
+end
+
+-- one-off clean-up (safe to repeat): the six old rating keys would print "function not found" on every press, and the two
+-- saved HUD checkboxes are replaced by show_hud
+pcall(function()
+	local dmf = get_mod("DMF")
+	for _, id in ipairs({ "thumbs_up", "thumbs_down", "change_up", "change_down", "timing_up", "timing_down" }) do
+		if dmf and dmf.add_mod_keybind then pcall(dmf.add_mod_keybind, mod, id, {}) end
+		mod:set(id, nil)
+		mod[id] = nil
+	end
+	mod:set("ai_strip", nil)
+	mod:set("visualiser", nil)
+end)
+
+mod:command("conductor_downvote", "Downvote the song that is playing", function() mod.downvote_song() end)
+
 local function app_tick(dt)
 	_app_timer = _app_timer + dt
 	if _app_timer < 1 then return end
 	_app_timer = 0
 	_alive = app_alive()
+	if _alive and mod._dv_stamp and mod._dv_stamp ~= mod._dv_seen_stamp then
+		mod._dv_seen_stamp = mod._dv_stamp
+		if mod.check_downvote_list then pcall(mod.check_downvote_list) end
+	end
 	if not _alive and mod:is_enabled() and mod:get("auto_start") then
 		local t = now_unix() or 0
 		if not _launched_at or t - _launched_at > 60 then   -- don't spam launches
@@ -1296,27 +1737,522 @@ end
 
 mod.viz_io = _io
 mod.viz_path = temp_dir .. "\\conductor_viz.txt"
-pcall(function()
-	if mod._soft_reloading then return end   -- already registered; re-registering would inject a second copy
-	mod:register_hud_element({
-		class_name = "HudElementConductorViz",
-		filename = "conductor/scripts/mods/conductor/HudElementConductorViz",
-		use_hud_scale = true,
-		visibility_groups = { "alive", "dead", "tactical_overlay" },
-	})
-end)
+mod.strip_path = temp_dir .. "\\conductor_strip.txt"     -- 2026-12-14: the AI strip (conductor/ai_strip.py)
+-- the strip's drawing, fresh on every load (here, not its own file: DMF only finds files that existed at game start)
+do
+-- >>> AI strip drawing v3 (2026-12-18): the marking page's timeline (review/mark.html), live, with the anticipation.
+-- User: "this is the bar I want to see built into the mod overlay as well, with the anticipation ... to the same level
+-- of fidelity". Lanes, top to bottom, as on the marking page:
+--   GAME · crowd level   the crowd level as a filled orange area, boss stretches tinted, game moments as lines (major red
+--                        full height, medium amber, minor grey ticks) with their names; arrivals ahead as targets with
+--                        a line from "now" into them: solid = measured by enemy tracking, hollow = the net's forecast
+--   song band            the song heard by name, the planned next song after it (no note glyph: the game font may lack it)
+--   CONDUCTOR            song changes (blue diamonds), jumps (purple diamonds), drums / bass / melody turned down
+--                        (teal triangles), hits (gold ticks); hollow = planned, not yet heard; bar = the blend's length
+--   parts                the song's part (coloured strip, bar lines ahead), then drums / bass / melody: brighter = in,
+--                        red dash = taken out
+--   INTENSITY            how intense the part is (blue steps, named), the crowd level under it, the music's loudness (white)
+-- Display only. Built here (re-run on every load of conductor.lua) as its own widget, so a soft reload updates it in place.
+local UIWidget_ = require("scripts/managers/ui/ui_widget")
+local W, H = 1400, 160
+local PAST, AHEAD = 16, 24
+local PPS = W / (PAST + AHEAD)
+local NOW_X = PAST * PPS
+local NR, NT = 600, 48             -- shapes / words the widget holds (the UI walks every one, every frame)
+local HEAD_H = 20
+-- 2026-12-18 user: the crowd level and the intensity in ONE lane, layered, in half the room the two took
+local GY0, GY1 = 24, 76            -- game crowd level + the music's intensity, over each other
+local IY0, IY1 = GY0, GY1
+local SY0, SY1 = 80, 96            -- song band
+local MY0, MY1 = 97, 119           -- conductor moves
+local QY0, QY1 = 123, 129          -- the song's part strip
+local PY0, PH = 130, 9             -- drums / bass / melody rows (27 px, as on the marking page)
+local VER = 4                      -- 4: fewer slots (a new widget is made when this changes)
 
-pcall(function()
-	if mod._soft_reloading then return end   -- already registered; re-registering would inject a second copy
-	mod:register_hud_element({
-		class_name = "HudElementConductorProgress",
-		filename = "conductor/scripts/mods/conductor/HudElementConductorProgress",
-		use_hud_scale = true,
-		visibility_groups = { "alive", "dead", "tactical_overlay", "communication_wheel" },
-	})
-end)
+local ROLE_COL = { [0] = { 70, 130, 200 }, { 80, 180, 175 }, { 225, 195, 80 }, { 245, 145, 60 }, { 235, 70, 50 }, { 240, 60, 180 } }
+local ROLE_PART = { [0] = "calm part", "bridge", "build-up", "fight part", "big part", "peak" }   -- mark_audition.ROLE
+local ROLE_UP = { [0] = 0, 0, 1, 2, 3, 4 }                                                       -- gpu_routes.UP
+local MOMENT = { crowd = "crowd arrives", back = "crowd is back", boss = "boss", grabbed = "grabbed", down = "you go down",
+	dead = "you die", thrown = "thrown", special_new = "new special", elites = "elites", coming = "crowd on its way",
+	cleared = "crowd cleared", special = "special", kills = "kill burst", freed = "freed", up = "back up",
+	moved_on = "moved on", long_enough = "long fight" }                                          -- mark.html MOMENT
+local TIERC = { [0] = { 255, 90, 106 }, { 240, 165, 74 }, { 93, 104, 119 } }                     -- major medium minor
+local ACC = { hit = "hit", big = "big hit", fill = "drum fill", riser = "riser", hook = "hook", stinger = "stinger",
+	hot = "insert", calm = "insert", out = "drums out" }
+local TROW = { first = 0, crowd = 0, arrival = 0, bulk = 1, horde = 1, boss = 2, special = 3, caught = 3, clears = 4 }
+local TCOL = { first = { 150, 230, 255 }, crowd = { 250, 160, 60 }, arrival = { 250, 160, 60 }, bulk = { 240, 70, 50 },
+	horde = { 240, 70, 50 }, boss = { 235, 60, 175 }, special = { 250, 150, 60 }, caught = { 190, 120, 245 },
+	clears = { 110, 230, 120 } }
+local E_WORD = { first = "first enemy", crowd = "crowd", bulk = "horde", boss = "boss" }
+local F_WORD = { horde = "horde", boss = "boss", special = "special", caught = "grab", clears = "clear", arrival = "incoming" }
+local STATE_COL = { CALM = { 70, 130, 200 }, ENEMIES_NEAR = { 225, 195, 80 }, FIGHT = { 245, 145, 60 }, HORDE = { 235, 70, 50 },
+	BOSS = { 240, 60, 180 } }
+local WHITE, BLACK, GOLD, AMBER = { 255, 255, 255 }, { 0, 0, 0 }, { 255, 205, 90 }, { 255, 170, 60 }
+local ORANGE, SONGC, SONGT, HITC = { 240, 138, 74 }, { 106, 169, 214 }, { 207, 227, 245 }, { 255, 210, 122 }
+local PARTC, JUMPC, LABBG, LABC = { 127, 209, 194 }, { 197, 139, 224 }, { 22, 28, 36 }, { 147, 160, 177 }
+local REDC, STEPC, STEPT, LOUDC = { 224, 96, 90 }, { 124, 196, 255 }, { 169, 216, 255 }, { 230, 235, 241 }
+local GRID = { 42, 50, 62 }
+local CH = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+local function definition()
+	local passes = {}
+	for i = 1, NR do
+		passes[#passes + 1] = { pass_type = "rect", style_id = "r" .. i,
+			style = { size = { 0, 0 }, offset = { 0, 0, 1 + math.floor(i / 150) }, color = { 0, 0, 0, 0 } } }
+	end
+	for i = 1, NT do
+		passes[#passes + 1] = { pass_type = "text", value_id = "t" .. i, style_id = "t" .. i, value = "",
+			style = { font_type = "proxima_nova_bold", font_size = 12, text_vertical_alignment = "center",
+				text_horizontal_alignment = "left", size = { 320, 18 }, offset = { 0, 0, 14 },
+				text_color = { 0, 255, 255, 255 }, drop_shadow = true } }
+	end
+	return UIWidget_.create_definition(passes, "conductor_strip")
+end
+
+-- the file: parsed 10 times a second, turned into numbers once (the drawing below runs every frame)
+local function read_strip()
+	local io_ = mod.viz_io
+	if not io_ then return nil end
+	local f = io_.open(mod.strip_path, "r")
+	if not f then return nil end
+	local d = { P = {}, V = {}, N = {}, L = {}, B = {}, A = {}, C = {}, M = {}, E = {}, F = {}, R = {},
+		G = {}, K = {}, S = {}, U = {}, D = {}, O = {} }
+	local ver, stamp
+	for line in f:lines() do
+		local k, rest = line:match("^(%S+) ?(.*)$")
+		if k == "v" then ver = tonumber(rest)
+		elseif k == "t" then stamp = tonumber(rest)
+		elseif k == "n" then d.n = tonumber(rest)
+		elseif k == "w" then d.w = tonumber(rest)
+		elseif k == "X" then d.X = rest
+		elseif k == "Z" then d.Z = rest      -- "cpu": the net runs on the processor (2026-12-20)
+		elseif k == "H" then
+			local s, c, a, b, m = rest:match("^(%S+) (%S+) (%S+) (%S+) (%S+)")
+			d.H = { s, tonumber(c) or 0, tonumber(a) or 1, tonumber(b) or 1, tonumber(m) or 1 }
+		elseif k == "I" then
+			local a, st, s = rest:match("^(%S+) (%S+) (%S+)")
+			if a then
+				local lv = {}
+				for i = 1, #s do
+					local ch = s:sub(i, i)
+					lv[i] = ch == "." and -1 or ((CH:find(ch, 1, true) or 1) - 1) / 35
+				end
+				d.I = { tonumber(a), tonumber(st), lv }
+			end
+		elseif k == "S" then
+			local a, title = rest:match("^(%S+) (.*)$")
+			if a then d.S[#d.S + 1] = { tonumber(a), title } end
+		elseif k == "L" then
+			local a, b, dk, kind, txt = rest:match("^(%S+) (%S+) (%S+) (%S+) ?(.*)$")
+			if a then d.L[#d.L + 1] = { tonumber(a), tonumber(b), tonumber(dk), kind, txt } end
+		elseif k == "V" or k == "N" or k == "P" then
+			-- the v2 decks: not drawn by v3
+		elseif k and d[k] then
+			local row = {}
+			for w in rest:gmatch("%S+") do row[#row + 1] = tonumber(w) or w end
+			d[k][#d[k] + 1] = row
+		end
+	end
+	f:close()
+	local now = mod.now_unix and mod.now_unix()
+	if ver ~= 2 or not stamp or (now and now - stamp > 3) then return nil end
+	return d
+end
+
+local S, n, nt
+local SM, FDT = {}, 0          -- arrival targets glide (the game updates them in steps, twice a second)
+
+local function glide(key, abs_t)
+	local v = SM[key]
+	if not v or math.abs(v - abs_t) > 6 then v = abs_t else v = v + (abs_t - v) * math.min(1, FDT * 3) end
+	SM[key] = v
+	return v
+end
+
+local function rect(x, y, w, h, a, c)
+	if n >= NR or a <= 0 then return end
+	if x < 0 then w = w + x; x = 0 end
+	if x + w > W then w = W - x end
+	if w <= 0 or h <= 0 then return end
+	n = n + 1
+	local s = S["r" .. n]
+	s.offset[1], s.offset[2] = x, y
+	s.size[1], s.size[2] = w, h
+	local col = s.color
+	col[1], col[2], col[3], col[4] = math.min(255, math.floor(a)), c[1], c[2], c[3]
+end
+
+local function text(str, x, y, size, a, c, align, w)
+	if nt >= NT or a <= 0 or not str or str == "" then return end
+	w = w or 320
+	if align == "right" then x = x - w elseif align == "center" then x = x - w / 2 end
+	if x > W - 10 or x + w < 10 then return end
+	nt = nt + 1
+	local s = S["t" .. nt]
+	mod._strip_w.content["t" .. nt] = str
+	s.offset[1], s.offset[2] = x, y
+	s.size[1], s.size[2] = w, size + 6
+	s.font_size = size
+	s.text_horizontal_alignment = align or "left"
+	local col = s.text_color
+	col[1], col[2], col[3], col[4] = math.min(255, math.floor(a)), c[1], c[2], c[3]
+end
+
+local function X(t) return NOW_X + t * PPS end
+
+local function span(a, b, y, h, al, c)
+	local x0, x1 = X(a), X(b)
+	rect(x0, y, math.max(1, x1 - x0), h, al, c)
+end
+
+local function ring(cx, cy, r, th, al, c)
+	rect(cx - r, cy - r, 2 * r, th, al, c)
+	rect(cx - r, cy + r - th, 2 * r, th, al, c)
+	rect(cx - r, cy - r, th, 2 * r, al, c)
+	rect(cx + r - th, cy - r, th, 2 * r, al, c)
+end
+
+local function diamond(cx, cy, r, al, c, hollow)       -- in 2 px rows (the UI draws rectangles only)
+	for y = -r, r - 1, 2 do
+		local hw = r - math.abs(y + 1)
+		if hollow then
+			rect(cx - hw - 1, cy + y, 2, 2, al, c)
+			rect(cx + hw - 1, cy + y, 2, 2, al, c)
+		else
+			rect(cx - hw, cy + y, 2 * hw, 2, al, c)
+		end
+	end
+end
+
+local function tri_down(cx, top, r, al, c)
+	for y = 0, 2 * r - 1, 2 do
+		local hw = r * (1 - y / (2 * r))
+		rect(cx - hw, top + y, math.max(1, 2 * hw), 2, al, c)
+	end
+end
+
+local function fit(str, px, size)                     -- words cut to the room they have (whole UTF-8 characters)
+	local room = math.floor(px / ((size or 12) * 0.56))
+	if #str <= room then return str end
+	if room < 4 then return "" end
+	local k = room - 2
+	while k > 1 and str:byte(k + 1) and str:byte(k + 1) >= 128 and str:byte(k + 1) < 192 do k = k - 1 end
+	return str:sub(1, k) .. ".."
+end
+
+local function lane_label(str, y, h, c, w)
+	rect(0, y, w or 80, h, 235, LABBG)
+	text(str, 6, y + h / 2 - 8, 11, 240, c)
+end
+
+local function draw(d, sh)
+	local fut = function(t) return t > 0 and 0.55 or 1 end          -- what is planned, not yet heard: dimmer
+	-- frame, the future tinted, the header
+	rect(0, 0, W, H, 165, BLACK)
+	rect(0, 0, W, 1, 160, GOLD)
+	rect(NOW_X, HEAD_H + 2, W - NOW_X, H - HEAD_H - 2, 12, WHITE)
+	text("CONDUCTOR AI", 8, 1, 14, 255, GOLD)
+	if d.H then
+		local c = STATE_COL[d.H[1]] or WHITE
+		rect(118, 4, 10, 12, 255, c)
+		text(d.H[1]:gsub("_", " "), 134, 1, 13, 240, WHITE)
+		local labels = { "drums", "bass", "melody" }
+		for i = 1, 3 do
+			local x = W - 330 + (i - 1) * 110
+			text(labels[i], x, 1, 11, 200, LABC)
+			rect(x + 50, 7, 50, 7, 60, WHITE)
+			rect(x + 50, 7, 50 * math.max(0, math.min(1, d.H[2 + i])), 7, 230, PARTC)
+		end
+	end
+	if d.X then text("next:  " .. d.X:lower(), 300, 1, 13, 255, GOLD, "left", 600) end
+	if d.Z == "cpu" then text("CPU", W - 375, 1, 13, 255, AMBER) end
+
+	-- the song's parts as runs: the file can give one part in several pieces; one run, one name (user: "build up, build
+	-- up, build up...")
+	local runs = {}
+	for _, u in ipairs(d.U) do
+		local r = runs[#runs]
+		if r and r[3] == u[3] and u[1] - r[2] < 1.5 then r[2] = math.max(r[2], u[2])
+		else runs[#runs + 1] = { u[1], u[2], u[3] } end
+	end
+	-- INTENSITY, under the crowd level in the same lane: the part's intensity (blue steps), the music's loudness (white)
+	local ih = IY1 - IY0 - 3
+	for _, u in ipairs(runs) do
+		local a, b, role = u[1] + sh, u[2] + sh, u[3]
+		local h = (0.12 + 0.88 * (ROLE_UP[role] or 0) / 4) * ih
+		local al = fut(a)
+		span(a, b, IY1 - h, h, 30 * al, STEPC)
+		span(a, b, IY1 - h, 1.5, 255 * al, STEPC)
+		local xa, xb = math.max(X(a), 0), X(b)
+		if xb - xa > 64 then text(ROLE_PART[role] or "", xa + 4, IY1 - 13, 10, 225 * al, STEPT, "left", xb - xa - 6) end
+	end
+	-- (2026-12-18 user: the white loudness line "is all over the joint and doesn't mean anything": dropped; it was also
+	-- most of the overlay's shapes)
+	-- GAME · crowd level, over it
+	for _, k in ipairs(d.K) do span(k[1] + sh, k[2] + sh, GY0, GY1 - GY0, 34, TIERC[0]) end
+	local gh = GY1 - GY0 - 3
+	local py
+	for i, g in ipairs(d.G) do
+		local t0 = g[1] + sh
+		local t1 = d.G[i + 1] and d.G[i + 1][1] + sh or math.min(sh, t0 + 0.3)
+		local h = (g[2] or 0) / 3 * gh
+		local y = GY1 - h
+		if h >= 0.5 then span(t0, math.max(t0 + 0.05, t1), y, h, 64, ORANGE) end
+		span(t0, math.max(t0 + 0.05, t1), y - 1, 1.5, 255, ORANGE)
+		if py and math.abs(py - y) > 1 then rect(X(t0), math.min(py, y), 1.2, math.abs(py - y), 255, ORANGE) end
+		py = y
+	end
+	local last_med = -1e9
+	for _, m in ipairs(d.M) do
+		local x, tier = X(m[1] + sh), m[2]
+		local c = TIERC[tier] or TIERC[2]
+		local word = MOMENT[m[4]] or tostring(m[4]):gsub("_", " ")
+		if tier >= 2 then
+			rect(x, GY1 - 8, 1.5, 8, 255, c)
+		else
+			rect(x - 0.5, GY0, tier == 0 and 2 or 1.5, GY1 - GY0, 255, c)
+			local row = tier == 0 and 0 or (1 + ((x - last_med < 90) and 1 or 0))
+			if tier == 1 then last_med = x end
+			text(word, x + 4, GY0 + row * 13 - 2, tier == 0 and 12 or 11, 245, c, "left", 160)
+		end
+	end
+	-- anticipation: arrivals ahead, a target with a line from now into it (solid = measured, hollow = forecast)
+	for _, e in ipairs(d.E) do
+		local t = glide("E" .. e[2], d.n + e[1]) - d.n + sh
+		if t > 0 then
+			local c = TCOL[e[2]] or WHITE
+			local y = GY0 + 7 + 10 * (TROW[e[2]] or 0)
+			local x = X(t)
+			rect(NOW_X, y, x - NOW_X, 1, 200, c)
+			rect(x, y - 7, 1, 15, 230, c)
+			rect(x - 4, y - 4, 9, 9, 240, c)
+			text(string.format("%s %.0fs", E_WORD[e[2]] or "", t), x + 8, y - 8, 11, 240, c, "left", 140)
+		end
+	end
+	for _, f in ipairs(d.F) do
+		local t = glide("F" .. f[2], d.n + f[1]) - d.n + sh
+		if t > 0 then
+			local c = TCOL[f[2]] or WHITE
+			local y = GY0 + 7 + 10 * (TROW[f[2]] or 0)
+			local x, a = X(t), 255 * math.min(1, 0.35 + f[3])
+			rect(NOW_X, y, x - NOW_X, 1, a * 0.45, c)
+			ring(x, y, 6, 2, a, c)
+			text(string.format("%s? %d%%", F_WORD[f[2]] or "", math.floor(f[3] * 100 + 0.5)), x + 9, y - 8, 11, a, c, "left", 140)
+		end
+	end
+	-- reactions: the moment -> where the AI's answer landed (amber, between the game and the music)
+	for _, r in ipairs(d.R) do
+		local xa, xb = X(r[1] + sh), X(r[2] + sh)
+		rect(xa, GY1 + 1, math.max(1, xb - xa), 2, 220, AMBER)
+		rect(xb - 1, GY1 - 2, 2, 6, 220, AMBER)
+	end
+
+	-- the song band
+	for i, s in ipairs(d.S) do
+		local a = s[1] + sh
+		local b = d.S[i + 1] and d.S[i + 1][1] + sh or AHEAD
+		local xa, xb = X(a), X(b)
+		if xb > 0 and xa < W then
+			rect(xa, SY0, xb - xa - 1, SY1 - SY0, (i % 2 == 0 and 48 or 28) * (a > 0 and 1.6 or 1), SONGC)
+			if xb - math.max(xa, 0) > 60 then
+				local room = math.min(420, xb - math.max(xa, 0) - 10)
+				text(fit(s[2], room, 12), math.max(xa, 0) + 6, SY0 - 1, 12, 245 * fut(a), SONGT, "left", room)
+			end
+		end
+	end
+
+	-- CONDUCTOR: the moves
+	local mid = (MY0 + MY1) / 2
+	local labs = {}
+	local function mlabel(str, x, c, al) labs[#labs + 1] = { x, str, c, al } end
+	for _, l in ipairs(d.L) do
+		local a, b, kind = l[1] + sh, l[2] + sh, l[4]
+		local xa, xb = X(a), X(b)
+		local planned = l[1] > 0
+		local al = planned and 200 or 255
+		if kind == "song" or kind == "jump" then
+			local c = kind == "song" and SONGC or JUMPC
+			if xb - xa > 2 then rect(xa, mid - 3, xb - xa, 6, planned and 70 or 140, c) end
+			if kind == "song" then rect(xa - 1, SY0, 2, MY1 - SY0, al, c) end
+			diamond(xa, mid, 7, al, c, planned)
+			local word
+			if kind == "song" then word = planned and "planned song change" or "song change"
+			else
+				local to = (l[5] or ""):match("JUMP → (%S+)")
+				local rw = { CALM = "calm part", BRIDGE = "bridge", BUILD = "build-up", FIGHT = "fight part", HORDE = "big part", PEAK = "peak" }
+				word = "jump" .. (to and rw[to] and (" → " .. rw[to]) or "")
+				if planned then word = "planned " .. word end
+			end
+			mlabel(word, xa + 10, c, al)
+		elseif kind == "loop" then
+			rect(xa - 0.5, MY0 + 2, 1.5, 6, 200, PARTC)
+		end
+	end
+	for _, o in ipairs(d.O) do
+		local x = X(o[1] + sh)
+		tri_down(x, mid - 5, 5, 255, PARTC)
+		mlabel(o[2] .. (o[3] == 0 and " taken out" or " turned down"), x + 8, PARTC, 240)
+	end
+	for _, a in ipairs(d.A) do
+		local t0, t1, k = a[1] + sh, a[2] + sh, a[3]
+		local al = 255 * fut(t0)
+		if k == "riser" or k == "fill" then                 -- the build into the hit, then the hit
+			local L = (t1 - t0) / 4
+			for i = 1, 4 do span(t0 + (i - 1) * L, t0 + i * L, MY1 - 1 - 2.5 * i, 2.5 * i, al * 0.6, HITC) end
+			rect(X(t1) - 1.5, mid - 5, 3, 10, al, HITC)
+		elseif k == "out" then
+			tri_down(X(t0), mid - 5, 5, 255, PARTC)
+		else
+			if k == "hook" or k == "hot" or k == "calm" then span(t0, t1, MY1 - 4, 2.5, al * 0.7, HITC) end
+			local big = k == "big" or k == "stinger"
+			rect(X(t0) - 1, big and MY0 + 1 or mid - 5, 2, big and MY1 - MY0 - 2 or 10, al, HITC)
+		end
+		if k ~= "hit" then mlabel(ACC[k] or k, X(k == "riser" and t1 or t0) + 6, HITC, al) end
+	end
+
+	table.sort(labs, function(p, q) return p[1] < q[1] end)
+	local free = -1e9
+	for i, l in ipairs(labs) do
+		local nxt = labs[i + 1] and labs[i + 1][1] or W
+		if l[1] >= free then
+			local room = math.max(nxt - l[1] - 6, 90)
+			local str = fit(l[2], math.min(room, 170), 11)
+			if str ~= "" then
+				text(str, l[1], mid - 8, 11, l[4], l[3], "left", 170)
+				free = l[1] + #str * 6.2 + 6
+			end
+		end
+	end
+
+	-- the song's parts, bar lines, drums / bass / melody
+	for _, u in ipairs(runs) do
+		local a, b = u[1] + sh, u[2] + sh
+		span(a, b, QY0, QY1 - QY0, (a > 0 and 150 or 235), ROLE_COL[u[3]] or ROLE_COL[0])
+	end
+	for _, b in ipairs(d.B) do
+		local x = X(b[1] + sh)
+		if x > NOW_X then
+			rect(x, QY0, 1, QY1 - QY0, 160, BLACK)
+			rect(x, PY0, 1, 3 * PH, 70, GRID)
+		end
+	end
+	for k = 1, 3 do
+		local y = PY0 + (k - 1) * PH
+		for i, r in ipairs(d.D) do
+			local a = r[1] + sh
+			local b = d.D[i + 1] and d.D[i + 1][1] + sh or AHEAD
+			local lv = math.max(0, math.min(1, r[k + 1] or 1))
+			if b > a then
+				-- the past as heard; what is ahead (the level now, and ramps the player already has) dimmer
+				local a0, b0 = a, math.min(b, 0)
+				if b0 > a0 then span(a0, b0, y + 1, PH - 2, 255 * (0.08 + 0.62 * lv), PARTC) end
+				local a1 = math.max(a, 0)
+				if b > a1 then span(a1, b, y + 1, PH - 2, 140 * (0.08 + 0.62 * lv), PARTC) end
+				if lv <= 0.15 then span(a, b, y + PH / 2 - 1, 2, 255, REDC) end
+			end
+		end
+	end
+
+	-- lane labels (as on the marking page), now
+	lane_label("CONDUCTOR", MY0 + 5, MY1 - MY0 - 10, SONGC)
+	rect(0, PY0, 52, 3 * PH, 235, LABBG)
+	local pn = { "drums", "bass", "melody" }
+	for k = 1, 3 do text(pn[k], 5, PY0 + (k - 1) * PH - 4, 10, 235, LABC, "left", 60) end
+	rect(0, GY0 + 1, 150, 14, 235, LABBG)
+	text("crowd", 6, GY0 + 1, 11, 240, ORANGE)
+	text("music intensity", 52, GY0 + 1, 11, 240, STEPC)
+	rect(NOW_X - 1, HEAD_H + 2, 2, H - HEAD_H - 2, 235, WHITE)
+	tri_down(NOW_X, HEAD_H + 1, 6, 255, WHITE)            -- the playhead, as on the marking page
+end
+
+mod.strip_update = function(self, dt)
+	if not self._v3_said then self._v3_said = true; mod:info("[Conductor] AI strip v3 drawing (marking-page lanes)") end
+	if not self._clock then self._read_t, self._clock, self._fresh = 0, 0, 0 end
+	-- this version's own widget (shapes + words), made once per version, the element's first one hidden
+	if self._strip_ver ~= VER then
+		local old = self._widgets_by_name.strip
+		if old then old.visible = false end
+		if self._strip2 then
+			for i, w in ipairs(self._widgets) do if w == self._strip2 then table.remove(self._widgets, i) break end end
+		end
+		local w = UIWidget_.init("conductor_strip2", definition())
+		self._widgets[#self._widgets + 1] = w
+		self._widgets_by_name.conductor_strip2 = w
+		self._strip2, self._strip_ver = w, VER
+	end
+	local w = self._strip2
+	self._clock = self._clock + dt
+	self._fresh = self._fresh + dt
+	self._read_t = self._read_t + dt
+	if self._read_t >= 0.1 then
+		self._read_t = 0
+		local d = read_strip()
+		if d and d.n then
+			local off = d.n - self._clock      -- a file is read some time after it was written: the smallest lag is the truth
+			if not self._off or off > self._off or self._off - off > 1 then self._off = off end
+			self._d, self._fresh = d, 0
+		elseif self._fresh > 3 then
+			self._d = nil
+		end
+	end
+	if self._off then self._off = self._off - 0.002 * dt end
+	if not self._d or not self._off then
+		w.visible = false
+		return
+	end
+	w.visible = true
+	S, n, nt, FDT = w.style, 0, 0, dt
+	mod._strip_w = w
+	local age = (self._clock + self._off) - self._d.n
+	local ok, err = pcall(draw, self._d, -math.max(0, math.min(age, 1.5)))
+	if not ok and not self._told then
+		self._told = true
+		mod:info("[Conductor] AI strip: %s", tostring(err))
+	end
+	for i = n + 1, NR do
+		local s = S["r" .. i]
+		if s.size[1] == 0 then break end
+		s.size[1], s.size[2] = 0, 0
+		s.color[1] = 0
+	end
+	for i = nt + 1, NT do
+		if w.content["t" .. i] == "" then break end
+		w.content["t" .. i] = ""
+	end
+	w.dirty = true
+end
+-- <<< AI strip drawing v3
+end
+-- ─── The HUD switch (2026-12-19): "Show the Conductor HUD", default off ──────────────────────────────────────────
+-- Everything Conductor draws is one switch: the strip across the top, the decision list under the kill feed and the
+-- playlist download bar. Chat lines are not HUD. validation_function is asked by the game's HUD when it builds its
+-- elements, so while off nothing of ours is created, updated or drawn. A change re-injects the three elements.
+local HUD_ON = function() return mod:get("show_hud") == true end
+local HUD_ELEMENTS = {
+	{ class_name = "HudElementConductorStrip", filename = "conductor/scripts/mods/conductor/HudElementConductorStrip",
+	  use_hud_scale = true, visibility_groups = { "alive", "dead", "tactical_overlay" }, validation_function = HUD_ON },
+	{ class_name = "HudElementConductorViz", filename = "conductor/scripts/mods/conductor/HudElementConductorViz",
+	  use_hud_scale = true, visibility_groups = { "alive", "dead", "tactical_overlay" }, validation_function = HUD_ON },
+	{ class_name = "HudElementConductorProgress", filename = "conductor/scripts/mods/conductor/HudElementConductorProgress",
+	  use_hud_scale = true, visibility_groups = { "alive", "dead", "tactical_overlay", "communication_wheel" }, validation_function = HUD_ON },
+}
+
+mod.refresh_hud = function()
+	local dmf = get_mod("DMF")
+	if dmf and dmf.remove_injected_hud_elements then pcall(dmf.remove_injected_hud_elements, mod) end   -- first: a second register throws "already exists"
+	for _, def in ipairs(HUD_ELEMENTS) do
+		local ok, err = pcall(mod.register_hud_element, mod, def)
+		if not ok then mod:info("[Conductor] HUD element %s: %s", def.class_name, tostring(err)) end
+	end
+end
+mod.toggle_hud = function()
+	mod:set("show_hud", not (mod:get("show_hud") == true), true)     -- true: on_setting_changed runs
+end
+mod.refresh_hud()
 
 mod.on_setting_changed = function(setting_id)
+	if type(setting_id) == "string" and setting_id:sub(1, 8) == "dv_open_" then return end   -- the list's open / closed rows (also nil from on_enabled)
+	if setting_id == "show_hud" then mod.refresh_hud() end
 	if setting_id == "add_playlist" or setting_id == "add_youtube" then
 		local url = mod:get(setting_id)
 		if type(url) == "string" and url:match("%S") then

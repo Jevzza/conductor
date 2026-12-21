@@ -27,7 +27,81 @@ for i, pl in ipairs(lists) do
 	playlist_options[i] = { text = "playlist_opt_" .. i, value = pl.name }
 end
 
-return {
+-- Downvoted songs (the app writes %TEMP%\conductor_downvotes.txt: "id|playlist|title" per line).
+-- This must never throw at game start: a DMF validation error takes the whole options page down, so any problem
+-- here leaves the section out.
+local function read_downvotes()
+	local rows, seen, text = {}, {}, ""
+	pcall(function()
+		local os_ = Mods and Mods.lua and Mods.lua.os
+		local io_ = Mods and Mods.lua and Mods.lua.io
+		local dir = os_ and (os_.getenv("TEMP") or os_.getenv("TMP"))
+		local f = io_ and dir and io_.open(dir .. "\\conductor_downvotes.txt", "r")
+		if not f then return end
+		text = f:read("*a") or ""
+		f:close()
+		for line in text:gmatch("[^\r\n]+") do
+			local id, playlist, title = line:match("^(%x%x%x%x%x%x%x%x)|([^|]*)|(.*)$")
+			if id and playlist ~= "" and title ~= "" and not seen[id] then
+				seen[id] = true
+				rows[#rows + 1] = { id = id, playlist = playlist, title = title }
+			end
+		end
+	end)
+	return rows, text
+end
+
+local function name_hash(s)                 -- a playlist's setting id: "A B" and "A_B" must not collide
+	local h = 5381
+	for i = 1, #s do h = (h * 33 + s:byte(i)) % 4294967296 end
+	return string.format("%08x", h)
+end
+
+local function downvote_section(rows)
+	if #rows == 0 then return nil end
+	local order, by, used = {}, {}, {}
+	for _, r in ipairs(rows) do
+		if not by[r.playlist] then by[r.playlist] = {}; order[#order + 1] = r.playlist end
+		table.insert(by[r.playlist], r)
+	end
+	local lists_ = {}
+	for _, pl in ipairs(order) do
+		local songs = {}
+		for _, r in ipairs(by[pl]) do
+			songs[#songs + 1] = {
+				setting_id    = "dv_song_" .. r.id,
+				type          = "button",
+				localize      = false,
+				title         = r.title,
+				tooltip       = "Press X to bring this song back into " .. pl .. ".",
+				button_text   = "X",
+				function_name = "undownvote_" .. r.id,
+			}
+		end
+		local id, n = "dv_open_" .. name_hash(pl), 0
+		while used[id] do n = n + 1; id = "dv_open_" .. name_hash(pl) .. "_" .. n end
+		used[id] = true
+		lists_[#lists_ + 1] = {
+			setting_id    = id,
+			type          = "checkbox",
+			localize      = false,
+			title         = string.format("%s (%d)", pl, #songs),
+			tooltip       = "On: show this playlist's downvoted songs. Off: hide them.",
+			default_value = false,
+			sub_widgets   = songs,
+		}
+	end
+	return { setting_id = "downvoted_songs", type = "group", sub_widgets = lists_ }
+end
+
+mod._dv_rows, mod._dv_text = read_downvotes()
+local dv_section = nil
+do
+	local ok, sec = pcall(downvote_section, mod._dv_rows)
+	if ok then dv_section = sec else mod._dv_rows, mod._dv_text = {}, "" end
+end
+
+local data = {
 	name         = mod:localize("mod_title"),
 	description  = mod:localize("mod_description"),
 	is_togglable = true,
@@ -76,6 +150,15 @@ return {
 				default_value   = {},
 			},
 			{
+				setting_id      = "downvote_song",
+				tooltip         = "downvote_song_desc",
+				type            = "keybind",
+				keybind_trigger = "pressed",
+				keybind_type    = "function_call",
+				function_name   = "downvote_song",
+				default_value   = {},    -- unbound: the player binds it
+			},
+			{
 				setting_id    = "auto_start",
 				tooltip       = "auto_start_desc",
 				type          = "checkbox",
@@ -108,64 +191,19 @@ return {
 				default_value = true,
 			},
 			{
-				setting_id      = "thumbs_up",
-				tooltip         = "thumbs_up_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "thumbs_up",
-				default_value   = {},
-			},
-			{
-				setting_id      = "thumbs_down",
-				tooltip         = "thumbs_down_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "thumbs_down",
-				default_value   = {},
-			},
-			{
-				setting_id      = "change_up",
-				tooltip         = "change_up_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "change_up",
-				default_value   = {},
-			},
-			{
-				setting_id      = "change_down",
-				tooltip         = "change_down_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "change_down",
-				default_value   = {},
-			},
-			{
-				setting_id      = "timing_up",
-				tooltip         = "timing_up_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "timing_up",
-				default_value   = {},
-			},
-			{
-				setting_id      = "timing_down",
-				tooltip         = "timing_down_desc",
-				type            = "keybind",
-				keybind_trigger = "pressed",
-				keybind_type    = "function_call",
-				function_name   = "timing_down",
-				default_value   = {},
-			},
-			{
-				setting_id    = "visualiser",
-				tooltip       = "visualiser_desc",
+				setting_id    = "show_hud",
+				tooltip       = "show_hud_desc",
 				type          = "checkbox",
-				default_value = true,
+				default_value = false,   -- off unless the player turns it on (a new id: a saved value of the old ai_strip / visualiser must not carry over)
+			},
+			{
+				setting_id      = "toggle_hud",
+				tooltip         = "toggle_hud_desc",
+				type            = "keybind",
+				keybind_trigger = "pressed",
+				keybind_type    = "function_call",
+				function_name   = "toggle_hud",
+				default_value   = {},
 			},
 			{
 				setting_id    = "echo_states",
@@ -185,3 +223,6 @@ return {
 		},
 	},
 }
+
+if dv_section then table.insert(data.options.widgets, dv_section) end
+return data

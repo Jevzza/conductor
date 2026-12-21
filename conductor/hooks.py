@@ -115,7 +115,7 @@ def candidates(track, k: int = 5) -> list[dict]:
     over the song; the song's vocal call-outs join as candidates."""
     import librosa
     from . import routes
-    from .states import role_of
+    from .song_roles import role_of
     y = routes._audio(track)
     st = routes._stem(track)
     mixm = y.mean(1)
@@ -260,7 +260,7 @@ def melodic(track, t: float, n: int) -> np.ndarray:
 
 if __name__ == "__main__":
     import time
-    from .ab import training_library
+    from .train_libs import training_library
     lib = training_library()
     t0 = time.time()
     for k, T in enumerate(lib.tracks):

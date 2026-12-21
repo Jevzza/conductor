@@ -2,7 +2,6 @@
 
   python -m conductor analyze  --music <music folder>
   python -m conductor run      --music <music folder> --profile profiles/darktide.json [--player local|spotify|none]
-  python -m conductor replay   --music ... --profile ... recorded_events.jsonl
   python -m conductor spotify-link --music ... --client-id XXXX
   python -m conductor watch    [--events path]      # just print what the bridge sends
 """
@@ -15,46 +14,12 @@ import re
 import sys
 import time
 
-from .director import Director
-from .events import DEFAULT_EVENT_PATH, FileTail, replay
-from .ratings import BAN, LIKE, NEUTRAL, Ratings
+from .events import DEFAULT_EVENT_PATH, FileTail
 from .library import Library
-from .profile import GameState, Profile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CACHE = os.path.join(HERE, "cache")
 DEFAULT_PROFILE = os.path.join(HERE, "profiles", "darktide.json")
-# Plain text so the game bridge can read it trivially: line 1 = title, line 2 = rating (-1/0/1).
-STATUS_PATH = os.path.join(os.environ.get("TEMP", "/tmp"), "conductor_status.txt")
-RATING_WORD = {LIKE: "liked", NEUTRAL: "neutral", BAN: "banned"}
-
-
-def _ratings(args) -> Ratings:
-    return Ratings(os.path.join(args.cache, "ratings.json"))
-
-
-def _write_status(track, ratings: Ratings) -> None:
-    try:
-        tmp = STATUS_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"{track.title}\n{ratings.get(track.path)}\n" if track else "\n0\n")
-        os.replace(tmp, STATUS_PATH)
-    except OSError:
-        pass
-
-
-def _handle_user(ev, player, director, ratings: Ratings) -> None:
-    if ev.data.get("action") != "rate":
-        return
-    value = ev.data.get("value")
-    track = player.now_playing() or director.track
-    if track is None or value not in (LIKE, BAN):
-        return
-    new = ratings.rate(track.path, track.title, value)
-    print(f"★ {RATING_WORD[new]}: {track.title}")
-    if new == BAN:
-        director.skip()
-
 
 def _library(args) -> Library:
     lib = Library.build(args.music, args.cache, progress=lambda m: print(m, file=sys.stderr))
@@ -88,56 +53,22 @@ def cmd_run(args):
     run(args)
 
 
-def cmd_ratings(args):
-    ratings = _ratings(args)
-    if args.clear:
-        needle = args.clear.lower()
-        hits = [(p, v) for p, v in ratings.items() if needle in v["title"].lower()]
-        for p, v in hits:
-            ratings.set(p, v["title"], NEUTRAL)
-            print(f"cleared ({RATING_WORD[v['rating']]}): {v['title']}")
-        if not hits:
-            print(f"no rated song matches '{args.clear}'")
+def cmd_downvotes(args):
+    from .downvotes import DEFAULT_PATH, Downvotes
+    dv = Downvotes(DEFAULT_PATH)
+    if args.remove:
+        gone = dv.remove_matching(args.remove)
+        dv.write_mirror()
+        for e in gone:
+            print(f"back in {e['playlist']}: {e['title']}")
+        if not gone:
+            print(f"no downvoted song matches '{args.remove}'")
         return
-    items = ratings.items()
-    if not items:
-        print("no ratings yet")
-    for _, v in items:
-        print(f"{'👍' if v['rating'] == LIKE else '👎'}  {v['title']}")
-
-
-def cmd_replay(args):
-    """Run a recorded bridge log through the director on a simulated clock (no audio)."""
-    from .players import NullPlayer
-    lib = _library(args)
-    prof = Profile.load(args.profile, getattr(args, "direction", "conductor"))
-    state = GameState(prof)
-    from .ratings import Ratings
-    director = Director(lib, ratings=Ratings(os.path.join(args.cache, "ratings.json")))
-    for k, v in prof.tuning.items():
-        setattr(director.tune, k, v)
-    clock = [0.0]
-    player = NullPlayer(clock=lambda: clock[0])
-    last_intent = None
-
-    def step(until: float):
-        while clock[0] < until:
-            cue = director.tick(state.intent(clock[0]), clock[0], player.position())
-            if cue:
-                print(f"{clock[0]:8.1f}s", end="")
-                player.play(cue)
-            clock[0] += 0.5
-
-    for ev in replay(args.log):
-        t = ev.data.get("t")
-        if t is not None and t > clock[0]:
-            step(t)
-        state.apply(ev, clock[0])
-        intent = state.intent(clock[0])
-        if intent != last_intent and intent is not None and not args.quiet:
-            print(f"{clock[0]:8.1f}s ◆ {intent.describe()}")
-            last_intent = intent
-    step(clock[0] + 30)
+    rows = dv.rows()
+    if not rows:
+        print("no downvoted songs")
+    for _, pl, title in rows:
+        print(f"{pl}: {title}")
 
 
 def _norm(s: str) -> str:
@@ -199,13 +130,8 @@ def main(argv=None):
     r.add_argument("--background", action="store_true",
                    help="started by the game mod: log to cache/conductor.log, exit when the game closes")
     r.set_defaults(fn=cmd_run)
-    rp = sub.add_parser("replay"); music(rp)
-    rp.add_argument("--profile", default=DEFAULT_PROFILE); rp.add_argument("log")
-    rp.add_argument("--quiet", action="store_true", help="only print music changes")
-    rp.add_argument("--direction", default="conductor", choices=["conductor", "native"])
-    rp.set_defaults(fn=cmd_replay)
-    rt = sub.add_parser("ratings", help="list ratings, or --clear <title text> to reset songs to neutral")
-    rt.add_argument("--clear", metavar="TITLE"); rt.set_defaults(fn=cmd_ratings)
+    rt = sub.add_parser("downvotes", help="list the downvoted songs per playlist, or --remove <title text> to bring songs back")
+    rt.add_argument("--remove", metavar="TEXT"); rt.set_defaults(fn=cmd_downvotes)
     ig = sub.add_parser("ingest", help="download (optional) and fully analyse a playlist folder")
     ig.add_argument("--music", required=True, help="playlist folder (created if missing)")
     ig.add_argument("--spotify", help="Spotify playlist URL to download into the folder with spotDL")

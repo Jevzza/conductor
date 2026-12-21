@@ -1,4 +1,4 @@
-"""SURF for the judge (plan stage R4, docs/self_training_plan.md). Training-only.
+"""SURF for the judge (plan stage R4, docs/ARCHITECTURE.md). Training-only.
 
 Park et al., ICLR 2022 (arXiv 2203.10050): with few human labels, grow the reward model with
   (a) pseudo-labels: unlabeled pairs the current model is confident about become training pairs;

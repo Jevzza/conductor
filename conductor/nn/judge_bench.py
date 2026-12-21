@@ -1,4 +1,4 @@
-"""Judge bench (plan stage R0, docs/self_training_plan.md): one fixed test for every reward-model change.
+"""Judge bench (plan stage R0, docs/ARCHITECTURE.md): one fixed test for every reward-model change.
 
   moments      5-fold CV by moment on the rated moment options (fixed folds and seeds): pairs ordered like the
                trainer, and the rating of the judge's #1 pick

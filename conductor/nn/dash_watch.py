@@ -19,7 +19,7 @@ from .seam import HERE
 
 OUT = os.path.join(HERE, "review", "nn", "sys.json")
 STATUS = os.path.join(HERE, "review", "nn", "status.json")
-LOGS = [os.path.join(HERE, "cache", "nn", f) for f in ("pass9_chain.log",)]
+LOGS = [os.path.join(HERE, "cache", "nn", f) for f in ("pass16_chain.log",)]
 MATCH = ("conductor.nn.conductor_net", "conductor.nn.selftrain", "conductor.net_director snippet")
 EVERY = 2.0
 HISTF = os.path.join(HERE, "review", "nn", "phase_hist.json")

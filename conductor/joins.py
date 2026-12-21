@@ -70,7 +70,7 @@ def _bar_offset(track, t) -> float:
 
 
 def _role(track, t):
-    from .states import role_of
+    from .song_roles import role_of
     return role_of(track.segment_at(t + 0.05)) or "skip"
 
 

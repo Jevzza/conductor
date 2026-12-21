@@ -1,4 +1,8 @@
-"""The Director: decides what plays, given the game's Intent and the analysed Library.
+"""The first rule-based Director (2026-11). TRAINING-DATA TOOL ONLY: it no longer plays anything live - the Conductor
+net is the only thing that picks music (net_director.py). It is kept because the StateDirector replay (states.py,
+moments.replay) still runs old recorded missions through it to rebuild what played in them for training.
+
+The Director: decides what plays, given the game's Intent and the analysed Library.
 
 This is game-agnostic. It mirrors how adaptive game scores behave:
   * a scene change (menu → mission, mission → victory) gets a new piece of music
@@ -11,6 +15,8 @@ This is game-agnostic. It mirrors how adaptive game scores behave:
 """
 from __future__ import annotations
 
+import json
+import os
 import random
 
 import numpy as np
@@ -19,40 +25,13 @@ from dataclasses import dataclass
 
 from .library import Library, Segment, Track
 from .profile import Intent
-from .ratings import BAN, LIKE, Ratings
 
 
 SCENE_KEEP = True     # user 2026-11-22: screens change PARTS of the song, never the song (lobby -> Valkyrie -> mission)
 SCENE_HOLD = 20.0     # seconds: a menu/transit scene change this soon after the last one keeps the song
 
 
-@dataclass
-class Cue:
-    track: Track
-    start: float          # seconds into the track (for action="loop": the loop start)
-    fade: float           # crossfade duration
-    delay: float          # wait this long (to hit a bar line) before starting
-    reason: str
-    action: str = "play"  # play | loop (hold the current section with a seamless loop, no restart)
-    loop: tuple[float, float] | None = None   # loop region for action="loop"
-    at: float | None = None   # switch exactly when the current song reaches this position (a beat)
-    curve: str = "power"      # crossfade shape: "linear" for near-identical audio (jump points)
-    style: str = "punch"      # seam | blend | punch | plain (see LocalPlayer)
-    fade_in: float | None = None   # seconds the destination fades in BEFORE the beat (None: player default)
-    ring: bool = False        # the old part has a hit right on the switch: let it ring out instead of ducking it
-    layer: float | None = None   # action="layer": drums+bass level (1 = full song, lower = lull)
-    bridge: tuple | None = None  # (call-out file, seconds): played so that it ENDS on the switch beat
-    sync: tuple[float, float] | None = None   # catch-up: (old song time, new song time) that coincide; start now, in phase
-    route: dict | None = None    # learned join (policy.py): {style, dur, fallback} built by routes._join
-
-    def describe(self) -> str:
-        if self.action == "loop":
-            a, b = self.loop
-            return f"{self.reason:<14} ⟲ {self.track.title} looping {a:.1f}-{b:.1f}s ({b - a:.1f}s)"
-        seg = self.track.segment_at(self.start)
-        join = f" join={self.route['style']}" if self.route else ""
-        return (f"{self.reason:<14} → {self.track.title} @ {self.start:.0f}s "
-                f"[{seg.role}/{seg.label} e={seg.energy:.2f}] fade={self.fade:.1f}s delay={self.delay:.2f}s{join}")
+from .cue import Cue  # noqa: E402,F401  (moved to cue.py; kept here for the replay tools)
 
 
 @dataclass
@@ -103,7 +82,6 @@ class Tuning:
     catchup: float = 0.6         # fight starts just after the old song's big beat: join as if we'd switched on it
     tail_max: float = 1.5        # punch transitions: longest the old part's bass-less tail lingers
     switch_tail: float = 2.0     # …when it's a different song
-    like_bonus: float = 0.3      # how strongly a thumbs-up song is favoured among similar fits
     skip_fade: float = 1.5
     scene_settle: float = 0.0    # a new scene must hold this long before the music follows (menus flicker)
     max_loop_time: float = 45.0  # never hold one loop longer than this…
@@ -126,11 +104,37 @@ class Tuning:
     song_stay_bonus: float = 0.6
 
 
+
+_RECENT_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "live", "recent_songs.json")
+
+
+def _load_recent() -> list:
+    """Songs played in the last 12 h, oldest first (2026-12-15 user: "I'm sick of hearing the same song over and over")."""
+    try:
+        import time as _t
+        d = json.load(open(_RECENT_FILE, encoding="utf-8"))
+        return [p for p, w in d if _t.time() - w < 12 * 3600]
+    except Exception:
+        return []
+
+
+def _save_recent(recent) -> None:
+    try:
+        import time as _t
+        old = {p: w for p, w in (json.load(open(_RECENT_FILE, encoding="utf-8")) if os.path.exists(_RECENT_FILE) else [])}
+        now = _t.time()
+        out = [(p, old.get(p, now)) for p in list(recent)[:-1]] + [(list(recent)[-1], now)]
+        os.makedirs(os.path.dirname(_RECENT_FILE), exist_ok=True)
+        json.dump(out, open(_RECENT_FILE, "w", encoding="utf-8"))
+    except Exception:
+        pass
+
+
 class Director:
     def __init__(self, library: Library, tuning: Tuning | None = None, seed: int | None = None,
-                 ratings: Ratings | None = None):
+                 downvotes=None, ratings=None):
         self.lib = library
-        self.ratings = ratings
+        self.downvotes = downvotes if downvotes is not None else ratings   # `ratings=` kept as an alias (net_director.py still passes it)
         self._skip_requested = False
         self.family: str | None = None
         self._pending_scene: tuple[str, float] | None = None
@@ -141,6 +145,7 @@ class Director:
         self.last_change = -1e9
         self.gap_since: float | None = None
         self.recent: deque[str] = deque(maxlen=self.tune.history)
+        self.recent.extend(_load_recent())             # 2026-12-15: every restart opened on the same song (memory was empty)
         self.was_urgent = False
         self.mode = "explore"
         self._energy_s: float | None = None
@@ -189,6 +194,8 @@ class Director:
                 cost += 0.5 * (1 - runway / self.tune.min_runway) + 0.2
         if track.path in self.recent and track is not self.track:
             cost += self.tune.repeat_penalty
+        if self.track is None:                   # 2026-12-15: the first song after a start was the same one every time
+            cost += self.rng.random() * 0.6
         if self.track is not None and track is not self.track and not self.tempo_ok(self.track, track):
             cost += self.tune.tempo_cost
         if intent.dynamic and track is not self.track:
@@ -200,8 +207,6 @@ class Director:
             cost += w * (1.0 - float(cur.timbre @ seg.timbre)) / 2
         if cur is not None and cur.label == "build" and seg.label in ("release", "calm"):
             cost += 0.5                  # a build-up must pay off, not fall into a calm-down
-        if self.ratings is not None and self.ratings.get(track.path) == LIKE:
-            cost -= self.tune.like_bonus
         if seg.loop is not None:
             cost -= 0.1              # loopable sections can be held as long as the moment lasts
         used = self.section_used.get((track.path, seg.start))
@@ -291,7 +296,7 @@ class Director:
         for track in ([only] if only else self.lib.tracks):
             if track is exclude:
                 continue
-            if self.ratings is not None and self.ratings.get(track.path) == BAN:
+            if self.downvotes is not None and self.downvotes.has(track):
                 continue
             if track.tier < min_tier:
                 continue
@@ -1231,6 +1236,7 @@ class Director:
         self._layer = 1.0
         if track is not self.track:
             self.recent.append(track.path)
+            _save_recent(self.recent)
             self.song_since = now
         self.loop, self.loop_seg = None, None
         if track is not self.track:

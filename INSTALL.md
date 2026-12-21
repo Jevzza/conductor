@@ -12,10 +12,9 @@ It comes in two forms, from the same folder:
 ## What you need
 
 - Windows 10 or 11, 64-bit.
-- An NVIDIA GPU (GeForce GTX 16 series, RTX 20 series or newer) to get new songs ready in reasonable time. Playing songs that are already processed works on any PC.
-  - **AMD on Windows:** Conductor works, but new songs are processed on the CPU, several minutes each, and the neural net stays off.
-  - **AMD on Linux:** Radeon RX 7000 / 9000 cards process songs on the card. The neural net stays off.
-- For Conductor's neural net: one of those cards with **8 GB of memory or more**. See [The neural net](#the-neural-net). Without it everything still works, with simpler built-in rules choosing the music.
+- **A graphics card with 8 GB of memory or more:** NVIDIA (GeForce GTX 16 series, RTX 20 series or newer), or AMD on Linux (Radeon RX 7000 / 9000; this setup is untested). Conductor's neural net chooses all the music and needs it. See [The neural net](#the-neural-net).
+  - **No such card:** Conductor stays off and the game's own music plays. It tells you once in the game chat.
+  - **AMD on Windows:** not supported.
 - About 6 GB of free disk space, plus about 10 MB per song.
 - An internet connection for the first start and for adding playlists.
 - **In-game only:** the Darktide Mod Framework (DMF) and the Darktide Mod Loader, the same as any other Darktide mod.
@@ -51,9 +50,9 @@ Conductor plays from **playlists**. A playlist can come from any of three source
 | **YouTube Music / YouTube** | Paste a playlist link. Conductor downloads the songs. |
 | **Your own files** | Make a new folder inside `mods\conductor\data\playlists\`, for example `data\playlists\My Battle Mix\`, and copy your songs into it (mp3, m4a, flac, ogg, opus or wav). |
 
-Every new song gets **processed** once: Conductor finds its beats, sections and instruments. This is the slow part. Expect it to take a while for a big playlist, even on an NVIDIA GPU. A progress bar shows how far along it is, and Conductor switches to the playlist by itself when it's done. Adding the same link again later only fetches the new songs.
+Every new song gets **processed** once: Conductor finds its beats, sections and instruments. This is the slow part. Expect it to take a while for a big playlist, even with a fast graphics card. A progress bar shows how far along it is, and Conductor switches to the playlist by itself when it's done. Adding the same link again later only fetches the new songs.
 
-The last step, "getting the neural net ready", teaches the neural net your songs. It needs the graphics card.
+The last step, "getting the neural net ready", gets what the neural net needs to know about your songs. It needs the graphics card.
 
 A folder of your own files shows up in the playlist list marked **"not processed - pick to process"**. Pick it and processing starts.
 
@@ -68,22 +67,25 @@ Open **Options → Mods → Conductor**. The main settings:
 - **Next playlist** (key): switch playlists on the fly.
 - **Replace game music**: silences Darktide's own score while Conductor plays. Your in-game Music volume slider then controls Conductor.
 - **Conductor level**: make your music louder or quieter relative to the game.
-- **Gameplay music direction**:
-  - *Conductor* anticipates fights and changes songs as they escalate.
-  - *Native game* follows Darktide's own music states exactly.
-- **Thumbs up / Thumbs down current song** (keys):
-  - Thumbs up plays a song more often.
-  - Thumbs down skips the song and never plays it again.
+- **Gameplay music direction**: leave it on *Conductor*. *Native game* reads the game's own music states more literally.
+- **Downvote current song** (key, unbound until you bind it): never plays this song again in this playlist. The net takes the song out of its choices and changes to another song now, with a blend. Chat says so. Downvoted songs are listed at the bottom of the options page, per playlist, with an X to bring a song back.
+- **Show the Conductor HUD** (checkbox, off by default) and **Toggle the Conductor HUD** (key): everything Conductor draws on screen, including the AI strip, an overlay at the top of the screen that shows the net's moves. Chat messages are not part of it.
 
 The music app starts with the game and closes when the game closes.
 
 ### The neural net
 
-In missions, Conductor's neural net chooses the songs, the blends and how the drums, bass and melody react to the fight. It switches itself on when your graphics card can run it (NVIDIA, 8 GB or more, GTX 16 / RTX 20 or newer) and uses about 2 GB of the card's memory during a mission. On any other PC, and in the hub, the rule-based director plays instead.
+Conductor's neural net chooses all the music, in missions and in the hub: the songs, the blends, and how loud the drums, bass and melody are as the fight goes on. It uses about 2 GB of the card's memory while the game runs.
 
-- To see which one is playing, look for the line `Conductor net: on` or `Conductor net: off (reason)` in `mods\conductor\data\cache\conductor.log`.
-- To switch it off, for example because you need the graphics memory, close the game and set `"net_director": false` in `mods\conductor\data\config.json`. `"auto"` is the normal setting.
-- The net only knows songs that went through processing. If you update from a version without the net, your playlist is processed once more for it after the next start. That's much quicker than the first time, and it pauses while you're in a mission.
+- **What plays when:**
+  - The first seconds after you start Conductor, enter the hub or start a mission, a calm part of a random song plays. The net takes over after about 10 seconds, once it has seen some of the game.
+  - **Downvote** takes the song out of the net's choices, and it picks another.
+  - If the net crashes, Conductor fades out and the game's own music plays while the net restarts.
+  - During cutscenes the game's own music plays.
+- **Which PCs:** it switches itself on when your graphics card can run it (8 GB or more; NVIDIA GTX 16 / RTX 20 or newer, or AMD on Linux, untested). On any other PC Conductor stays off and the game's music plays.
+- To see which it is, look for the line `Conductor net: on` or `Conductor is off ...` in `mods\conductor\data\cache\conductor.log`.
+- **The `net_director` setting** in `mods\conductor\data\config.json`: `"auto"` is the normal setting. `false` switches Conductor off, for example because you need the graphics memory (close the game first). `true` skips the graphics card check. It no longer switches back to a simpler director: there isn't one.
+- The net only knows songs that went through processing. If you update from an older version, your playlist is processed once more after the next start. That's much quicker than the first time, and it pauses while you're in a mission.
 
 ---
 
@@ -104,7 +106,7 @@ In missions, Conductor's neural net chooses the songs, the blends and how the dr
 - Music changes on the next musical beat or phrase, not mid-bar. The card under the buttons shows what's coming: from what to what, what kind of blend, and a countdown with a timeline of each layer (drums, bass, melody) fading in and out.
 - **Pause** fades the music out, and **Play** fades it back in where it left off.
 - **Next song** picks another song for the same state.
-- The neural net picks the music here too, if your graphics card can run it (the same rule as in the game). Otherwise the simpler built-in director does.
+- The neural net picks the music here too, if your graphics card can run it (the same rule as in the game). Otherwise a simpler built-in director does.
 - Volume and the playlist dropdown are at the bottom.
 
 **Control it from your phone or tablet:** start it with `--lan`. Either run `"Conductor Standalone.cmd" --lan` from a command prompt in that folder, or edit the last line of the .cmd file. The console window then shows the address to open on the phone, on the same Wi-Fi (`http://<this PC's IP address>:8770`). Windows may ask to allow it through the firewall.
@@ -120,6 +122,8 @@ You can use standalone and the game on the same install. They share playlists an
 Replace the `mods\conductor` folder with the new one, but **keep `mods\conductor\data`**. That folder holds your playlists, processed songs, settings and learned preferences. Everything else can be overwritten. Close the game and the standalone window first.
 
 If you deleted the old folder instead of copying over it, the next start downloads the Python packages again. The neural net and the game profile (`data\profiles\darktide.json`) always come from the version you installed.
+
+Updating from v0.5 or older: the old rule-based music director is gone from the game, and so is its `"net_director": false` meaning (see above). Your downvotes, playlists and processed songs carry over.
 
 ## Uninstalling
 
@@ -138,9 +142,10 @@ Delete `mods\conductor` and remove `conductor` from `mod_load_order.txt`.
 - **No music in game:** check that `conductor` is in `mod_load_order.txt`, that **Start Conductor with the game** is on, and that a playlist with processed songs is selected.
 - **Spotify download fails for some songs:** spotDL finds each song on YouTube, and a few may not match. Those songs are skipped and the rest still work.
 - **"A playlist was interrupted":** the PC or Conductor was stopped while a playlist was being processed. Add or pick it again and it carries on where it was.
-- **Processing is very slow:** without an NVIDIA GPU it runs on the CPU, which takes several minutes per song.
+- **Conductor is off and the game's music plays:** the card is too small (under 8 GB), too old, or PyTorch can't see it. The reason is in `conductor.log` and shown once in the chat.
+- **Processing is very slow:** without a supported graphics card it runs on the CPU, which takes several minutes per song.
 - **Standalone page won't open:** make sure the console window is still open and nothing else is using port 8770. To use another port, start it with `--port 8771`.
 
 ### Linux (Steam + Proton)
 
-The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. If you already have launch options, keep them first and put Conductor's part **at the end**: `<your options> "<path>/launch.sh" %command%`. Standalone is Windows-only for now.
+The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. NVIDIA cards use CUDA. AMD Radeon RX 7000 / 9000 cards use the ROCm build of PyTorch, which Conductor installs on first start, but this has not been tested on an AMD card yet. If you try it, a note in an issue helps. If you already have launch options, keep them first and put Conductor's part **at the end**: `<your options> "<path>/launch.sh" %command%`. Standalone is Windows-only for now.

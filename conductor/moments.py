@@ -14,6 +14,7 @@ import contextlib
 import glob
 import io
 import json
+import math
 import os
 import re
 import random
@@ -95,11 +96,62 @@ def _events_read(path):
         if e and isinstance(e.data.get("t"), (int, float)):
             ev.append((float(e.data["t"]), e))
     ev.sort(key=lambda x: x[0])
+    ev = _declock(ev)
+    if os.environ.get("CONDUCTOR_MARKS", "0") == "1":    # training only: the kills the user's "hit" marks were made on, which
+        from .nn import mark_reward as MR                  # old recordings never logged (nn/mark_reward.standins)
+        add = [(t, GameEvent(kind="game", data=dict(d, t=t))) for t, d in MR.standins(path)]
+        if add:
+            ev = sorted(ev + add, key=lambda x: x[0])
     return ev
 
 
-def _missions(ev):
-    """(start, end) game times of each stretch in a mission (music_game_state == mission), 5 min or longer."""
+def _clock_step(t):
+    """The step the mod's old "%.4g" clock moved in at game time t (4 significant figures): 1 s from 1000 s of
+    uptime, 10 s from 10000 s. 0 = fine enough to leave alone."""
+    return 0.0 if t < 1000 else 10.0 ** (math.floor(math.log10(t)) - 3)
+
+
+def _declock(ev, force=False):
+    """Recordings made before 2026-12-16 carry a rounded game clock (see _clock_step). The mod flushes its changed
+    params every 0.5 s, and no param name repeats within one flush, so the flushes inside one clock step can be
+    counted and every event put back at its flush: about +-0.25 s instead of +-0.5 s / +-5 s.
+    Recordings with the fixed clock (any fractional time past 1000 s) are returned untouched."""
+    if not force and any(t >= 1000 and t != int(t) for t, _ in ev):
+        return ev
+    out, i, n = [], 0, len(ev)
+    while i < n:
+        t0 = ev[i][0]
+        j = i
+        while j < n and ev[j][0] == t0:
+            j += 1
+        w = _clock_step(t0)
+        if w <= 0:
+            out.extend(ev[i:j])
+        else:
+            burst, seen, idx = 0, set(), []
+            for _, e in ev[i:j]:
+                if e.kind == "param":
+                    nm = e.data.get("name")
+                    if nm in seen:
+                        burst, seen = burst + 1, set()
+                    seen.add(nm)
+                idx.append(burst)
+            nb = max(burst + 1, int(round(w / 0.5)))
+            out.extend((t0 - w / 2 + (b + 0.5) * w / nb, e) for b, (_, e) in zip(idx, ev[i:j]))
+        i = j
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _missions(ev, end=None):
+    """(start, end) game times of each stretch in a mission (music_game_state == mission), 5 min or longer.
+    2026-12-18 user (mission end): with CONDUCTOR_MISSION_END=1 (or end=True) a stretch that ends in a victory runs on
+    through the victory cutscene and the results screen (nn/mission_end.extend); same stretches, same order."""
+    if end is None:
+        end = os.environ.get("CONDUCTOR_MISSION_END", "0") == "1"
+    if end:
+        from .nn import mission_end as ME
+        return ME.extend(_missions(ev, end=False), ev)
     out, cur, t0 = [], None, None
     for t, e in ev:
         if e.kind == "state" and e.data.get("group") == "music_game_state":
@@ -111,6 +163,38 @@ def _missions(ev):
             cur = v
     if cur == "mission" and t0 is not None and ev and ev[-1][0] - t0 >= 300:
         out.append((t0, ev[-1][0]))
+    return out
+
+
+def hub_spans(path, ev=None) -> list:
+    """2026-12-18: the _missions stretches that are time on the ship (the hub reports music_game_state "mission" too:
+    47 of 145 stretches were). A stretch is the hub when music_zone is "hub" where it starts. Indices of _missions are
+    left as they are (marks files are keyed by them); training drops these by time (selftrain, CONDUCTOR_SKIP_HUB).
+    Cached next to the replay caches, by the recording's modification time."""
+    cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache", "nn", "hub", os.path.basename(path) + ".hub.json")
+    mt = os.path.getmtime(path)
+    try:
+        d = json.load(open(cache))
+        if d.get("mtime") == mt:
+            return [tuple(x) for x in d["hub"]]
+    except (OSError, ValueError):
+        pass
+    if ev is None:
+        ev = _events(path)
+    zt = [(t, e.data.get("value")) for t, e in ev if e.kind == "state" and e.data.get("group") == "music_zone"]
+    def zone_at(t):
+        z = None
+        for tt, v in zt:
+            if tt > t + 1.0:
+                break
+            z = v
+        return z
+    out = [(a, b) for a, b in _missions(ev, end=False) if zone_at(a) == "hub"]
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        json.dump({"mtime": mt, "hub": out}, open(cache, "w"))
+    except OSError:
+        pass
     return out
 
 
@@ -235,7 +319,7 @@ def _find(rows, plays, switches):
             out.append(("approach", i, {"p": round(pb, 2)}))
     # 2026-12-03: mid-fight, the song heads into its own breakdown and the mod jumps back to a fight part (~30/h in a
     # real mission). Is that right, or should the breakdown play / another song take over? Your ears decide.
-    from .states import role_of
+    from .song_roles import role_of
     t0 = rows[0]["t"] if rows else 0.0
     for pl in plays:
         c = pl["cue"]
@@ -328,7 +412,7 @@ def _write(y, out_mp3, sr, route, seams):
 
 
 def _seg_of_role(track, roles, after_t, min_len=8.0, strongest=False):
-    from .states import role_of
+    from .song_roles import role_of
     cur = track.segment_at(after_t)
     segs = [s for s in track.segments if role_of(s) in roles and s is not cur and s.length >= min_len]
     if not segs:
@@ -912,7 +996,7 @@ def _remix(A, posT, rows, i, y, gs, sr, bold=False):
       - its drum fill ending on the bar where the stems come back after a clear-out.
     Returns (audio, [clip times], [names]) or None when the song can't be locked (unsteady grid)."""
     from . import grid, hooks, routes, vocals
-    from .states import role_of
+    from .song_roles import role_of
     n = len(y)
     t0 = posT - PRE_S
     db = np.asarray(A.downbeats or [], float)

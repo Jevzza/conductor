@@ -52,9 +52,11 @@ def _intensity(key, bars):
 
 
 def bank():
-    """(key -> song index, global bar starts (float64, song*1e5 + s), bar song, bar end, bar features uint8) on cuda."""
+    """(key -> song index, global bar starts (float64, song*1e5 + s), bar song, bar end, bar features uint8) on the live device."""
     global _BANK
-    if _BANK is None:
+    from .gpu import device, same
+    dev = device()
+    if _BANK is None or not same(_BANK[1].device, dev):     # ("cuda" vs a tensor's "cuda:0" is the same card)
         import torch
         ev = pickle.load(open(PKL, "rb")) if os.path.exists(PKL) else {}
         idx, gs, gb, ge, fb, fi = {}, [], [], [], [], []
@@ -77,15 +79,15 @@ def bank():
         cat = lambda a, d: np.concatenate(a) if a else np.zeros(0, d)
         F = (np.concatenate(fb) if fb else np.zeros((0, len(USE)), np.float32))
         FI = (np.concatenate(fi) if fi else np.zeros((0, len(INT)), np.float32))
-        _BANK = (idx, torch.tensor(cat(gb, np.float64), device="cuda"), torch.tensor(cat(gs, np.int64), device="cuda"),
-                 torch.tensor(cat(ge, np.float64), device="cuda"),
-                 torch.tensor(np.concatenate([F, np.zeros((1, len(USE)), np.float32)]) * 255, device="cuda").round().to(torch.uint8),
-                 torch.tensor(np.concatenate([FI, np.zeros((1, len(INT)), np.float32)]) * 255, device="cuda").round().to(torch.uint8))
+        _BANK = (idx, torch.tensor(cat(gb, np.float64), device=dev), torch.tensor(cat(gs, np.int64), device=dev),
+                 torch.tensor(cat(ge, np.float64), device=dev),
+                 torch.tensor(np.concatenate([F, np.zeros((1, len(USE)), np.float32)]) * 255, device=dev).round().to(torch.uint8),
+                 torch.tensor(np.concatenate([FI, np.zeros((1, len(INT)), np.float32)]) * 255, device=dev).round().to(torch.uint8))
     return _BANK
 
 
 def ticks(cands, T: int, tick: float = 0.4, ncol: int | None = None):
-    """cands: list of segment lists (gpu_render timelines). -> (B, T, n or NEV) uint8 (x255) on cuda.
+    """cands: list of segment lists (gpu_render timelines). -> (B, T, n or NEV) uint8 (x255) on the live device.
     ncol = NEV9 gives a pass-9 net exactly the columns it was trained on."""
     import torch
     idx, gb, gs, ge, F, FI = bank()
@@ -96,16 +98,17 @@ def ticks(cands, T: int, tick: float = 0.4, ncol: int | None = None):
     for b, c in enumerate(cands):
         for si, s in enumerate(c):
             num[b, si] = (idx.get(s["key"], -1), s["at"], s["t0"], s["t1"], s.get("rate", 1.0))
-    n = torch.from_numpy(num).cuda()
+    dev = gb.device
+    n = torch.from_numpy(num).to(dev)
     sg, at, t0, t1, rate = [n[..., i:i + 1] for i in range(5)]            # (B, S, 1)
-    tc = (torch.arange(T, device="cuda", dtype=torch.float64) + 0.5) * tick  # tick centres (clip s)
+    tc = (torch.arange(T, device=dev, dtype=torch.float64) + 0.5) * tick  # tick centres (clip s)
     act = (tc >= t0) & (tc < t1)                                            # (B, S, T)
-    w = act * torch.arange(1, S + 1, device="cuda")[None, :, None]
+    w = act * torch.arange(1, S + 1, device=dev)[None, :, None]
     last = w.argmax(1)                                                      # (B, T): the latest segment that plays
     any_ = act.any(1)
     pick = lambda x: x.expand(-1, -1, T).gather(1, last[:, None]).squeeze(1)
     song, st = pick(sg), pick(at + (tc - t0) * rate)                        # (B, T)
-    out = torch.zeros(B, T, NEV, dtype=torch.uint8, device="cuda")
+    out = torch.zeros(B, T, NEV, dtype=torch.uint8, device=dev)
     out[..., NEV9 - 1] = 255                                              # has_ev
     ok = any_ & (song >= 0)
     if len(gb):

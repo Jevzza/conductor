@@ -5,20 +5,51 @@ progress. The machine checks run on a **live-path render**: a recorded mission p
 and the real player (`python -m conductor.net_director snippet <recording> [mission] [start_s] [minutes]`), never
 the old shadow replay. `python -m conductor.nn.goal_check [snippet.json]` prints the ticks.
 
+**How the ticks are measured (2026-12-19).** `python -m conductor.nn.scoreboard run <model.pt>` plays the net through the
+live path on three held-out missions (missions no net trained on and the user never marked), three times each with a
+different seed of the director's dice, and gives every measure below with a 95 % interval.
+`python -m conductor.nn.scoreboard compare <old.pt> <new.pt>` says, measure by measure, whether two nets' intervals
+separate. A tick needs the whole interval on the right side of its line: ✓ when all of it meets the line, ✗ when all of it
+misses, "?" when the interval straddles the line. `python -m conductor.nn.goal_check board <board.json>` prints the ticks
+of a board; `goal_check [snippet.json]` with `CONDUCTOR_CHECKS_1219=1` gives the same measures on one render.
+
 A number on its own is not a tick. If a goal can't be measured yet, it says so and stays unticked.
+
+## How conflicts are settled (user interview, 2026-12-19)
+- **The user's marks are rough transition points** (second interview, same day; replaces "marks override everything").
+  A mark says "a transition of this kind should happen about here": it rewards a move of its kind landing within ±1 bar.
+  It is aspirational, not how busy the conductor is: other moves elsewhere are fine and are never penalised by a mark.
+  Intensity, which part, and how it's remixed stay with the rules and the judge. A drop is a **drop in** (into intensity)
+  or a **drop out** (into calm); old drop marks are sorted by what the crowd did. The marker's guesses only reward.
+- **Moments:** a crowd growing or shrinking by 12+ within 4 s is a moment (a jump of 8 fired about 5.5 times a minute). When moments pile up, answer the biggest; after an answer,
+  smaller moments are let go for about 8 s (a bigger one may still be answered).
+- **Timing:** every answer lands on the next bar line, however long the bar. "Within N s" means "by the next bar".
+- **Remix = short.** Any of drums / bass / melody may go down as an answer, for up to 2 bars, then the whole song is back.
+  A remix that short is never "calm" (G7) and never "not whole" (G1).
+- **First horde after calm:** build, then drop - start the build as the horde is foreseen so the drop lands as it hits.
+  If it wasn't seen coming: straight to an intense part on the next bar.
+- **Song changes** (old G3 merged into G6): a song plays about its own length, and is left any time it has nothing
+  that fits (a calm song in a horde), with a long blend or a build-drop.
+- **Boss:** short remixes are allowed but stay at boss intensity: hits and risers on top, drops and builds remixed in,
+  parts dropped only to make those blends work. Never calm.
+- **Silence (2026-12-19):** long silence is fine in a real lull (3 or fewer near for 10 s, no boss), as long as it stays
+  a lull. The music comes back when enemies arrive. No music usually sits right at the start of a mission and between
+  airlocks / checkpoints. All music out anywhere else, and above all with a crowd or a boss, is a miss (G7b).
 
 ## What it should sound like (checked on every render)
 
 | # | Goal | Machine check (goal_check.py) |
 |---|------|-------------------------------|
-| G1 | **Stems follow the crowd, musically.** The melody rides the crowd gently, with momentum: changes ease in and out (up over ~2.5 s, down over ~4 s), never twitchy, and the stem ride alone never takes the melody below 0.6. A horde that hits all at once slams in at once. Big drop-outs and slam-ins come from bar-locked DJ moves, in-song jumps and remixes, not from turning the volume. Intensity = crowd level (foe_20 vs its 15 s peak), never the game's state label (boss is the one exception). (Was 2026-12-10 'set 5A: drop to drums + bass when the crowd thins' - 2026-12-11 user: over a whole mission it sounds like someone turning the volume up and down.) | top-stem level vs crowd level corr ≥ 0.3, **and** top < 0.6 for ≤ 15 % of the time, **and** ≤ 6 stem-ride changes per minute |
-| G2 | **Reacts to every change, fast.** Crowd clears or surges, elites arrive, 8+ kills at once (a burster goes off): the music answers on the next half-beat with a move (stem ride, blend to a big moment of the song, or a new song). | ≥ 70 % of game events get an audible answer within 2 s (a surge/clear counts from where the crowd starts to change; a kill burst from the burst) |
-| G3 | **Moves a lot.** Leaning towards more reaction, never "too twitchy": at least one audible move per ~37 s. | moves per minute ≥ 1.6 |
+| G1 | **The song whole between moments** (2026-12-19: a remix of up to 2 bars answering any listed moment, crowd +/-12 included, is the song whole; only longer or unanswered turn-downs count) (2026-12-15 user: the constant riding of drums, bass and melody levels sounds like "filtering"; 2026-12-16 user: "we don't want the remix to destroy the song ... react to meaningful events which are sparse enough" and deep in a horde "sometimes it's not even moves it's just remix"). A short, bar-locked remix of the song's own drums, bass and melody is a wanted answer to a genuine major / medium moment; between moments the song plays as it was mixed. Calm vs intense comes from the song's own parts. **Any ducking in answer to the game starts and ends on a bar line and lasts at least one whole bar** (speech is the exception). | ≤ 1 unjustified audible move a minute (*proposed line, not yet confirmed by the user*), **and** drums, bass or melody turned down between moments (no major / medium moment in the 10 s before) ≤ 10 % of the time. A move is justified by a major / medium moment just before it, by the playing part not fitting the crowd (now or 12 s on), by the song being near its length, or by the music going out in a real lull |
+| G2 | **Answers game moments by their weight** (2026-12-14 user; 2026-12-19: G2b merged in, crowd +/-12 is medium, every answer by the next bar line, pile-ups answer the biggest and let smaller ones go for ~8 s). Major (first horde after a calm stretch, horde cleared back to calm, a boss): a real move - a new song, a long blend, anything - heard within 4 s. Medium (grabbed / mutant charge, thrown by a burster or ogryn, down, elites, a new kind of special, a crowd mid-fight): a short insert (the song ducks into the bar, another part of it for 1-2 bars, back) or a layer of the song's own hits / fills / risers / hooks within 2 s. Minor (a special seen, a kill burst, a crowd on its way, freed, stepping away and back): no hit or layer of its own (drums, bass and melody levels may ride), never a song change. No count limit (2026-12-15 user: "not sure we need the limit with our new tier system ... it shouldn't happen every moment but just moments big enough"): a hit / layer / insert only answers a major or medium moment. One answer per moment (2026-12-15 user: "hits way too often"; pass 17 hit the same moment again 2 s later). | ≥ 70 % of major / medium moments answered by the next bar (4 s for a first horde's build-drop), exactly once: no second answer within 8 s unless it belongs to a bigger moment (moments inside the 8 s after an answer to a bigger or equal one don't count) |
+| G2b | *Merged into G2 (2026-12-19).* A crowd growing or shrinking by 12+ is a medium moment in G2's list; a boss arriving is major. | shown for reference only, not a tick |
+| G3 | *Merged into G6 (2026-12-19): G3 was about song changes, which G6 covers. In-song remixing has no count goal; it comes from moments (G2).* | not a tick |
 | G4 | **DJ mixing and AI blends everywhere.** Jumps to another part of the same song, loops, and song changes all use the learned blends (AI blend, DJ swap, beat-mixed, Darktide-style, …). A quick fade is allowed, but only some of the time, never as the default. No 16th-note stutter, no tape-stop. | ≤ 20 % of switches are plain quick fades / cuts (fade ≤ 0.5 s, no learned route) |
 | G5 | **Beat-matched.** Every switch lands on the beat, both songs in phase. | ≥ 90 % of switches within 30 ms of phase |
-| G6 | **Song changes when the song is due.** Near or past its length, at a lull, a part end or a surge, never cutting a song short for no reason, never overstaying it. | no change before 80 % of the song's length without a game event; nothing plays > 30 s past its length |
-| G7 | **Never calm in a crowd.** Never go calm with 15+ enemies near; 12+ near is never "cleared". | top level < 0.5 with 15+ near for ≤ 5 % of that time |
-| G8 | **Boss = the most intense music.** | during a boss, stems ≥ 0.9 |
+| G6 | **Song changes when the song is due.** Near or past its length, at a lull, a part end or a surge, never cutting a song short for no reason, never overstaying it. A part of the same song that fits the moment always comes before another song; another song only if this one has nothing that fits, or is near / past its length (2026-12-14 user). A song with nothing that fits the fight or the calm may be left any time (2026-12-19). A downvoted song is left at once (owner 2026-12-19), by a blend landing within about 10 s. | no change before 80 % of the song's length unless the song has no part that fits; nothing plays > 30 s past its length |
+| G7 | **The part fits the crowd** (2026-12-19; was "never calm in a crowd"). With a crowd (8+ near over 4 s) or a boss, a horde / peak part plays: skirmish parts are for skirmishes, and a song that has nothing bigger is left early (2026-12-13 user). In a real lull (3 or fewer near for 10 s, no boss) a calm part, a bridge or a build-up plays. In between, any part. Never go calm with 15+ enemies near; 12+ near is never "cleared". | Fit ≥ 85 % of the time on the held-out missions (*proposed line, not yet confirmed by the user*). Silence in a real lull counts neither for nor against |
+| G7b | **Music out only in a real lull** (2026-12-19, the silence rule above). | all music out outside a real lull ≤ 2 % of the time **and** with a crowd or boss ≤ 0.5 % (*proposed lines, not yet confirmed by the user*) |
+| G8 | **Boss = the whole song at full volume.** Drums, bass and melody all up, nothing turned down, for as long as the boss is alive. | drums, bass and melody all at ≥ 90 % volume (drums included, 2026-12-19) for ≥ 90 % of the time a boss is alive, not counting turn-downs of 2 bars or less that are part of a build / drop blend (2026-12-19) |
 | G9 | **Seamless.** No clunky joins; no two vocals at once (routes._VoxGuard on every blend path). | joins missed live = 0; vocals: by code review |
 | G10 | **The user's ear.** The render was listened to and the user agreed it's getting there. | manual: ask, never assume |
 
@@ -26,8 +57,15 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 
 | # | Goal | Check |
 |---|------|-------|
-| P1 | ONE GPU-trained net (Conductor net) ships: telemetry + now-playing + candidates → next song/section, blend type + timing, live stem gains. Teachers (judge, MERT, SeamNet) are training-only. | only models/conductor_net.pt is loaded live |
+| P1 | ONE GPU-trained net (Conductor net) ships: telemetry + now-playing + candidates → next song/section, blend type + timing, live drums / bass / melody gains. Teachers (judge, MERT, SeamNet) are training-only. | only models/conductor_net.pt is loaded live |
 | P2 | Self-training is the main fuel: replay missions → net proposes → GPU renders → teachers score → net learns. Ratings seed teachers and hold out the gate. | run report |
-| P3 | Promotion gate: it goes live only if it beats the current net on held-out rated moments it never saw. | gate_compare pooled chance ≥ 0.9 **and** G1–G9 no worse on the live-path render |
+| P3 | Promotion (2026-12-19): a net goes live only if the scoreboard says it is better - Fit and silence outside a lull better than the live net with intervals that do not overlap, and no other measure clearly worse - **and** the gate does not block it. The gate (held-out rated moments the net never saw) is a guard, not a measure of progress: it only blocks when the old net is clearly better. Then the user's ear (G10). | `scoreboard compare <live.pt> <new.pt>` **and** `gate_compare guard <live.pt> <new.pt>` |
 | P4 | GPU, not CPU: batched torch on CUDA; no time lost to CPU loops; models released after each job. | timing breakdown in the run report |
 | P5 | Portable: works on any playlist and genre; song-agnostic; tested on songs it never saw; results reported per genre. | per-playlist breakdown |
+
+## Move size by situation (2026-12-16 user)
+- **Larger changes get a long blend, always:** a song change, or going from a high-intensity situation to slow.
+  Exception (2026-12-19): the first horde after calm is a build, then a drop as it hits (straight to a drop if unforeseen).
+- **Deep in a horde:** short moves, in-song only, and sometimes no move at all, just a remix of the playing song.
+- **Genuine events only:** things happening to the player, close by. Never things spawning off screen.
+- **Mission anatomy:** lobby and walk-in are calm, building up toward the first fight. Moment-to-moment play comes first.

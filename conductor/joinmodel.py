@@ -27,7 +27,7 @@ _MODEL = None
 
 
 def _usable(track, seg) -> bool:
-    from .states import role_of
+    from .song_roles import role_of
     return seg.length >= 6 and role_of(seg) is not None
 
 

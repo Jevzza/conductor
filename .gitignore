@@ -25,3 +25,6 @@ __pycache__/
 *.bak*
 .vscode/
 .idea/
+downvotes.json
+.pytest_cache/
+config.json.bak*

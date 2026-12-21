@@ -38,7 +38,7 @@ def run(model: str, rec: str, mission: int, tag: str, minutes: float | None = No
            "eval": ev, "until": span[1], "live_dir": d}
     subprocess.run([sys.executable, "-m", "conductor.live_replay", "--json", json.dumps(job)], cwd=HERE,
                    env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-    rows, cues = [], []
+    rows, cues, moments = [], [], []
     for line in open(ev, encoding="utf-8"):
         try:
             r = json.loads(line)
@@ -47,7 +47,7 @@ def run(model: str, rec: str, mission: int, tag: str, minutes: float | None = No
         r["t"] = r["t"] - span[0]
         if r["t"] < 0 or r["t"] > span[1] - span[0]:
             continue
-        (rows if r["k"] == "row" else cues).append(r)
+        (rows if r["k"] == "row" else moments if r["k"] == "moment" else cues).append(r)
     rows.sort(key=lambda r: r["t"])
     tl, last = [], -1.0
     for r in rows:                                   # one row per 0.1 s of game time
@@ -61,7 +61,7 @@ def run(model: str, rec: str, mission: int, tag: str, minutes: float | None = No
     os.makedirs(OUT, exist_ok=True)
     name = f"{tag}_{os.path.basename(path)[9:-6]}_m{mission}"
     rep = {"mp3": name + " (live, silent)", "recording": os.path.basename(path), "mission": mission, "t0": 0,
-           "minutes": round((span[1] - span[0]) / 60, 1), "errors": 0, "missed joins": missed, "cues": cues,
+           "minutes": round((span[1] - span[0]) / 60, 1), "errors": 0, "missed joins": missed, "cues": cues, "moments": moments,
            "timeline": tl, "timeline cols": ["t", "foe_20", "kills_5s", "top", "layer", "boss"], "model": model,
            "source": "real app, real time (conductor.nn.live_eval)"}
     jp = os.path.join(OUT, name + ".json")

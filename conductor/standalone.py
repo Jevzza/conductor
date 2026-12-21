@@ -1,7 +1,8 @@
 """Standalone mode (user 2026-11-26: "used for a D&D tabletop session"): no game, no telemetry. A local
 web page with one button per music state - Calm, Tension, Fight, Horde, Boss - and Pause, which fades
 the music out (Play fades it back in where it was). The Conductor net picks the music as in game, from
-made-up telemetry per button (standalone_net.py); without a GPU or a net, the state director does.
+made-up telemetry per button (standalone_net.py), and the part it picks loops until the next press. Without a
+graphics card that can run the net, standalone mode stays off (as the game does).
 
     python -m conductor standalone [--playlist NAME] [--port 8770] [--lan] [--no-browser]
 
@@ -46,8 +47,8 @@ def _style_name(style: str) -> str:
         nm = {"basscarry": "Bass carry", "rhyfirst": "Rhythm first", "drumbridge": "Drum bridge",
               "melfirst": "Melody first", "hookover": "Hook over", "breakdown": "Breakdown"}[m.group(1)]
         return f"Layered: {nm} ({m.group(2)} bars)"
-    from .states import StateDirector
-    if style == StateDirector.UNLOCKED:
+    from .song_roles import UNLOCKED
+    if style == UNLOCKED:
         return "Layered: fallback AI blend (4 bars, fixed: beats not steady)"
     m = re.match(r"gen(\d+)_", style)
     if m:
@@ -68,15 +69,11 @@ def _intent(st: str) -> Intent:
 class Session:
     def __init__(self, playlist: str | None, cache: str):
         from . import playlists as pls
-        from . import states
         from .library import Library
         from .players import LocalPlayer
-        from .ratings import Ratings
-        from .states import StateDirector
-        # a DM's button means now: no in-game hysteresis (the game flips states every few seconds; you don't)
-        states.UP_HOLD = states.DOWN_WAIT = states.DOWN_HOLD = states.CALM_WAIT = 0.0
+        from .downvotes import DEFAULT_PATH, Downvotes
         self.cache = cache
-        self.ratings = Ratings(os.path.join(cache, "ratings.json"))
+        self.ratings = Downvotes(DEFAULT_PATH, mirror=None)     # the game's downvoted songs, read-only here (kept name: `ratings=` of the directors)
         self.player = LocalPlayer(volume=0.8)
         self.lists, self.ready = {}, {}
         self.playlist, self.lib, self.director = None, None, None
@@ -119,7 +116,6 @@ class Session:
                 self.pressed_from = self.state if self.started else None
             self.state = st
             self.director.forced_state = st
-            self.director._hold_until = self.director._hold_strong_until = 0.0   # a press beats "let it play out"
             self._resume()
             self.msg = LABEL[st]
 
@@ -189,7 +185,6 @@ class Session:
     def _open(self, name: str) -> bool:
         """Play from this playlist; one that isn't processed yet gets processed first (then opens by itself)."""
         from .library import Library
-        from .states import StateDirector
         ready, total = self.ready.get(name, (0, 0))
         if ready < total:
             self._process(name)
@@ -201,16 +196,22 @@ class Session:
         new = None
         if self.director is None:
             from . import standalone_net
-            new = standalone_net.make(lib, self.ratings, self.player) or StateDirector(lib, ratings=self.ratings)
+            new = standalone_net.make(lib, self.ratings, self.player)
+            if new is None:                     # 2026-12-20: the net is the only player; without it, standalone stays off
+                from .app import NEEDS
+                self.msg = f"Standalone mode needs the Conductor net and {NEEDS}: {standalone_net.WHY}"
+                print(self.msg, flush=True)
+                return False
         with self.lock:
             self.playlist, self.lib = name, lib
+            self.ratings.use(name)
             if self.director is None:
                 new.forced_state = self.state
                 self.director = new
                 def _warm():                    # 2026-11-28: the first change ran 6 s late loading these
                     try:
-                        from . import ab as _ab, policy as _pol
-                        _ab._taste_model(); _pol.current()
+                        from . import policy as _pol
+                        _pol.current()
                     except Exception as e:
                         print('warm-up skipped:', e, flush=True)
                 import threading as _th
@@ -252,7 +253,7 @@ class Session:
         if name not in self.lists or name == self.playlist:
             return
         if not self._open(name):
-            self.msg = self.msg if self.msg.startswith(("Processing", "Already")) else f"{name} has no songs yet"
+            self.msg = self.msg if self.msg.startswith(("Processing", "Already", "Standalone mode needs")) else f"{name} has no songs yet"
 
     def add(self, url: str) -> None:
         from . import addlist
@@ -342,22 +343,25 @@ class Session:
             ch = {k: v for k, v in c.items() if k not in ("t0", "plan_from")}
             ch["starts_in"] = round(c["t0"] - now, 2)
         job = self.job if self.job and (self.job.get("state") == "running" or getattr(self, "_want", None)) else None
+        msg = self.msg
+        cpu = getattr(self.director, "cpu_why", None)     # 2026-12-20: the net on the processor, said as in the game chat
+        if cpu:
+            from .net_director import cpu_line
+            msg = f"{msg} · {cpu_line(cpu)}" if msg else cpu_line(cpu)
         return {"state": self.state, "paused": self.paused, "song": t.title if t else "",
-                "playlist": self.playlist, "msg": self.msg, "job": job,
+                "playlist": self.playlist, "msg": msg, "job": job,
                 "playlists": [{"name": n, "ready": r, "total": tt} for n, (r, tt) in self.ready.items()],
                 "volume": round(self.player.volume, 2), "change": ch,
                 "engine": getattr(self.director, "engine", "director"), "say": getattr(self.director, "say", None)}
 
     # ── the director loop ──
     def _decide(self, now, pos):
-        """One director tick. With the net, anything that breaks hands over to the state director underneath."""
+        """One director tick. Anything that breaks: the net is out and restarted, as in the game."""
         d = self.director
-        if not hasattr(d, "give_up"):
-            return d.tick(_intent(self.state), now, pos)
         try:
             return d.tick(_intent(self.state), now - self._idle, pos)
         except Exception:
-            print("Conductor net stopped, the state director takes over:\n" + traceback.format_exc(limit=4), flush=True)
+            print("Conductor net stopped, restarting:\n" + traceback.format_exc(limit=4), flush=True)
             d.give_up()
             return None
 
@@ -389,11 +393,7 @@ class Session:
         if st == self.state and lib is self.lib and not self._next:
             self._play(cue, before, pos, st, lib)
             return True
-        d = getattr(self.director, "inner", self.director)           # the director thinks that cue is playing
-        d.legacy.track = self.player.now_playing() or d.legacy.track
-        d._busy_until = d._hold_until = d._hold_strong_until = 0.0
-        if hasattr(self.director, "forget"):
-            self.director.forget()
+        self.director.forget()                                        # the director thinks that cue is playing
         return False
 
     def close(self) -> None:

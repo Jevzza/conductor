@@ -50,8 +50,12 @@ def _decode(path: str) -> np.ndarray:
     return np.frombuffer(raw, np.float32).copy()
 
 
-def _melspec(device="cuda"):
+def _melspec(device=None):
+    """device None: the live device (gpu.device(): the graphics card when there is one)."""
     import torchaudio
+    if device is None:
+        from .gpu import device as _d
+        device = _d()
     return torchaudio.transforms.MelSpectrogram(sample_rate=SR, n_fft=N_FFT, hop_length=HOP, n_mels=N_MELS,
                                                 power=1.0).to(device)          # magnitude; power = square
 
@@ -73,7 +77,7 @@ def song_mel(key: str, mel):
         raise ValueError("its stems are shorter than the song (a split that was cut off): process it again")
     parts = np.stack([dr[:L], rh[:L] - dr[:L], mix[:L] - rh[:L]])                # drums, bass, top
     with torch.no_grad():
-        m = mel(torch.from_numpy(parts).cuda()).half().cpu().numpy()              # (3, 80, T)
+        m = mel(torch.from_numpy(parts).to(next(mel.buffers()).device)).half().cpu().numpy()              # (3, 80, T)
     fr = lambda ts: [int(round(t * SR / HOP)) for t in ts]
     # "added": made by song processing - its title never takes over one the library already had (gpu_render.key_for)
     return m, {"key": key, "title": d.get("title"), "tempo": d.get("tempo"), "key_name": d.get("key"),
@@ -95,7 +99,7 @@ def save_mel(key: str, m, info: dict) -> None:
 
 def prep() -> None:
     """Per-stem magnitude mels (fp16) + bar grid for every song that has stems. Resumable."""
-    from ..tune import _game_running, _low_priority
+    from ..train_libs import _game_running, _low_priority
     _low_priority()
     while _game_running():
         print("waiting for Darktide to close", flush=True)
@@ -288,7 +292,7 @@ def _split(keys):
 def train(steps: int = 30000, batch: int = 256) -> dict:
     import torch
     from sklearn.metrics import roc_auc_score
-    from ..tune import _game_running, _low_priority
+    from ..train_libs import _game_running, _low_priority
     _low_priority()
     while _game_running():
         print("waiting for Darktide to close", flush=True)
