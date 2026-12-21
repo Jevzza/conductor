@@ -1304,7 +1304,7 @@ local function send_volume(force)
 	local v = {
 		master  = user_sound("option_master_slider", 100),
 		music   = user_sound("options_music_slider", 100),
-		level   = mod:get("level") or 100,
+		level   = mod:get("level") or 80,
 		enabled = mod:is_enabled() and true or false,
 		playlist = mod:get("playlist"),
 		direction = mod:get("direction") or "conductor",

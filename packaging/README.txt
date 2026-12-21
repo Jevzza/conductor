@@ -33,7 +33,7 @@ ADD MUSIC
 REQUIREMENTS
   - Windows 10/11, 64-bit (or Linux with Steam + Proton, see below)
   - A graphics card with 8 GB of memory or more: NVIDIA (GTX 16 series, RTX 20 series or newer),
-    or AMD Radeon RX 7000/9000 on Linux (untested). Conductor's neural net chooses all the music
+    or AMD Radeon RX 7000/9000 on Linux. Conductor's neural net chooses all the music
     and runs on it. On any other PC Conductor stays off and the game's own music plays.
     AMD on Windows is not supported.
   - ~6 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
@@ -48,7 +48,7 @@ LINUX (Steam + Proton)
      Already have launch options? Keep them first and put Conductor's part AT THE END, not at the start:
        <your options> "<path>/launch.sh" %command%
   5. Start the game. The first start downloads Python + PyTorch for your graphics card:
-     NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm, untested) ~4 GB, otherwise CPU-only ~1 GB
+     NVIDIA (CUDA) ~3.5 GB, AMD Radeon RX 7000/9000 (ROCm) ~4 GB, otherwise CPU-only ~1 GB
      (no usable graphics card: the net runs on the processor if it is fast enough, and the AI strip
      shows "CPU"; otherwise Conductor stays off and the game's own music plays).
   "Permission denied" when the game starts? Your unzip tool dropped the script's run permission:

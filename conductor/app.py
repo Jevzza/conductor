@@ -975,7 +975,7 @@ def run(args) -> None:
                         switch_playlist(d["playlist"])
                         last_status = 0.0
                     level = (_taper(d.get("master", 100)) * _taper(d.get("music", 100))
-                             * (d.get("level", 100) / 100))
+                             * (d.get("level", 80) / 100))
                     hud_now = bool(d.get("hud"))
                     if hud_now != mix["hud"]:
                         mix["hud"] = hud_now

@@ -12,7 +12,7 @@ It comes in two forms, from the same folder:
 ## What you need
 
 - Windows 10 or 11, 64-bit.
-- **A graphics card with 8 GB of memory or more:** NVIDIA (GeForce GTX 16 series, RTX 20 series or newer), or AMD on Linux (Radeon RX 7000 / 9000; this setup is untested). Conductor's neural net chooses all the music and needs it. See [The neural net](#the-neural-net).
+- **A graphics card with 8 GB of memory or more:** NVIDIA (GeForce GTX 16 series, RTX 20 series or newer), or AMD on Linux (Radeon RX 7000 / 9000; tested on an RX 9070-class card). Conductor's neural net chooses all the music and needs it. See [The neural net](#the-neural-net).
   - **No such card:** Conductor stays off and the game's own music plays. It tells you once in the game chat.
   - **AMD on Windows:** not supported.
 - About 6 GB of free disk space, plus about 10 MB per song.
@@ -82,7 +82,7 @@ Conductor's neural net chooses all the music, in missions and in the hub: the so
   - **Downvote** takes the song out of the net's choices, and it picks another.
   - If the net crashes, Conductor fades out and the game's own music plays while the net restarts.
   - During cutscenes the game's own music plays.
-- **Which PCs:** it switches itself on when your graphics card can run it (8 GB or more; NVIDIA GTX 16 / RTX 20 or newer, or AMD on Linux, untested). On any other PC Conductor stays off and the game's music plays.
+- **Which PCs:** it switches itself on when your graphics card can run it (8 GB or more; NVIDIA GTX 16 / RTX 20 or newer, or AMD on Linux). On any other PC Conductor stays off and the game's music plays.
 - To see which it is, look for the line `Conductor net: on` or `Conductor is off ...` in `mods\conductor\data\cache\conductor.log`.
 - **The `net_director` setting** in `mods\conductor\data\config.json`: `"auto"` is the normal setting. `false` switches Conductor off, for example because you need the graphics memory (close the game first). `true` skips the graphics card check. It no longer switches back to a simpler director: there isn't one.
 - The net only knows songs that went through processing. If you update from an older version, your playlist is processed once more after the next start. That's much quicker than the first time, and it pauses while you're in a mission.
@@ -148,4 +148,4 @@ Delete `mods\conductor` and remove `conductor` from `mod_load_order.txt`.
 
 ### Linux (Steam + Proton)
 
-The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. NVIDIA cards use CUDA. AMD Radeon RX 7000 / 9000 cards use the ROCm build of PyTorch, which Conductor installs on first start, but this has not been tested on an AMD card yet. If you try it, a note in an issue helps. If you already have launch options, keep them first and put Conductor's part **at the end**: `<your options> "<path>/launch.sh" %command%`. Standalone is Windows-only for now.
+The in-game mod works on Linux. The music app runs natively with a Steam launch option. See `README.txt` in this folder for the steps. NVIDIA cards use CUDA. AMD Radeon RX 7000 / 9000 cards use the ROCm build of PyTorch, which Conductor installs on first start (tested on an RX 9070-class card). Other AMD cards: a note in an issue helps. If you already have launch options, keep them first and put Conductor's part **at the end**: `<your options> "<path>/launch.sh" %command%`. Standalone is Windows-only for now.

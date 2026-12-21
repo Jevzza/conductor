@@ -174,7 +174,7 @@ local data = {
 				setting_id      = "level",
 				tooltip         = "level_desc",
 				type            = "numeric",
-				default_value   = 100,
+				default_value   = 80,
 				range           = { 0, 200 },
 				decimals_number = 0,
 			},

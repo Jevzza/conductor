@@ -4,7 +4,7 @@
 
 There's also a **standalone mode** that needs no game. You get a web page with Calm / Tension / Fight / Horde / Boss buttons, made for tabletop sessions.
 
-Needs a graphics card with 8 GB or more (NVIDIA; AMD on Linux is untested). Without one, Conductor stays off and the game's own music plays.
+Needs a graphics card with 8 GB or more (NVIDIA, or AMD on Linux). Without one, the net plays on the processor if it is fast enough; otherwise Conductor stays off and the game's own music plays.
 
 - **Players:** grab the zip from [Releases](../../releases) and follow **[INSTALL.md](INSTALL.md)**. It's a drop-in mod folder with everything inside.
 - **Developers:** read on.
@@ -27,7 +27,7 @@ Needs a graphics card with 8 GB or more (NVIDIA; AMD on Linux is untested). With
   - drums / bass / vocals / other parts ([Demucs](https://github.com/facebookresearch/demucs));
   - loudness and energy curves, loops, hits and "call-out" sounds.
 - **The Conductor net** (`conductor/nn/conductor_net.py`, `conductor/net_director.py`) is the only thing that chooses the music, in missions and in the hub: one small neural network that reads the game's telemetry and the song playing. It picks the next section or song, the blend into it, and how loud the drums, bass and melody are as the fight goes on.
-  - It needs a graphics card with 8 GB or more: NVIDIA, or AMD on Linux (untested). On other PCs Conductor stays off and the game's own music plays. AMD on Windows is not supported.
+  - It needs a graphics card with 8 GB or more: NVIDIA, or AMD on Linux. On other PCs the net plays on the processor if it is fast enough, otherwise Conductor stays off and the game's own music plays. AMD on Windows is not supported.
   - Before the net has seen 10 seconds of the game, a calm part of a random song plays. A downvote masks the song out and the net picks again. If the net fails, Conductor fades out, the game's music plays, and the net restarts.
   - **It trains itself:** it replays recorded missions, proposes moves, renders them on the GPU, and learns from teacher networks that score them. The teachers are used in training only and don't ship.
   - The goals it is checked against are in **[docs/goals.md](docs/goals.md)**. How it all fits together is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.

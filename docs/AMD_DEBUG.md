@@ -59,12 +59,15 @@ A working report from an NVIDIA PC is in `gpu_check_reference.txt` next to this 
 | ROCm build, `is_available(): False` | Driver / ROCm can't see the card | Check `/dev/kfd` permissions and the group membership. Check that nothing hides the card (`HIP_VISIBLE_DEVICES`). |
 | The matmul fails with `hipError` / `invalid device function` | The card's gfx architecture isn't in the PyTorch ROCm build | Many RDNA2 cards work with `HSA_OVERRIDE_GFX_VERSION=10.3.0`; RDNA3 cards use `11.0.0`. Put it before the launch command. |
 | bfloat16 fails, float32 works | Older card without bfloat16 | Fine: the live net uses float32 only. |
-| The decision on the card fails, but it passes on the processor | A kernel the net needs is missing on this card | Copy the traceback from `data/launch.log`. In the game the session moves to the processor by itself. |
+| The decision on the card fails, but it passes on the processor | A kernel the net needs is missing on this card | Copy the traceback from `data/cache/conductor.log`. In the game the session moves to the processor by itself. |
 | Processor decision over 1000 ms | Slow processor | Conductor stays off on the processor. `CONDUCTOR_CPU_BUDGET_S=1.5` raises the limit (music reacts later). |
 
 ## 6. Logs
 
-- `mods/conductor/data/launch.log`: everything the app prints, including the net's load/fail lines and full tracebacks.
+- `mods/conductor/data/cache/conductor.log`: the app's own log: the net's load/fail lines, its moves (`♪ ...`) and full tracebacks.
+- `mods/conductor/data/launch.log`: the launcher and first-start setup. `data/boot.log`: boot progress.
+- In the game: the AI strip shows `Z cpu` while the net runs on the processor. That and the `runs on the processor` line are the
+  reliable signs of a fallback: on a fast processor the fallback still plays well, so it is easy to miss.
 - The lines to search for:
   - `Conductor net: in charge`: the net is playing.
   - `runs on the processor`: it fell back.
@@ -75,7 +78,7 @@ A working report from an NVIDIA PC is in `gpu_check_reference.txt` next to this 
 
 1. Edit the file in `mods/conductor/app/conductor/`. For a lasting fix, make the same edit in the repo.
 2. Run `linux/launch.sh check` again.
-3. Start the game and play a mission. Check `data/launch.log` for the lines above.
+3. Start the game and play a mission. Check `data/cache/conductor.log` for the lines above.
 4. Unit tests, from the repo folder with any Python 3.13 that has torch: `python -m pytest -q tests/test_cpu_fallback.py`. They don't need a card.
 
 ## 8. Rules for changes
@@ -84,3 +87,14 @@ A working report from an NVIDIA PC is in `gpu_check_reference.txt` next to this 
 - Keep the music logic as it is. Change only how and where the net runs.
 - Nothing personal in code, logs or commits: no names, emails, machine names or home paths.
 - Send the fix back as a GitHub pull request against the Conductor repository, with what you changed and the `gpu_check.txt` before and after.
+
+## 9. Tested cards
+
+| Card | Result |
+|---|---|
+| AMD Radeon RX 9070-class (gfx1201, RDNA4, 16 GB), Linux, torch 2.11.0+rocm7.1 (2026-12-21) | Works out of the box: one decision 66 ms on the card (315 ms on the processor); a full session on the card, no fallback, no `HSA_OVERRIDE_GFX_VERSION` needed. |
+| NVIDIA RTX 4090, Windows, torch 2.11.0+cu128 | One decision 178 ms on the card (793 ms on the processor). |
+
+- The first decisions on a new AMD card are slower while MIOpen compiles its kernels; they are cached (`~/.cache/miopen`) for later runs.
+- **Two AMD GPUs** (e.g. a Ryzen processor with integrated graphics): the check lists both. The net uses card `[0]`. If `[0]` is the
+  integrated one, put `HIP_VISIBLE_DEVICES=<the big card's index>` in the launch options.

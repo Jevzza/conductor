@@ -5,7 +5,7 @@
 **Updating:** replace the `mods\conductor` folder but keep `mods\conductor\data` (your playlists, processed songs and settings). Close the game and the standalone window first. Your playlist is processed once more after the first start, which is much quicker than the first time and pauses while you're in a mission.
 
 ### Requirements changed
-- **You now need a graphics card with 8 GB of memory or more.** NVIDIA (GTX 16 / RTX 20 or newer) is supported. AMD on Linux (Radeon RX 7000 / 9000, through ROCm) is included but untested. AMD on Windows is not supported.
+- **You now need a graphics card with 8 GB of memory or more.** NVIDIA (GTX 16 / RTX 20 or newer) is supported. AMD on Linux (Radeon RX 7000 / 9000, through ROCm) works, tested on an RX 9070-class card. With no usable card, the net plays on the processor if it is fast enough. AMD on Windows is not supported.
 - **On a PC without such a card, Conductor stays off** and the game's own music plays. The game chat says so once, and the reason is in `data\cache\conductor.log`. Before, those PCs got a simpler rule-based director.
 
 ### New
@@ -24,4 +24,4 @@
 - Standalone / tabletop mode still uses the net when your card can run it, and a simple built-in director otherwise.
 
 ### Linux
-Same install as before (see INSTALL.md). NVIDIA uses CUDA. AMD Radeon RX 7000 / 9000 installs the ROCm build of PyTorch on first start; this has not been tested on an AMD card. If you try it, a note in an issue helps.
+Same install as before (see INSTALL.md). NVIDIA uses CUDA. AMD Radeon RX 7000 / 9000 installs the ROCm build of PyTorch on first start (tested on an RX 9070-class card; other AMD cards: a note in an issue helps).
