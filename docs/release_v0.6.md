@@ -6,17 +6,22 @@
 
 ### Requirements changed
 - **You now need a graphics card with 8 GB of memory or more.** NVIDIA (GTX 16 / RTX 20 or newer) is supported. AMD on Linux (Radeon RX 7000 / 9000, through ROCm) works, tested on an RX 9070-class card. With no usable card, the net plays on the processor if it is fast enough. AMD on Windows is not supported.
-- **On a PC without such a card, Conductor stays off** and the game's own music plays. The game chat says so once, and the reason is in `data\cache\conductor.log`. Before, those PCs got a simpler rule-based director.
+- **If the card can't run the net and the processor is too slow for it, Conductor stays off** and the game's own music plays. The game chat says so once, and the reason is in `data\cache\conductor.log`. Before, those PCs got a simpler rule-based director.
+
+### Fixed
+- **First installs on Windows could stop with "Setup failed"** because one Python package couldn't be built. It now ships ready-made.
 
 ### New
 - **The neural net picks all the music, in missions and in the hub.** It chooses the next song or part, how to blend into it, and how loud the drums, bass and melody are. It no longer hands over to a rule-based director anywhere.
 - **Calm start:** when nothing is playing yet (you start Conductor or enter the hub), and at the start of every mission, a calm part of a random song plays until the net has seen about 10 seconds of the game.
 - **Downvote:** a downvoted song is taken out of the net's choices and it picks another, with a blend. It keeps asking until the song has changed. Downvotes still last per playlist, and you can bring a song back from the options page.
 - **If the net crashes,** Conductor fades out, the game's own music plays, and the net restarts by itself.
-- **Short inserts can land over a blend that is already running.**
+- **No loud start.** The first song of a session fades in at the volume you last used, and the game's own music stays off while Conductor starts (for 30 seconds at most). New installs start at a Conductor volume of 80. Standalone mode remembers its volume and starts quiet the first time.
+- **The hub plays calm songs only.**
+- **Fewer wrong dips:** a mission giver talking across the hub no longer ducks the music. Only voices near you, and radio lines, do.
 - **The AI strip:** an optional overlay at the top of the screen (switch it on with **Show the Conductor HUD**) that shows the net's moves: the songs on two decks, the blends, the crowd and what it plans next.
 - **The graphics card check works for any vendor,** not only NVIDIA.
-- **The net trains itself in rounds.** It replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teachers that score them. A new net only goes live if it beats the current one on missions it never trained on. Details in docs/ARCHITECTURE.md.
+- **The net trains itself in rounds.** It replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teachers that score them. Nets are then compared on missions they never trained on. Details in docs/ARCHITECTURE.md.
 
 ### Removed
 - **The old rule-based director is gone** as a player: the hub, the first seconds of a mission and PCs without a suitable card no longer use it. Its tuning tools (taste and join models, A/B tuner, critic, distillation) are gone too.

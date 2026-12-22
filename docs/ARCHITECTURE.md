@@ -31,7 +31,7 @@ What it should sound like, and how that is checked: [goals.md](goals.md).
 | This PC has no graphics card that can run the net | Conductor stays off and the game's own music plays | `app.py` (`net_fits`) |
 | Standalone (tabletop) page | the net, fed made-up telemetry for the button pressed. Without a usable net, a simple built-in director answers instead. | `standalone.py`, `standalone_net.py` |
 
-**Graphics card check.** `app.net_fits()` asks PyTorch (in a child process, so the app holds no GPU memory) for each card's memory. It needs 7500 MB or more, and, on CUDA builds, a chip of compute capability 7.5 or newer (GTX 16 / RTX 20 and up). On ROCm builds (AMD, Linux) only the memory is checked. The ROCm build is untested on real AMD hardware. AMD on Windows is not supported.
+**Graphics card check.** `app.net_fits()` asks PyTorch (in a child process, so the app holds no GPU memory) for each card's memory. It needs 7500 MB or more, and, on CUDA builds, a chip of compute capability 7.5 or newer (GTX 16 / RTX 20 and up). On ROCm builds (AMD, Linux) only the memory is checked. The ROCm build is verified on an RX 9070-class card (Linux). AMD on Windows is not supported.
 
 `config.json` has `"net_director": "auto"` by default. `false` switches Conductor off. `true` skips the graphics card check. Anything else is `auto`.
 

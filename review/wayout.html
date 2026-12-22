@@ -1,0 +1,31 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Way out of a blend</title>
+<style>
+body{background:#14161a;color:#e8e6e1;font:16px/1.5 system-ui,sans-serif;max-width:900px;margin:0 auto;padding:24px 16px}
+h1{font-size:24px;margin:0 0 4px}p{margin:4px 0;color:#b4b1aa}section{margin:28px 0;padding-top:18px;border-top:1px solid #343840}h2{font-size:18px;margin:0}
+.b{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}button{font:inherit;padding:8px 14px;border-radius:6px;border:1px solid #4a505b;background:#20242b;color:inherit;cursor:pointer}
+button.on{background:#d9a441;color:#14161a;border-color:#d9a441}button:focus-visible{outline:2px solid #fff}
+svg{width:100%;height:130px;display:block;cursor:pointer;background:#1a1d22;border-radius:6px}.say{min-height:24px;color:#e8e6e1}
+</style>
+<h1>A fight starts while the music is blending to a calm part</h1>
+<p>Four real moments. Pick a version to play it; switching keeps your place. Click the graph to jump.</p>
+<p>Grey area: enemies near you. Lines mark the blend starting, the fight being noticed, the way out, and the old landing.</p>
+<div id="m"></div>
+<script>
+const N={today:"1. As it is today",hop:"2. Quick hop",fade:"3. One-bar crossfade"};const X={63:{new0:"4. New: hop back to the horde part",new1:"5. New: hop ahead to the peak"}};let act=null;
+const mmss=t=>"0:"+String(Math.floor(t)).padStart(2,"0");
+(async()=>{let k=0;for(const id of [69,84,63,83]){const d=await(await fetch("wayout/"+id+".json")).json();k++;
+const s=document.createElement("section"),W=900,H=130,x=t=>t/d.end*W,mx=Math.max(...d.foe,8);
+const pts=d.foe.map((v,i)=>x(i*d.dt)+","+(H-v/mx*88)).join(" ");
+const L=(t,c,n,y)=>`<line x1="${x(t)}" x2="${x(t)}" y1="${y}" y2="${H}" stroke="${c}" stroke-width="2"/><text x="${x(t)+5}" y="${y+10}" fill="${c}" font-size="12">${n}</text>`;
+s.innerHTML=`<h2>${k}. ${d.same?d.title:d.prev+" → "+d.title}</h2><p>Blend starts at ${mmss(d.blend_at)}, heading to a ${d.role} part. Fight noticed at ${mmss(d.fight_at)}. Way out at ${mmss(d.exit_at)}, to a ${d.to} part.${X[id]?" Versions 4 and 5 are new: they leave at 0:13 on a whole bar and land exactly on the first beat of the part.":""}</p>
+<div class="b"></div><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Enemies near over time"><polygon points="0,${H} ${pts} ${W},${H}" fill="#4a505b"/>
+${L(d.blend_at,"#8fb8de","blend starts",2)}${L(d.fight_at,"#e07a5f","fight noticed",16)}${L(d.exit_at,"#d9a441","way out",30)}${L(d.land_at,"#a7a39a","old landing",44)}<line class="c" x1="0" x2="0" y1="0" y2="${H}" stroke="#fff" stroke-width="2"/></svg><p class="say"></p>`;
+const A={},box=s.querySelector(".b"),cur=s.querySelector(".c"),say=s.querySelector(".say");let v=null;
+const stop=()=>{for(const a of Object.values(A))a.pause();for(const b of box.children)b.classList.remove("on")};
+const NN={...N,...(X[id]||{})};for(const n in NN){A[n]=new Audio("wayout/"+id+"_"+n+".mp3");A[n].preload="auto";const b=document.createElement("button");b.textContent=NN[n];
+b.onclick=()=>{const playing=v&&!A[v].paused,t=v?A[v].currentTime:0;if(act&&act!==stop)act();act=stop;stop();if(playing&&v===n){return}
+A[n].currentTime=t>=d.end-.5?0:t;A[n].play();v=n;b.classList.add("on")};box.append(b);A[n].onended=stop}
+s.querySelector("svg").onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(!v)box.children[0].click();A[v].currentTime=(e.clientX-r.left)/r.width*d.end};
+const f=()=>{if(v){const t=A[v].currentTime;cur.setAttribute("x1",x(t));cur.setAttribute("x2",x(t));say.textContent=mmss(t)+"  "+(t<d.blend_at?"before the blend":v!="today"&&t>=(v.startsWith("new")?13.9:d.exit_at)?"intense part":t<d.land_at?"blending":"on the "+d.role+" part")}requestAnimationFrame(f)};f();
+document.getElementById("m").append(s)}})()
+</script></html>

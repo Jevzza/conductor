@@ -69,7 +69,7 @@ body.off main{opacity:.55}
 <button type=button id=fight>Fight</button><button type=button id=horde>Horde</button>
 <button type=button id=boss>Boss</button></div>
 <div class=row><button type=button id=pause>Play</button><button type=button id=next>Next song</button></div>
-<label class=lab for=vol>Volume</label><input id=vol type=range min=0 max=1 step=0.01 value=0.8>
+<label class=lab for=vol>Volume</label><input id=vol type=range min=0 max=1 step=0.01 value=0.25>
 <section id=say class=card hidden><h2>What it's thinking</h2>
 <p id=see><b>Sees</b> <span></span></p><p id=react><b>Does</b> <span></span></p><p id=why><b>Why</b> <span></span></p><div id=drv></div></section>
 <section id=chg class=card hidden><div class=ch-h><span id=chk></span><span id=chw></span></div>

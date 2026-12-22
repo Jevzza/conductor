@@ -236,6 +236,36 @@ def _game_running(image: str) -> bool:
         return True   # if we can't tell, keep running
 
 
+START_FADE_S = 3.0      # the first song of a session fades in over this
+QUIET_START = 0.25      # the level before the game (or the listener) has said one, and none is remembered
+
+
+def saved_volume(who: str) -> float:
+    """2026-12-22 user: never full volume at start-up. The level `who` ("game" / "standalone") played at last time."""
+    try:
+        with open(os.path.join(HERE, "cache", "volume.json"), encoding="utf-8") as f:
+            return max(0.0, min(1.0, float(json.load(f)[who])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return QUIET_START
+
+
+def save_volume(who: str, level: float) -> None:
+    path = os.path.join(HERE, "cache", "volume.json")
+    try:
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = dict(json.load(f))
+        except (OSError, ValueError, TypeError):
+            d = {}
+        d[who] = round(float(level), 4)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        print("volume not remembered:", e, flush=True)
+
+
 def _taper(slider: float) -> float:
     """Game volume sliders are perceptual, not linear. A square-law taper maps 50 % to about
     -12 dB (a cubic one, tried first, made 50 % far too quiet: -18 dB)."""
@@ -684,7 +714,7 @@ def run(args) -> None:
 
     if player_kind == "local":
         from .players import LocalPlayer
-        player = LocalPlayer(volume=args.volume if args.volume is not None else 0.8)
+        player = LocalPlayer(volume=args.volume if args.volume is not None else saved_volume("game"))
     elif player_kind == "spotify":
         from .players import SpotifyPlayer
         player = SpotifyPlayer(client_id=args.client_id or os.environ["SPOTIFY_CLIENT_ID"],
@@ -699,7 +729,9 @@ def run(args) -> None:
     print(f"  {downvotes.total()} downvoted songs; listening on {args.events}")
 
     mix = {"focus_muted": False, "dialogue": False, "voice": False, "story_until": 0.0, "cinematic": False,
-           "presence": 1.0, "flags": None, "sent": None, "hud": False}
+           "presence": 1.0, "flags": None, "sent": None, "hud": False, "starting": hasattr(player, "set_trim"), "fade_until": 0.0}
+    if mix["starting"]:
+        player.set_trim(0.0, 0.01)                # silent until the first song, which then fades in
     playing_list = {"name": current}
     direction = {"name": "conductor"}
 
@@ -854,7 +886,7 @@ def run(args) -> None:
         return [now + x - c["pos"] for x in db[i:i + 16]]
 
     def apply_mix():
-        if not hasattr(player, "set_trim"):
+        if not hasattr(player, "set_trim") or mix["starting"]:
             return
         if mix["focus_muted"] or mix.get("stale"):
             player.set_trim(0.0, FOCUS_FADE_S)
@@ -875,7 +907,8 @@ def run(args) -> None:
         target = 10 ** (db / 20)
         mix["open"] = target
         flags = (mix["dialogue"] and mix.get("amount", 1.0), story, mix["voice"])
-        secs = DUCK_ATTACK_S if target < player.trim else DUCK_RELEASE_S
+        secs = DUCK_ATTACK_S if target < player.trim else \
+            START_FADE_S if time.monotonic() < mix["fade_until"] else DUCK_RELEASE_S
         mix["flags"] = flags
         if mix["sent"] is None or abs(mix["sent"] - target) > 0.005:
             mix["sent"] = target
@@ -985,6 +1018,8 @@ def run(args) -> None:
                         level = 0.0
                     if hasattr(player, "volume") and abs(getattr(player, "volume") - level) > 1e-3:
                         player.volume = level
+                        if level > 0 and not _EVAL and args.events == DEFAULT_EVENT_PATH:    # not the mod being off, not a replay
+                            save_volume("game", level)
                         print(f"volume → {level:.2f} (master {d.get('master')}, music {d.get('music')}, level {d.get('level')})")
                 elif ev.kind == "cutscene":           # the mod's cinematic-manager check (mid-mission stories)
                     mix["cutscene_mod"] = bool(ev.data.get("on"))
@@ -1129,6 +1164,9 @@ def run(args) -> None:
                 if _EVAL:
                     _eval_cue(cue, director, player.now_playing(), last_game_t)
                 player.play(cue)
+                if mix["starting"]:
+                    mix["starting"], mix["fade_until"], mix["sent"] = False, now + START_FADE_S, None
+                    apply_mix()
                 if _VIEW:
                     _view_cues.append(_cue_view(cue, prev_track, prev_pos))
                 try:

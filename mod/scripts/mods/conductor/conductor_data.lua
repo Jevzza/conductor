@@ -102,6 +102,7 @@ do
 end
 
 local data = {
+	allow_rehooking = true,   -- DMF reads it here (lets the soft "reload" replace hooks)
 	name         = mod:localize("mod_title"),
 	description  = mod:localize("mod_description"),
 	is_togglable = true,

@@ -21,13 +21,13 @@ LIVE = os.path.join(HERE, "review", "live")
 EVENTS = os.path.join(os.environ.get("TEMP", "/tmp"), "conductor_live_replay.jsonl")
 
 
-def rewrite_event(ev: dict, raw: str, playlist=None):
+def rewrite_event(ev: dict, raw: str, playlist=None, level=80):
     """One recorded line for the replay: None = drop it. Focus mutes and `user` lines (old thumbs, downvotes) are dropped
-    (a replay must never change the downvote list); the volume line becomes a full-level Conductor session, HUD off."""
+    (a replay must never change the downvote list); the volume line becomes a Conductor session at `level`, HUD off."""
     if ev.get("k") in ("focus", "user"):
         return None
     if ev.get("k") == "volume":
-        ev.update(master=100, music=100, level=80, direction="conductor", enabled=True, hud=False)
+        ev.update(master=100, music=100, level=level, direction="conductor", enabled=True, hud=False)
         if playlist:
             ev["playlist"] = playlist
         return json.dumps(ev)
@@ -106,6 +106,12 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II", rec: str | None
         _status(state="failed", reason="the app did not start (is the real Conductor app already running?)")
         app.kill()
         return
+    # 2026-12-22 user: never full volume. The page's slider, else the level the game last played at (goal checks: always 80)
+    try:
+        level = max(0.0, min(1.0, float(open(os.path.join(LIVE, "volume.txt")).read().strip()))) * 100
+    except (OSError, ValueError):
+        level = _app.saved_volume("game") * 100
+    level = 80 if eval_path else round(level)
     lines = []
     for raw in open(rec or REC, encoding="utf-8"):
         try:
@@ -114,8 +120,8 @@ def main(video_from: float = 0.0, playlist: str = "Darktide II", rec: str | None
             continue
         t = ev.get("t")
         # the mission was recorded with the in-game music slider at 0 and the native direction, and
-        # with alt-tab focus mutes: replay it as a Conductor session at full level instead
-        raw = rewrite_event(ev, raw, playlist)
+        # with alt-tab focus mutes: replay it as a Conductor session instead
+        raw = rewrite_event(ev, raw, playlist, level)
         if raw is None:
             continue
         lines.append((t, raw if raw.endswith("\n") else raw + "\n"))

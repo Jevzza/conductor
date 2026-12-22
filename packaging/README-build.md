@@ -5,6 +5,7 @@
 ```
 python packaging/build_dist.py          # -> build/conductor
 python packaging/build_dist.py pack     # -> build/conductor.zip as well
+python packaging/build_dist.py pack --net models/<net>.pt   # package that net (and its .env.json) instead of models/conductor_net.pt
 ```
 
 ## One-time: the runtime
@@ -15,13 +16,13 @@ The build doesn't download anything. Put these in `build/conductor/runtime/` fir
 |---|---|
 | `runtime/python/` | The **Windows embeddable Python 3.13** (python.org, "embeddable package, 64-bit"), with pip installed. Edit its `python313._pth` to read `python313.zip`, `.`, `Lib\site-packages`, `..\..\app`, `import site`. |
 | `runtime/bin/` | `ffmpeg.exe` and `ffprobe.exe`, with the rubberband filter. Any recent full build works. |
-| `runtime/wheels/` | Wheels pip can't fetch for Python 3.13 on Windows: **madmom** (build it from its git repo) and **beat-this** (`pip wheel git+https://github.com/CPJKU/beat_this`). |
+| `runtime/wheels/` | Wheels pip can't fetch for Python 3.13 on Windows: **madmom** (build it from its git repo) and **beat-this** (`pip wheel git+https://github.com/CPJKU/beat_this`). Also **antlr4** (`pip wheel --no-deps antlr4-python3-runtime==4.9.3`): PyPI only has its source, and the embeddable Python can't build packages. Check a new lock file with `pip install --dry-run --only-binary=:all: --find-links runtime/wheels -r runtime/requirements.lock`, run with the bundled Python. |
 
 The build copies `packaging/runtime/requirements.lock` next to them. On the player's first start, `conductor.boot` pip-installs from that lock file into `runtime/python` (about 3.5 GB, mostly CUDA PyTorch), so the zip itself stays small.
 
 ## Starting models
 
-If `cache/` holds `taste_model.pkl`, `join_model.pkl`, `live/policy.json` and `live/model_styles.json`, the build ships them in `app/seed` (`SEED` in `build_dist.py`). They come from the old rule-based director's training, which no longer plays in the game. `policy.json` is the table of join styles that the app still reads when it renders blends. The taste and join models are read only by standalone mode's fallback director. `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works, just untrained.
+If `cache/live/` holds `policy.json` (the table of join styles the app reads when it renders blends) and `model_styles.json`, the build ships them in `app/seed` (`SEED` in `build_dist.py`). `boot.py` copies each of them to `data/` once and never overwrites it. Without them the app still works.
 
 ## The Conductor net
 
@@ -43,4 +44,4 @@ They go to `app/shipped`, together with the game profile. `boot.py` copies that 
 
 ## Linux
 
-`build_linux()` writes `linux/launch.sh` and `runtime/requirements-linux.lock`. On Linux, `launch.sh` sets up its own Python with uv on first launch and installs PyTorch for the graphics card it finds: CUDA for NVIDIA, ROCm for AMD Radeon RX 7000 / 9000 (untested), otherwise CPU. See `packaging/README.txt`.
+`build_linux()` writes `linux/launch.sh` and `runtime/requirements-linux.lock`. On Linux, `launch.sh` sets up its own Python with uv on first launch and installs PyTorch for the graphics card it finds: CUDA for NVIDIA, ROCm for AMD Radeon RX 7000 / 9000, otherwise CPU. See `packaging/README.txt`.

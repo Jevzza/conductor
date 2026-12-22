@@ -1,10 +1,10 @@
 r"""Build the drop-in mod folder (build/conductor) and its zip from this repo.
 
-    python packaging/build_dist.py [pack]
+    python packaging/build_dist.py [pack] [--net models/<net>.pt]
 
 Needs build/conductor/runtime/ first (see packaging/README-build.md): the Windows embeddable Python 3.13
 with pip in runtime/python, ffmpeg.exe + ffprobe.exe in runtime/bin, and the wheels pip can't fetch
-(madmom, beat-this) in runtime/wheels. Regenerates app/conductor (made portable), app/natten (NATTEN
+or the bundled Python can't build (madmom, beat-this, antlr4) in runtime/wheels. Regenerates app/conductor (made portable), app/natten (NATTEN
 shim), app/seed (trained models, if you have them in cache/), app/shipped (the Conductor net) and scripts/ (the mod Lua).
 """
 import glob
@@ -32,6 +32,7 @@ NN = ["__init__", "airlock", "beatlock", "conductor_net", "decisions", "event_fe
       "stem_room", "thoughts", "tiers", "wave"]      # 2026-12-20: + what the live net reads since passes 14-22
 # put in data/ by boot.shipped() at every start (seed files are only put there once): an updated package updates them
 NET = ["models/conductor_net.pt", "models/conductor_net.env.json", "cache/nn/gpu_render_check.json"]
+SHIP = {"net": "models/conductor_net.pt"}     # --net: package this one (with its own .env.json) instead of the installed net
 NET_KEYS = ("loudness", "low", "mid", "high", "flux")      # what selftrain._calib reads of the render check
 # function-level imports of modules that don't ship: training, trainer and review code paths the app never runs
 DEV_CALLS = {"net_director.py", "nn/conductor_net.py", "nn/selftrain.py", "nn/shadow.py", "nn/airlock.py", "nn/mission_end.py",
@@ -117,15 +118,14 @@ def build_app():
     shutil.copytree(os.path.join(PACK, "natten"), nat,
                     ignore=shutil.ignore_patterns("__pycache__"))
     seed = os.path.join(OUT, "app", "seed", "cache")
+    if os.path.isdir(os.path.dirname(seed)):            # only what SEED names: older builds left the rule director's models here
+        shutil.rmtree(os.path.dirname(seed))
     for rel in SEED:
         if not os.path.exists(os.path.join(DEV, "cache", rel)):
             print("  no trained", rel, "- the build ships without it (the app starts untrained)")
             continue
         os.makedirs(os.path.dirname(os.path.join(seed, rel)), exist_ok=True)
         shutil.copy2(os.path.join(DEV, "cache", rel), os.path.join(seed, rel))
-    old = os.path.join(OUT, "app", "seed", "profiles")         # a seed until 2026-12-12: updates never reached anybody
-    if os.path.isdir(old):
-        shutil.rmtree(old)
     build_net()
     # the game profile turns telemetry into the states the net and the director read: it belongs to the code
     prof = os.path.join(OUT, "app", "shipped", "profiles")
@@ -140,14 +140,17 @@ def build_net():
     dst = os.path.join(OUT, "app", "shipped")
     if os.path.isdir(dst):
         shutil.rmtree(dst)
-    gone = [r for r in NET if not os.path.exists(os.path.join(DEV, r))]
+    src = {r: r for r in NET}
+    src["models/conductor_net.pt"] = SHIP["net"]
+    src["models/conductor_net.env.json"] = SHIP["net"][:-3] + ".env.json"
+    gone = [s for s in src.values() if not os.path.exists(os.path.join(DEV, s))]
     if gone:
         print("  no Conductor net in this build (missing", ", ".join(gone) + "): Conductor stays off (the game's music plays)")
         return
     for rel in NET:
         out = os.path.join(dst, rel)
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        shutil.copy2(os.path.join(DEV, rel), out)
+        shutil.copy2(os.path.join(DEV, src[rel]), out)
     # only the calibration of the render check; its test report stays home
     p = os.path.join(dst, "cache", "nn", "gpu_render_check.json")
     c = json.load(open(p, encoding="utf-8"))
@@ -240,11 +243,17 @@ def build_standalone():
     open(os.path.join(OUT, "Conductor Standalone.cmd"), "w", encoding="utf-8", newline="\r\n").write(STANDALONE_CMD)
 
 
+WHEELS = ("madmom", "beat_this", "antlr4_python3_runtime")     # not on PyPI as wheels: a first install can't do without them
+
+
 def pack(zip_path=os.path.join(DIST, "conductor.zip")):
     """The shippable zip: the mod folder WITHOUT installed packages (first launch installs them),
     without data/ contents (the user's), without caches. Unzips to a 'conductor' folder."""
     import time
     import zipfile
+    for w in WHEELS:      # 2026-12-22: antlr4 is source-only on PyPI and the embeddable Python can't build it: first installs failed
+        if not glob.glob(os.path.join(OUT, "runtime", "wheels", w + "-*.whl")):
+            raise SystemExit(f"pack stopped: no {w} wheel in runtime/wheels (see packaging/README-build.md)")
     site = os.path.join(OUT, "runtime", "python", "Lib", "site-packages")
     n = 0
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
@@ -282,6 +291,10 @@ def pack(zip_path=os.path.join(DIST, "conductor.zip")):
 
 if __name__ == "__main__":
     import sys
+    if "--net" in sys.argv:
+        SHIP["net"] = sys.argv[sys.argv.index("--net") + 1].replace("\\", "/")
+        if not SHIP["net"].endswith(".pt") or not os.path.exists(os.path.join(DEV, SHIP["net"])):
+            raise SystemExit("--net: no such net in this repo: " + SHIP["net"])
     build_app()
     build_mod()
     build_linux()

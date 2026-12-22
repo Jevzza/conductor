@@ -74,7 +74,8 @@ class Session:
         from .downvotes import DEFAULT_PATH, Downvotes
         self.cache = cache
         self.ratings = Downvotes(DEFAULT_PATH, mirror=None)     # the game's downvoted songs, read-only here (kept name: `ratings=` of the directors)
-        self.player = LocalPlayer(volume=0.8)
+        from .app import saved_volume
+        self.player = LocalPlayer(volume=saved_volume("standalone"))     # the level it was left at; quiet the first time
         self.lists, self.ready = {}, {}
         self.playlist, self.lib, self.director = None, None, None
         self.job = None                       # a playlist being added / processed: {"frac", "text", "state", "name"}
@@ -166,6 +167,8 @@ class Session:
 
     def set_volume(self, v: float) -> None:
         self.player.volume = max(0.0, min(1.0, v))
+        from .app import save_volume
+        save_volume("standalone", self.player.volume)
 
     def _refresh_lists(self) -> None:
         from . import playlists as pls

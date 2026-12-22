@@ -27,6 +27,9 @@
 ]]
 
 local mod = get_mod("conductor")
+-- DMF reads allow_rehooking from the mod's data, not from new_mod's options (conductor.mod), so the soft "reload" never
+-- replaced a hook: the old ones kept writing game states into the old event file. Set it here, first.
+pcall(function() getmetatable(mod._data).__index.allow_rehooking = true end)   -- as DMF's own set_internal_data does
 
 local PROTOCOL = 1
 local MUSIC_PARAMS = {
@@ -1249,8 +1252,16 @@ local _alive = false
 local _muted = false
 local _music_param = nil       -- last music slider value the game pushed to Wwise
 local _last_volume = nil
-local _app_timer = 0
+local _app_timer = 1          -- the first tick looks at once: the game's music is held off from the start
 local _launched_at = nil
+-- 2026-12-22 user: no blast at start-up. The game's music slider is up for Conductor's sake, so while the app is still
+-- starting the game's own music stays off too - for BOOT_HOLD_S at most, so a failed start never means silence.
+local BOOT_HOLD_S = 30
+local _boot_until = (now_unix() or 0) + BOOT_HOLD_S
+local function starting()
+	if _alive then _boot_until = 0 end
+	return mod:get("auto_start") and _shell32 ~= nil and (now_unix() or math.huge) < _boot_until
+end
 
 -- 2026-12-08: cutscenes play the game's own score - Conductor steps aside (the app fades out on the same states).
 -- mission_briefing is the Valkyrie LOADING screen, not a cutscene: Conductor keeps playing there (user 2026-12-12).
@@ -1272,7 +1283,7 @@ local function in_cutscene()
 end
 
 local function should_mute()
-	return mod:is_enabled() and mod:get("mute_game_music") and _alive and not mod._app_idle and not _cutscene
+	return mod:is_enabled() and mod:get("mute_game_music") and (_alive and not mod._app_idle or starting()) and not _cutscene
 end
 
 -- Darktide applies the music slider with Wwise.set_parameter("options_music_slider", v).
@@ -1514,8 +1525,10 @@ local function nearness(dialogue, px, py, pz)
 	return math.max(0, math.min(1, (max - d) / (0.6 * max)))
 end
 
+local _duck_src = nil
 local function story_amount()
-	if not _subs or (now_unix() or 0) - _subs_at > 1 then return 0 end   -- left over from the last level
+	_duck_src = nil
+	if not _subs or (now_unix() or 0) - _subs_at > 1 then return nil end  -- no subtitle list (left over from the last level)
 	local list = _subs:playing_localized_dialogues_array()
 	if not list or #list == 0 then return 0 end
 	local px, py, pz
@@ -1523,7 +1536,13 @@ local function story_amount()
 	if player and player.player_unit and ALIVE[player.player_unit] then px, py, pz = mod._xyz(player.player_unit) end
 	local most = 0
 	for i = 1, #list do
-		if is_story(list[i]) then most = math.max(most, nearness(list[i], px, py, pz)) end
+		if is_story(list[i]) then
+			local n = nearness(list[i], px, py, pz)
+			if n > most then
+				most = n
+				_duck_src = tostring(list[i].category or "") .. ":" .. tostring(list[i].speaker_name or list[i].currently_playing_unit and "unit" or "radio")
+			end
+		end
 	end
 	return most
 end
@@ -1552,8 +1571,10 @@ local function duck_tick(dt)
 	local voice = next(_speakers) ~= nil
 	local amount = 0
 	if mod:get("duck_dialogue") then
+		-- The mission-giver flag forced a full duck for any such line, wherever its speaker was (hub NPCs across the room).
+		-- Now the subtitle list (with distance) decides; the flag only counts when there is no list to go by.
 		local ok, a = pcall(story_amount)
-		amount = _vo_playing and 1 or (ok and a or 0)
+		if ok and a ~= nil then amount = a else amount = _vo_playing and 1 or 0 end
 		amount = math.floor(amount * 5 + 0.5) / 5          -- steps of a fifth: walking past somebody isn't 100 events
 	end
 	local vo = amount > 0
@@ -1561,7 +1582,7 @@ local function duck_tick(dt)
 	local key = tostring(amount) .. tostring(voice)
 	if key ~= _duck_sent then
 		_duck_sent = key
-		emit("duck", { dialogue = vo, voice = voice, amount = amount })
+		emit("duck", { dialogue = vo, voice = voice, amount = amount, src = vo and _duck_src or nil })
 	end
 end
 mod.duck_tick = duck_tick
