@@ -29,8 +29,8 @@ STEMS = os.path.join(HERE, "cache", "stems")
 CACHE = os.path.join(HERE, "cache", "nn", "moments")
 ON = os.environ.get("CONDUCTOR_TIERS", "0") == "1"
 TIERS = ("major", "medium", "minor")
-GROUPS = (("crowd", "back", "boss"), ("grabbed", "down", "dead"), ("thrown", "special new", "felled"), ("elites", "felled elite"), ("coming",),
-          ("cleared",), ("special", "kills", "freed", "up", "moved on", "long enough"))
+GROUPS = (("crowd", "back", "boss", "horde"), ("grabbed", "down", "dead"), ("thrown", "special new", "felled"), ("elites", "felled elite"), ("coming",),
+          ("cleared", "beaten"), ("special", "kills", "freed", "up", "moved on", "long enough"))
 GROUP_NAMES = ("big", "hurt", "blast", "elites", "coming", "cleared", "small")
 LAYERS = ("hit", "big hit", "fill", "riser", "hook", "stinger")   # stinger: the song's own downed / died moment
 INSERTS = tuple((tag, L) for tag in ("hot", "build", "breakdown") for L in (1, 2))
@@ -52,6 +52,14 @@ def timeline(rec: str) -> list:
         from . import mark_reward as MR                # training with the user's marks: its own timelines
         stamp += (os.environ.get("CONDUCTOR_KILL_MOMENTS", "0"), MR.signature() if MR.ON else "")
         f = f[:-4] + ".marks.pkl"
+        if os.environ.get("CONDUCTOR_KILL_STANDOUT", "0") == "1":   # 2026-12-21: only specials that stand out (reflex.py)
+            from ..reflex import STAND_S, STAND_LESSER
+            stamp += ("standout", STAND_S, STAND_LESSER)
+            f = f[:-4] + ".standout.pkl"
+    if os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1":   # 2026-12-21: hordes from the enemy counts (reflex.py)
+        from ..reflex import BEATEN_S, horde_of
+        stamp += ("horde 2", BEATEN_S, str(sorted(horde_of().items())))
+        f = f[:-4] + ".horde.pkl"
     if os.environ.get("CONDUCTOR_MISSION_END", "0") == "1":   # 2026-12-18: the stretches run on through the results screen
         stamp += ("mission end",)
         f = f[:-4] + ".end.pkl"

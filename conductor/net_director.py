@@ -859,7 +859,7 @@ class NetDirector:
             return None
         m["since_move"] = now - self._last_move
         m["hub"] = self._hub_calm(m)                       # 2026-12-20: the "in the hub" input (nets trained with HUB_TRAIN)
-        if CN.CUT_BLEND:                                   # is one of its blends still playing? (the "land now" move)
+        if CN.TRACK_BLEND:                                 # is one of its blends still playing? (the "land now" move)
             m["blend"] = self._blend_now(m, now)
         if getattr(net, "tiers", False):                   # the moments of the last seconds and its last layer / insert
             from .nn import tiers as TI
@@ -1039,6 +1039,7 @@ class NetDirector:
         cue = self._cue(cands[k], m, now, position)
         if cue is not None:                                # a blend / jump: runs from its switch until the player is free again
             self._note(cands[k], now, "blend", now + float(cue.delay), self._busy_until)
+            self._plan = (now, cands[k][1], float(cands[k][4]))   # renders log what is heard on the way (nn/heard.py)
         to_song = cands[k][5] if cands[k][6] in CN.SONG_CHANGE else None
         _tr(rule=None, song=meta[to_song]["title"] if to_song in meta else None, out="MOVE", pick=_nm(cands[k])[:120],
             kind=_kd(cands[k]), cue=cue.describe()[:160] if cue is not None and cue.action != "layer" else "stem remix")
@@ -1178,7 +1179,7 @@ class NetDirector:
         else:
             dur = 4 * p * int(used[-1]) + 0.05 if used.startswith("xfade") and used[-1].isdigit() else 4 * p
         self._busy_until = now + delay + max(dur, 1.0) + 1.0
-        if CN.CUT_BLEND and lead:                                  # where it lands, for a later "land now"
+        if CN.TRACK_BLEND and lead:                                  # where it lands, for a later "land now"
             self._blend = {"key": kb, "start": max(0.0, start), "made": now, "on": False,
                            "at": float(full["at"]) + (land - float(full["t0"])) * float(full.get("rate", 1.0))}
         if used == "cut":
@@ -1436,6 +1437,9 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
     mine = []
     gs = GameState(Profile.load(os.path.join(HERE, "profiles", "darktide.json")))
     pl = LocalPlayer(stream=False, log=False)
+    if not audio and os.environ.get("CONDUCTOR_DRY", "1") == "1":   # 2026-12-21: nobody hears it: keep time, mix nothing (dry.py)
+        from . import dry
+        dry.mute(pl)
     pl.play = lambda cue: (pl.set_layer(cue.layer if cue.layer is not None else 1.0, 0.25) if cue.action == "layer"
                            else pl.set_loop(cue.loop) if cue.action == "loop" else pl._start(cue))
     d.gs, d.player = gs, pl
@@ -1445,6 +1449,7 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
     if os.environ.get("CONDUCTOR_SNIPPET_MOMENTS", "1") == "1" and hasattr(pl, "accent"):
         from .reflex import Reflex
         rf = Reflex(pl)
+        rf.at_once = True                                 # 2026-12-21: a song's hits are there when it starts, at any replay speed
         rf.m.hist = collections.deque(maxlen=100000)      # the whole render's moments, for the report
         try:
             from .nn.foresee import Sight
@@ -1478,6 +1483,15 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
         st_ = S_.get(kc_[tp_])
         sec_ = GR_.part_at(st_, float(pos_)) if st_ is not None else None
         return FB_.ROLES.index(sec_[2]) if sec_ is not None and sec_[2] in FB_.ROLES else -2
+    from .nn import heard as HD_, conductor_net as CN_
+
+    def _heard():
+        """What is heard now while a move is on its way to its landing (0 calm, 1 between, 2 intense); -2 otherwise."""
+        pn_ = getattr(d, "_plan", None)
+        tc_ = None if pn_ is None else CN_.DEC + now - pn_[0]
+        if tc_ is None or not CN_.DEC <= tc_ < pn_[2]:
+            return -2
+        return int(HD_.heard(pn_[1], [tc_])[0])
     rec_from, end = span[0] + t0, min(span[1], span[0] + t0 + minutes * 60)
     now, k, out, log, quiet, timeline = span[0] - 1.0, 0, [], [], io.StringIO(), []
     while now < end:
@@ -1529,7 +1543,7 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
                              float(getattr(pl, "_mel_target", 1.0) or 0), float(getattr(pl, "_layer_target", 1.0) or 0),
                              int(gs.intent(now) == "boss" or gs.states.get("music_combat") == "boss"),
                              (1.0 if lt_ is None else float(lt_)) * (1.0 if dt_ is None else float(dt_)),
-                             _part(np_, pp_), _part(np_, None if pp_ is None else float(pp_) + 12.0)])
+                             _part(np_, pp_), _part(np_, None if pp_ is None else float(pp_) + 12.0), _heard()])
         now += step
     d._release()
     played[str(mission)] = mine
@@ -1552,7 +1566,7 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
                               if x >= rec_from] + [{"t": h["t"], "name": "net", "move": h["what"], "delay": h["in"]} for h in hits],
                              key=lambda x: x["t"]),
            "timeline cols": ["t", "foe_20", "kills_5s", "top (melody) target", "drums+bass (layer) target", "boss",
-                             "drums target", "part", "part ahead"],
+                             "drums target", "part", "part ahead", "heard"],
            "part roles": list(FB_.ROLES),                  # "part" / "part ahead" (12 s on): index into these; -1 nothing playing, -2 not known
            "net moves": [{"t": round(x["t"] - rec_from, 2), "kind": x["kind"], "name": x["name"], "at": round(x["at"] - rec_from, 2),
                           "until": round(x["until"] - rec_from, 2)} for x in (d._moves_log or []) if x["t"] >= rec_from]}

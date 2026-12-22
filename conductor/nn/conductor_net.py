@@ -67,7 +67,11 @@ BLEND_LEAD = float(os.environ.get("CONDUCTOR_BLEND_LEAD", "0") or 0)
 # to the part the blend is heading for, with a short fade. Nothing says when to use it; the net scores it like any move.
 CUT_BLEND = os.environ.get("CONDUCTOR_CUT_BLEND", "0") == "1"
 CUT_LABEL = "land now"
-N_CUT = 1 if CUT_BLEND else 0
+# 2026-12-21 (CONDUCTOR_WAY_OUT=1): a move that leaves a running blend for a part of the other kind than the one
+# it lands on (way_out). User, on four rendered examples: the quick hop, "the point that we do that in the song" must make sense.
+WAY_OUT = os.environ.get("CONDUCTOR_WAY_OUT", "0") == "1"
+TRACK_BLEND = CUT_BLEND or WAY_OUT             # the live director keeps note of its running blend
+N_CUT = int(CUT_BLEND) + int(WAY_OUT)
 CUT_MAX_S = 20.0                              # the longest blend the player builds (see candidates: 19.9)
 NE_BASE = NE
 if os.environ.get("CONDUCTOR_FREE", "0") == "1":   # 2026-12-13: + what kind of part plays and where a move lands (feedback.table)
@@ -230,6 +234,12 @@ def dense_moments(miss, every_s: float = 2.0, at=None):
     if os.environ.get("CONDUCTOR_MARKS", "0") == "1" or os.environ.get("CONDUCTOR_KILL_MOMENTS", "0") == "1":
         from . import mark_reward as MR                       # the user's marks add game moments (and so decisions)
         sig += ("marks", os.environ.get("CONDUCTOR_KILL_MOMENTS", "0"), MR.signature() if MR.ON else "")
+        if os.environ.get("CONDUCTOR_KILL_STANDOUT", "0") == "1":
+            from ..reflex import STAND_S, STAND_LESSER
+            sig += ("standout", STAND_S, STAND_LESSER)
+    if os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1":
+        from ..reflex import BEATEN_S, horde_of
+        sig += ("horde 2", BEATEN_S, str(sorted(horde_of().items())))
     if at is None and os.path.exists(DENSE):
         s_, out = pickle.load(open(DENSE, "rb"))
         if s_ == sig:
@@ -500,6 +510,79 @@ def land_now(m, meta_k, pre, cur):
             [0.0, tc], tc, m["key"], CUT_LABEL)
 
 
+GRID_TOL = 0.12           # s: a part's start this close to a bar line is on it (14 % of the intense parts' starts are not)
+
+
+def hop_out_at(st, start: float, p: float, land: float, ahead: float = 0.6):
+    """Song time of the next bar line of a running blend, counted in whole bars from where it began (a song's marked bar lines
+    can slip by a beat or two on the way), at least `ahead` s from p and not after the landing; or None."""
+    db, bt = np.asarray(st["db"], np.float64), np.asarray(st["beats"], np.float64)
+    if len(db) < 9 or len(bt) < 9:
+        return None
+    d = np.diff(db)
+    near = d[max(0, int(np.searchsorted(db, start)) - 8):int(np.searchsorted(db, start)) + 8]
+    bar, t0 = float(np.median(near if len(near) else d)), float(bt[np.argmin(np.abs(bt - start))])
+    if abs(t0 - start) > 0.25:
+        t0 = start
+    n = int(np.ceil((p + ahead - t0) / bar - 1e-6))
+    x = t0 + max(1, n) * bar
+    b = float(bt[np.argmin(np.abs(bt - x))])
+    x = b if abs(b - x) <= GRID_TOL else x
+    return x if x <= land + 0.3 * bar else None
+
+
+def hop_in_at(key: str, hot: bool, p: float, boss: bool = False) -> list:
+    """Starts of this song's parts to hop to, only those exactly on a bar line, with 12 s or more of the part ahead."""
+    from . import gpu_routes as GR
+    st = GR.struct()[key]
+    db, out = np.asarray(st["db"], np.float64), []
+    for a, b, role, _ in st["sec"]:
+        if role not in (("horde", "peak") if hot else ("explore", "bridge")) or b - a < 12.0 or abs(a - p) < 6.0 or not len(db):
+            continue
+        x = float(db[np.argmin(np.abs(db - a))])
+        if abs(x - a) <= GRID_TOL and (not boss or GR.at_peak(key, x + 0.05)):
+            out.append(x)
+    return out
+
+
+def way_out(m, pre, cur):
+    """The way-out slot: a quick hop (0.3 s) out of the running blend, to an intense part when it lands on a calm one or a build,
+    to a calm part when it lands on an intense one: the closest one to where the blend was going."""
+    from . import gpu_routes as GR
+    stay = lambda why: (f"{CUT_LABEL} way out ({why}, stays)", pre + [dict(cur, t1=1e4)], {"kind": "keep", "steps": [], "layers": []},
+                        [0.0, DEC], DEC, None, CUT_LABEL)
+    b, st = blend_running(m), GR.struct().get(m["key"])
+    if b is None or st is None:
+        return stay("no blend playing")
+    p, rate, to = float(m["pdec"]), float(cur.get("rate", 1.0) or 1.0), float(b["at"])
+    hot = GR.role_at(st, to + 0.05) not in ("skirmish", "horde", "peak")
+    if hot is False and GR.role_at(st, to + 0.05) == "skirmish":
+        return stay("the blend lands on a skirmish part")
+    if hot and m.get("hub"):
+        return stay("the hub")
+    x = hop_out_at(st, float(cur["at"]), p, to)
+    if x is None:
+        return stay("the blend lands here")
+    tg = hop_in_at(m["key"], hot, p, hot and boss_now(m))
+    if not tg:
+        return stay("no part starts on a bar line")
+    left = {t: next((b_ - t for a_, b_, _, _ in st["sec"] if a_ <= t + 0.3 < b_), 0.0) for t in tg}
+    t_in = min(tg, key=lambda t: (left[t] < 18.0, abs(t - to)))    # the closest one, a long part first (2026-12-21 user: the four liked)
+    tc = DEC + (x - p) / rate
+    segs = [dict(cur, t1=tc, fade_out=0.3), {"key": m["key"], "t0": tc, "t1": 1e4, "at": t_in, "fade_in": 0.3}]
+    return (f"{CUT_LABEL} way out -> @{t_in:.0f}s {GR.role_at(st, t_in + 0.05)}", pre + segs,
+            {"kind": "cutmix", "steps": [1], "layers": [{"name": "blend", "t0": tc - 0.3, "t1": tc + 0.3}]},
+            [0.0, tc], tc, m["key"], CUT_LABEL)
+
+
+def _hub_landing(key: str, segs, ct: float) -> bool:
+    """An in-song move of the list lands on an explore / bridge part ("stays" rows do not land)."""
+    from . import gpu_routes as GR
+    land = next((s for s in reversed(segs[1:]) if s.get("t1", 0) >= 1e3), None)
+    st = GR.struct().get(key)
+    return land is None or st is None or         GR.role_at(st, float(land["at"]) + (float(ct) - float(land["t0"])) * float(land.get("rate", 1.0)) + 0.05) in AH.LP.CALM_ROLES
+
+
 def candidates(m, k_songs: int, rng, pool=None):
     """[(name, segments, route, seams, change_t, b_key, join)] - keep + 20 drops + k_songs x len(JOINS) changes."""
     meta = _meta()
@@ -510,6 +593,7 @@ def candidates(m, k_songs: int, rng, pool=None):
         out.append((name, pre + [dict(cur, t1=1e4, gains=gains)], route, [0.0, ct], ct, None,
                     "keep" if route["kind"] == "keep" else "stem remix"))
     ma, p = meta.get(m["key"]), m["pdec"]
+    hub = AH.LP.HUB_MOVES and bool(m.get("hub"))  # 2026-12-21 pass 25 (CONDUCTOR_HUB_MOVES): calm songs, calm landings only
     tj = DEC + _next_db(ma, p, BLEND_LEAD)        # the switch: the next bar line the player can still make
     if DJ_STEMS:                                  # 2026-12-11 user: react by playing with the song's own parts
         out += [(nm, pre + [dict(cur, t1=1e4, gains=g)], route, [0.0, t0], t0, None, "stem remix")
@@ -524,6 +608,8 @@ def candidates(m, k_songs: int, rng, pool=None):
     big_in = big and bool(GR.parts(m["key"], True, True))   # ... inside a song that has nothing bigger they beat a calm part
     for name, segs, ct, lab in GR.in_song(cur, m["key"], p, tj, N_JUMP, N_LEAD, rng, boss=boss,
                                            fight=fight and bool(GR.parts(m["key"], True, big_in)), big=big_in):
+        if hub and not _hub_landing(m["key"], segs, ct):
+            segs, ct, name = [dict(cur, t1=1e4)], DEC, f"{lab} (not into a calm part, stays)"
         route = {"kind": "cutmix", "steps": [1], "layers": [{"name": "blend", "t0": ct - 0.3, "t1": ct + 0.3}]}             if lab == "jump point" else _route_of("xfade2", "direct", tj, tj)
         if GR.SEAMLESS and lab == "own build/bridge" and "[" in name:
             route = _route_of(name.split("[", 1)[1].split("]", 1)[0], "lead", tj, ct)
@@ -538,6 +624,9 @@ def candidates(m, k_songs: int, rng, pool=None):
                 ("loop", float(cur_part[0]) if cur_part and p - cur_part[0] >= 8.0 else GR.landing(m["key"], rng))]
         if GR.FREE:                                            # always one of each: its biggest part, a calmer one, this one again
             tgts[0] = ("hot", GR.fight_landing(m["key"], rng, p, True) or GR.fight_landing(m["key"], rng, p) or tgts[0][1])
+        hub_in = [t for t in GR.parts(m["key"], False) if abs(t - p) >= 6.0] if hub else []
+        if hub:
+            tgts = [(tag, GR.fit_landing(m["key"], rng, False) if hub_in else None) for tag, _ in tgts]
         if boss:
             tgts = [(tag, GR.peak_landing(m["key"], rng, p)) for tag, _ in tgts]
         hot_ = fight and GR.fight_landing(m["key"], rng, p, big_in) is not None
@@ -552,12 +641,16 @@ def candidates(m, k_songs: int, rng, pool=None):
                                           or GR.landing(m["key"], rng, up=True))
             if hot_:
                 draw["hot"] = lambda: GR.fight_landing(m["key"], rng, p, big_in)
+            if hub:
+                draw = {tag: (lambda: far(GR.fit_landing(m["key"], rng, False)) if hub_in else None) for tag in draw}
             pA = p + (tj - DEC) * cur.get("rate", 1.0)
             tgts = [(tag, t if t is not None and far(t) is not None and not boss and tag == "loop" and
                      GR.locks8(m["key"], pA, m["key"], t)
                      else GR.locking(m["key"], pA, m["key"], draw[tag]) or t) for tag, t in tgts]
         for tag, t_in in tgts:
-            if not boss and (t_in is None or abs(t_in - p) < 6.0):
+            if hub:
+                t_in = t_in if t_in is not None and abs(t_in - p) >= 6.0 else None
+            elif not boss and (t_in is None or abs(t_in - p) < 6.0):
                 t_in = GR.fight_landing(m["key"], rng, p, big_in) if hot_ else GR.landing(m["key"], rng)
             for label in IN_JOINS:
                 style, entry = GR.JOIN_SET[label]
@@ -588,6 +681,10 @@ def candidates(m, k_songs: int, rng, pool=None):
     # layered AI blends with hooks. Same labels as the live log.
     from . import gpu_routes as GR
     pool = [k for k in (meta if pool is None else pool) if k in meta and k != m["key"] and k in GR.struct()]   # live: the playlist
+    if hub:
+        from .feedback import calm_song
+        pool = [k for k in pool if calm_song(k) and GR.parts(k, False)] or pool   # (a playlist with no calm song: as before)
+        pool = pool * (1 + (k_songs - 1) // max(1, len(pool)))
     if boss:
         pool = [k for k in pool if GR.boss_song(k)] or [k for k in pool if GR.peaks(k)] or pool
         pool = pool * (1 + (k_songs - 1) // max(1, len(pool)))     # a short list: the same songs, other peaks
@@ -617,6 +714,8 @@ def candidates(m, k_songs: int, rng, pool=None):
                 ("big", lambda k: GR.fight_landing(k, rng, None, True), lambda k: GR.parts(k, True, True)),
                 ("skirmish", lambda k: GR.fit_landing(k, rng, True), lambda k: GR.parts(k, True)),
                 ("any", lambda k: GR.landing(k, rng), lambda k: True))
+        if hub:
+            ways = (("calm", lambda k: GR.fit_landing(k, rng, False), lambda k: GR.parts(k, False)),)
         order = rng.sample(pool, min(24, len(pool)))
         songs, kinds, ta_ = [], [], p + (tj - DEC) * cur.get("rate", 1.0)
         for j_ in range(k_songs):
@@ -661,6 +760,8 @@ def candidates(m, k_songs: int, rng, pool=None):
                         [0.0, land], land, kb, label))
     if CUT_BLEND:
         out.append(land_now(m, ma, pre, cur))
+    if WAY_OUT:
+        out.append(way_out(m, pre, cur))
     from . import tiers as TI                    # 2026-12-14 user: quick answers to single moments - layers and inserts
     if TI.ON:
         out += TI.moves(m, rng)
@@ -678,12 +779,31 @@ def _digest(h, obj):
     pk.dump(obj)
 
 
+def same_rows(objs):
+    """(first index of every different object, for each object which of those it is), by value (as _digest pickles)."""
+    import io
+    at, first, inv = {}, [], []
+    for i, o in enumerate(objs):
+        b = io.BytesIO()
+        pk = pickle.Pickler(b, protocol=4)
+        pk.fast = True
+        pk.dump(o)
+        j = at.setdefault(b.getvalue(), len(first))
+        if j == len(first):
+            first.append(i)
+        inv.append(j)
+    return first, inv
+
+
 # switches that only change scoring / learning, checks or the live player: the move list does not depend on them
-KEY_SKIP = ("W_", "OUT_", "DEADLINE", "PATIENCE", "NB_", "HEADROOM", "RCACHE", "STEP_", "MIN_", "JUDGE", "EV", "MODEL", "TOP_",
+KEY_SKIP = ("FIT_CURVE", "CKPT", "DEDUP", "DRY", "W_", "OUT_", "DEADLINE", "PATIENCE", "NB_", "HEADROOM", "RCACHE", "STEP_", "MIN_", "JUDGE", "EV", "MODEL", "TOP_",
             "STEMS_", "FORE", "INIT", "FB", "STAKE", "TGT_", "REACT_",
             # 2026-12-19 training fix: the "move now" output, checks, the scoreboard, rounds, the live director's seed and
             # recent-songs file, the forced music-back test, the airlock inputs, the player's rest clipping
-            "MOVE_NOW", "CHECKS_", "SCOREBOARD", "ROUND", "DIRECTOR_", "NET_RECENT", "BACK_TEST", "AIRLOCK", "REST_NOCLIP")
+            "MOVE_NOW", "CHECKS_", "SCOREBOARD", "ROUND", "DIRECTOR_", "NET_RECENT", "BACK_TEST", "AIRLOCK", "REST_NOCLIP",
+            # 2026-12-20 pass 24: the ahead stake, the teacher check's limit, the hub share and the hub skip
+            "AHEAD_WEIGHT", "AHEAD_TEACHER_MAX", "HUB_SHARE", "SKIP_HUB",
+            "HIT_WEIGHT")                                     # 2026-12-21: how often "just hit, and tempted again" is drawn
 
 
 def _moves_key(k_songs: int, r: int) -> str:
@@ -697,9 +817,16 @@ def _moves_key(k_songs: int, r: int) -> str:
     h = hashlib.sha1(src.encode())
     for f in [os.path.join(here, n) for n in ("gpu_routes.py", "stem_room.py", "beatlock.py", "selftrain.py")] + \
             [os.path.join(os.path.dirname(here), "routes.py")] + \
-            ([os.path.join(here, "state_in.py")] if SI.ON or SI.MUSIC_BACK or SI.JUMP_BLEND else []):   # (off: the list is candidates' own)
+            ([os.path.join(here, "state_in.py")] if SI.ON or SI.MUSIC_BACK or SI.JUMP_BLEND else []) + \
+            ([os.path.join(here, "ahead.py")] if AH.ON else []) + \
+            ([os.path.join(here, "heard.py")] if AH.HD.ON else []) + \
+            ([os.path.join(here, "loops.py")] if AH.LP.ON or AH.LP.HUB_MOVES else []):   # (off: the list is candidates' own)
         if os.path.exists(f):
             h.update(open(f, "rb").read())
+    if AH.LP.ON or AH.LP.HUB_MOVES:                       # the hub's moments and songs come from these
+        import inspect
+        from . import feedback as FB
+        h.update("".join(inspect.getsource(f_) for f_ in (FB.hub_calm, FB.hub_of, FB.calm_song, hub_starts)).encode())
     other = KEY_SKIP
     h.update(repr((k_songs, r, sorted((k, v) for k, v in os.environ.items() if k.startswith("CONDUCTOR_") and
                                       (k == "CONDUCTOR_EVENTS" or not k[10:].startswith(other))))).encode())
@@ -722,10 +849,13 @@ def _moves(real, k_songs: int, r: int):
     f = os.path.join(RCACHE, f"moves_{_moves_key(k_songs, r)}.pkl")
     gc.disable()                                                      # millions of small objects: the collector only slows it
     try:
+        # 2026-12-20: which moments too (CONDUCTOR_SKIP_HUB is out of the key but changes the moments; older files: the count)
+        who = hashlib.sha1(repr([m.get("src") for m in real]).encode()).hexdigest()[:16]
         if os.path.exists(f):
             with open(f, "rb") as fh:
-                n, dig = pickle.load(fh)
-                if n == len(real):
+                head = pickle.load(fh)
+                n, dig = head[:2]
+                if n == len(real) and (len(head) < 3 or head[2] == who):
                     return pickle.load(fh), dig, True
         rng = random.Random((5 if r == 0 else 5 + 7919 * r) + 104729 * SONG_SEED)
         cands = [candidates_x(m, k_songs, rng) for m in real]
@@ -736,7 +866,7 @@ def _moves(real, k_songs: int, r: int):
         try:
             os.makedirs(RCACHE, exist_ok=True)
             with open(f + ".tmp", "wb") as fh:
-                pickle.dump((len(real), dig), fh, protocol=5)
+                pickle.dump((len(real), dig, who), fh, protocol=5)
                 pickle.dump(cands, fh, protocol=5)
             os.replace(f + ".tmp", f)
             for old in sorted((os.path.join(RCACHE, n_) for n_ in os.listdir(RCACHE) if n_.startswith("moves_") and n_.endswith(".pkl")),
@@ -752,6 +882,7 @@ def _moves(real, k_songs: int, r: int):
 # 2026-12-19 training fix (plan B2-B4): the move list as the net is offered it, in training and in the game. With the
 # three switches of nn/state_in.py off this IS candidates' list, object for object.
 from . import state_in as SI
+from . import ahead as AH
 
 
 def candidates_x(m, k_songs: int, rng, pool=None):
@@ -759,6 +890,19 @@ def candidates_x(m, k_songs: int, rng, pool=None):
     state the music is in, and "stays" rows for what cannot start while a move runs (CONDUCTOR_STATE_IN); and, last in
     the list, "music back on the next bar" (CONDUCTOR_MUSIC_BACK)."""
     out = candidates(m, k_songs, rng, pool)
+    if AH.LP.ON:                                  # 2026-12-21 pass 25 (CONDUCTOR_SHORT_LOOPS): 1-2 bars at the same intensity
+        fine = frozenset()
+        if AH.HD.ON:                              # 2026-12-21 (CONDUCTOR_HEARD): any length, if it sounds like where it is
+            out, fine = AH.HD.clean(m, out)
+        out = AH.shorten(m, out, fine)
+        if SI.JUMP_BLEND:
+            out = [c if "(~" in c[0] else SI.jump_blend(m, c, rng) for c in out]   # ("(~": straight on purpose)
+        out = out + (AH.moves(m) if AH.ON else [])
+        if SI.ON:
+            out = SI.apply_state(m, out)
+        return out + ([SI.back_move(m, out[0])] if SI.MUSIC_BACK else [])
+    if AH.ON:                                     # 2026-12-20 pass 24 (CONDUCTOR_AHEAD_MOVES): leave before the song's next part
+        out = out + AH.moves(m)
     if SI.JUMP_BLEND:
         out = [SI.jump_blend(m, c, rng) for c in out]
     if SI.ON:
@@ -803,7 +947,7 @@ def _route_of(style: str, entry: str, tj: float, land: float) -> dict:
         return {"kind": "dj", "steps": [1], "layers": layers}
     if entry == "lead" and style in ("mix", "dj", "djverb", "djblend"):
         layers.append({"name": "build", "t0": tj, "t1": land})
-    if entry == "lead" and style not in ("mix", "dj", "djverb", "djblend"):
+    if entry == "lead" and style not in ("mix", "dj", "djverb", "djblend") and not style.startswith(("gen1_", "gen2_")):
         layers.append({"name": "hook", "t0": tj, "t1": land})
     kind = {"punch": "cutmix", "cut": "cutmix", "game": "live"}.get(style, "learned_long" if entry == "lead" and
                                                                      style not in ("mix", "dj", "djverb", "djblend") else "dj")
@@ -1192,6 +1336,39 @@ def thin_older(older: dict, room: int, pass_tag: str) -> list:
     return out
 
 
+def hub_starts(moms: list, n: int, seed: int) -> list:
+    """2026-12-21 pass 25 (CONDUCTOR_HUB_STARTS = share of the decisions): n hub decisions with a calm song playing at a chosen
+    place - its game is a real calm hub decision's, only the music is put there (one song, playing alone for the whole strip,
+    its last move long over). Half stand in a build part (or any part that isn't explore / bridge), a quarter in a calm part
+    within the loop window of one, a quarter anywhere. The recording's name stays, so no held-out mission leaks."""
+    from . import feedback as FB, gpu_routes as GR, loops as LP
+    src = [m for m in moms if FB.hub_calm(m)]
+    meta, songs = _meta(), []
+    for k, st in sorted(GR.struct().items()):
+        if k in meta and meta[k]["len"] > 60.0 and FB.calm_song(k) and GR.parts(k, False):
+            off = [(max(12.0, a), b) for a, b, role, _ in st["sec"] if role != "skip" and role not in LP.CALM_ROLES and b > max(12.0, a) + 1.0]
+            songs.append((k, st, off))
+    mixed = [x for x in songs if x[2]]
+    if not src or not songs or n <= 0:
+        return []
+    rs, out = random.Random(f"hub starts|{seed}"), []
+    for i in range(n):
+        m = rs.choice(src)
+        k, st, off = rs.choice(mixed if mixed and i % 4 != 3 else songs)
+        end = float(meta[k]["len"]) - 12.0
+        p = rs.uniform(12.0, end)
+        if off and i % 4 != 3:
+            a, b = rs.choice(off)
+            p = rs.uniform(a, b) if i % 4 < 2 else a - rs.uniform(0.6, LP.window(LP.bar_of(st)))
+        p = min(max(12.0, p), end)
+        age = rs.uniform(12.0, max(13.0, min(p, 150.0)))
+        out.append(dict(m, key=k, pre=[], cur={"key": k, "t0": 0.0, "at": p - DEC}, pdec=p, song_s=age, changes=0, since_move=age,
+                        since_accent=1e9, plays={k: 1}, blend_left=0.0, pending=False, busy=False, busy_left=0.0, lanes=None, runs=[],
+                        acc=[], levels=(1.0, 1.0, 1.0), hub_start=True))
+        out[-1].pop("ahead_kept_x", None)
+    return out
+
+
 def _round_moments(miss, every_s: float = 2.0):
     """Round mode: the moments are the decisions the parent net took in its rollouts (found by mission START TIME, not by
     number: training drops the hub stretches and numbers on), each with the state it met before deciding; held-out
@@ -1275,12 +1452,61 @@ def _round_moments(miss, every_s: float = 2.0):
         p = os.path.join(pdir, f"r{k}", "moments.pkl")
         if os.path.exists(p):
             older[k] = [m for m in pickle.load(open(p, "rb")) if m["src"].split("@")[0] not in hold]
+    # 2026-12-20 pass 24: the hub is kept to a share of the net's own decisions (CONDUCTOR_HUB_TRAIN, CONDUCTOR_HUB_SHARE), and
+    # when the budget thins, decisions where the song is about to run into (or ran into) a part that doesn't fit are kept
+    # CONDUCTOR_AHEAD_WEIGHT times as readily (the total stays the budget). Both off: exactly as before.
+    from . import feedback as FB_
+    w_ah = float(os.environ.get("CONDUCTOR_AHEAD_WEIGHT", "1") or 1)
+    pref = None
+    if FB_.P24 and (w_ah > 1.0 or FB_.HUB) and new:
+        FB_.set_future(miss)
+        FB_.set_hub(miss)
+        fl_ = [FB_.ahead_flags(m) for m in new]
+        pref = np.array([f_[0] <= FB_.HOT_S or f_[2] > 0.5 for f_ in fl_], bool)
+        if FB_.LOOP:                                          # pass 25: a loop is needed now (the couple of bars, not 24 s)
+            pref = np.array([FB_.loop_wanted(FB_.loop_flags(m, f_), f_) or FB_.loop_fits_near(dict(m, hub=f_[4] > 0.5))
+                             for m, f_ in zip(new, fl_)], bool)          # + the same look with nothing wrong: kept alike
+        hub_ = np.array([f_[4] > 0.5 for f_ in fl_], bool)
+        info["pass 24: net's own decisions ahead / ran-into, in the hub"] = [int(pref.sum()), int(hub_.sum()), len(new)]
+        cap_ = float(os.environ.get("CONDUCTOR_HUB_SHARE", "0.15") or 0.15)
+        if FB_.HUB and hub_.sum() > cap_ * len(new):
+            n_keep = int(cap_ * (len(new) - hub_.sum()) / max(1e-6, 1.0 - cap_))
+            ih_ = np.flatnonzero(hub_)
+            drop_ = set(random.Random(ROUND_K * 7919 + 3).sample(list(ih_), max(0, len(ih_) - n_keep)))
+            new = [m for i_, m in enumerate(new) if i_ not in drop_]
+            pref = np.array([x for i_, x in enumerate(pref) if i_ not in drop_], bool)
+            info["pass 24: hub decisions kept to the share (kept / had)"] = [int(len(ih_) - len(drop_)), int(len(ih_)), cap_]
+    hs_ = float(os.environ.get("CONDUCTOR_HUB_STARTS", "0") or 0)
+    if hs_ > 0.0 and FB_.LOOP and new:                        # 2026-12-21 pass 25: calm songs at any position in the hub (builds
+        FB_.set_future(miss)                                  # too): no replay ever had a calm song in its build part there
+        FB_.set_hub(miss)
+        mine_, theirs_ = hub_starts(new, int(hs_ * len(new)), ROUND_K), hub_starts(held, int(hs_ * len(held)), 0)
+        new, held = new + mine_, held + theirs_
+        if pref is not None:
+            pref = np.concatenate([pref, np.ones(len(mine_), bool)])
+        info["pass 25: hub decisions with a calm song put at any position (net's own, held-out)"] = [len(mine_), len(theirs_)]
+        if not mine_:
+            raise RuntimeError("CONDUCTOR_HUB_STARTS: no hub decision (or no calm song) to make them from")
     room = max(0, ROUND_BUDGET - len(new) - len(held))
     if len(new) + len(held) > ROUND_BUDGET:                   # 2026-12-20: pass 23 r1 had 18.8k + 12.1k and ran out of system RAM;
         keep_ = ROUND_BUDGET / (len(new) + len(held))         # hold the budget by thinning both alike (seeded, the same every run)
         rs_k = random.Random(ROUND_K * 7919 + 1)
         n0_, h0_ = len(new), len(held)
-        new = [m for m in new if rs_k.random() < keep_]
+        if pref is not None and w_ah > 1.0:
+            nf_, no_ = int(pref.sum()), int((~pref).sum())
+            k_o = keep_ * len(new) / max(1e-9, no_ + nf_ * w_ah)
+            k_f = min(1.0, k_o * w_ah)
+            if k_f >= 1.0:
+                k_o = max(0.0, (keep_ * len(new) - nf_) / max(1, no_))
+            rx_ = min(w_ah, k_f / k_o) if k_o > 1e-9 else w_ah   # how much more readily they were kept: the stake draws
+            new_ = []                                             # them only W / rx_ more often, so W in all (2026-12-20 review)
+            for m, f_ in zip(new, pref):
+                if rs_k.random() < (k_f if f_ else k_o):
+                    new_.append(dict(m, ahead_kept_x=rx_) if f_ else m)
+            new = new_
+            info["pass 24: kept when thinning (ahead / ran-into, the rest; x)"] = [round(k_f, 3), round(k_o, 3), round(rx_, 3)]
+        else:
+            new = [m for m in new if rs_k.random() < keep_]
         held = [m for m in held if rs_k.random() < keep_]
         info["thinned to the round budget (net's own, held-out recorded: kept / had)"] = [[len(new), n0_], [len(held), h0_]]
         print(f"rounds: thinned to the {ROUND_BUDGET} budget: net's own {len(new)}/{n0_}, held-out recorded {len(held)}/{h0_}", flush=True)
@@ -1373,8 +1599,10 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         if bad_:
             raise SystemExit(TG.EXIT_FLAGS)
         rep["training fix 2026-12-19: teacher switches"] = {k_: v_ for k_, v_ in vars(tsw).items() if v_ is not False and (v_ is not None)}
+    if os.environ.get("CONDUCTOR_HUB_TRAIN", "0") == "1" and os.environ.get("CONDUCTOR_SKIP_HUB", "0") == "1":
+        raise SystemExit("CONDUCTOR_HUB_TRAIN=1 trains on the hub: set CONDUCTOR_SKIP_HUB=0")
     if ROUNDS:                                                # a round writes only into its own folder (nn/rounds.py)
-        out_ = os.path.abspath(os.environ.get("CONDUCTOR_OUT_MODEL") or MODEL)
+        out_ =os.path.abspath(os.environ.get("CONDUCTOR_OUT_MODEL") or MODEL)
         if (rounds != 1 or not ROUND_DIR or not os.environ.get("CONDUCTOR_ROLLOUTS") or n_rec is not None
                 or os.path.dirname(out_) != ROUND_DIR or os.environ.get("CONDUCTOR_RCACHE_ADOPT")):
             raise SystemExit("CONDUCTOR_ROUNDS=1: run all ... rounds=1, with CONDUCTOR_ROUND_DIR, CONDUCTOR_ROLLOUTS and "
@@ -1589,7 +1817,7 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
     for i_, m_ in enumerate(moms):
         by_rid[m_["rid"]].append(i_)
     from . import tiers as TI_
-    A = 21 + N_DJ + N_JUMP + N_LEAD + len(IN_TAGS) * len(IN_JOINS) + k_songs * len(JOINS) + N_CUT + (TI_.N_MOVES if TI_.ON else 0) + SI.N_BACK
+    A = 21 + N_DJ + N_JUMP + N_LEAD + len(IN_TAGS) * len(IN_JOINS) + k_songs * len(JOINS) + N_CUT + (TI_.N_MOVES if TI_.ON else 0) + SI.N_BACK + AH.N_MOVES
     rep["real moments"], rep["moments incl. made-up"], rep["candidates per moment"] = len(real), len(moms), A
     rep["rounds"] = rounds
     rep["moments with a song change or jump in the 10 s before"] = int(sum(m["changes"] > 0 for m in real))
@@ -1693,9 +1921,33 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         from .. import sections as SECF
         SECF.load()
         W_FB = float(os.environ.get("CONDUCTOR_W_FB", "1.5"))
-        if FB.REST_SPAN or os.environ.get("CONDUCTOR_FB_ROUGH_PLACES", "0") == "1":   # 2026-12-19: what the recordings hold after
+        if FB.REST_SPAN or FB.P24 or os.environ.get("CONDUCTOR_FB_ROUGH_PLACES", "0") == "1":   # 2026-12-19: what the recordings hold after
             FB.set_future(miss)                                                       # each decision (teachers only)
-        FLG = np.array([FB.flags(m) for m in moms], np.float32)
+        if FB.P24:                                            # 2026-12-20 pass 24: the calm hub stretches (FLAGS_A "hub")
+            FB.set_hub(miss)
+            if FB.HUB:                                        # ... and the net's "in the hub" input (feedback.table; live: the director)
+                for m_ in real:
+                    m_["hub"] = FB.hub_calm(m_)                # (the same test the game uses)
+                if FB.LOOP:                                    # 2026-12-21: made-up copies share their real moment's inputs: its flag too
+                    hub_of_ = {m_["rid"]: m_["hub"] for m_ in real}
+                    for m_ in moms:
+                        m_["hub"] = hub_of_[m_["rid"]]
+        FLG =np.array([FB.flags(m) for m in moms], np.float32)
+        if FB.P24:
+            fa_ = FLG[:, FLG.shape[1] - len(FB.FLAGS_A):]
+            real_ = np.array([not m.get("aug") for m in moms], bool)
+            rep["pass 24 flags (real moments)"] = {
+                "next part won't fit as it arrives (share)": round(float((fa_[real_, 0] <= FB.HOT_S).mean()), 4),
+                "ran into a part that doesn't fit (share)": round(float((fa_[real_, 2] > 0.5).mean()), 4),
+                "in the hub (share)": round(float((fa_[real_, 4] > 0.5).mean()), 4),
+                "crowd +/-12 (share)": round(float((fa_[real_, 6] > 0.5).mean()), 4)}
+            print("pass 24 flags:", rep["pass 24 flags (real moments)"], flush=True)
+            if FB.LOOP:                                       # 2026-12-21 pass 25 (CONDUCTOR_FB_LOOP)
+                lw_ = FB.loop_wanted(FB.loop_part(FLG), fa_)
+                rep["pass 25 flags (real moments)"] = {
+                    "a part that doesn't fit starts within the window (or was just run into; share)": round(float(lw_[real_].mean()), 4),
+                    "the last move ended less than 8 s ago (share)": round(float((FB.loop_part(FLG)[real_, 0] < 8).mean()), 4)}
+                print("pass 25 flags:", rep["pass 25 flags (real moments)"], flush=True)
         va_first = np.array([i for i, m in enumerate(moms) if not m.get("aug")])[:20000]
     rep["song change allowed (share of moments)"] = round(float(may.mean()), 3)
     rep["decisions where the game calls for a move"] = round(float(mv.mean()), 3)
@@ -1801,23 +2053,47 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                 print(f"renders: going on from moment {start} of {len(real)}", flush=True)
         saved, t_part = start, time.time()
         rc, c0 = 128, start
+        # 2026-12-21: a move that cannot be made is a "stays" row, so ~44 % of the timelines are exact copies: each different
+        # one is played, heard and judged once and the result copied. The first piece is done both ways and compared.
+        dd = {"on": os.environ.get("CONDUCTOR_DEDUP", "1") == "1", "checked": False, "all": 0, "played": 0}
 
         def play_part(c0, ch, rc):
             part = list(range(c0, min(len(real), c0 + ch)))
             fl = [c for i in part for c in cands[i]]
-            P = G.render_batch([c[1] for c in fl], 30.5, chunk=min(rc, 32) if pol() else rc)
-            sel = xf.repeat(len(part))
+            first_, inv_ = same_rows([c[1] for c in fl]) if dd["on"] else (list(range(len(fl))), list(range(len(fl))))
+            one = [fl[i][1] for i in first_]                            # the different timelines; row j of fl is one[inv_[j]]
+            inv = torch.tensor(inv_, device="cuda")
+            P = G.render_batch(one, 30.5, chunk=min(rc, 32) if pol() else rc)
+            if dd["on"] and not dd["checked"]:
+                few = list(range(min(len(fl), 2 * A)))                  # two moments, every row on its own, against the copies
+                Pa = G.render_batch([fl[i][1] for i in few], 30.5, chunk=min(rc, 32) if pol() else rc)
+                Ha, Hb = G.features_batch(Pa, TMAX), G.features_batch(P[inv[few]], TMAX)
+                off_ = float((Ha - Hb).abs().max())
+                del Pa, Ha, Hb
+                dd["checked"] = True
+                print(f"identical moves played once: largest difference to playing them all {off_:.2g} (dB)", flush=True)
+                rep.setdefault("identical moves played once: largest difference (dB)", []).append(off_)
+                if off_ > 0.05:                                         # not the same sound: the old way, for all of them
+                    dd["on"] = False
+                    del P
+                    return play_part(c0, ch, rc)
+            sel = xf.repeat(len(part)).tolist()
             ss = torch.zeros(len(fl), device="cuda")
-            if bool(sel.any()):
-                at_, js_ = [c[4] for c, s in zip(fl, sel.tolist()) if s], torch.nonzero(sel)[:, 0]
-                for q0 in range(0, len(at_), 96):                       # never a second copy of everything played
-                    ss[js_[q0:q0 + 96]] = seam_scores(seam, P[js_[q0:q0 + 96]], at_[q0:q0 + 96])
-            H = G.features_batch(P, TMAX).view(len(part), A, TMAX, 6)
+            if any(sel):
+                js_ = [j for j, s in enumerate(sel) if s]
+                pair = {}                                               # (timeline, change point): scored once
+                to_ = torch.tensor([pair.setdefault((inv_[j], fl[j][4]), len(pair)) for j in js_], device="cuda")
+                pr_, sc_ = list(pair), []
+                for q0 in range(0, len(pr_), 96):                       # never a second copy of everything played
+                    sc_.append(seam_scores(seam, P[torch.tensor([p[0] for p in pr_[q0:q0 + 96]], device="cuda")],
+                                           [p[1] for p in pr_[q0:q0 + 96]]))
+                ss[torch.tensor(js_, device="cuda")] = torch.cat(sc_)[to_]
+            H = G.features_batch(P, TMAX)[inv].view(len(part), A, TMAX, 6)
             if ears:                                  # MERT student on the rendered audio, aligned as _clip_mel does
                 nT = max(1, int(P.shape[1] / G.FPS / S_TICK))
-                SFc = torch.zeros(len(fl), TMAX, 48, device="cuda")
+                SFc = torch.zeros(len(one), TMAX, 48, device="cuda")
                 with torch.no_grad():
-                    for k0 in range(0, len(fl), 64):
+                    for k0 in range(0, len(one), 64):
                         lx = torch.log(P[k0:k0 + 64].float().clamp_min(0) + 1e-4).transpose(1, 2)        # (b, 80, F)
                         lx = torch.nn.functional.interpolate(lx, size=nT * S_SUB, mode="linear", align_corners=False)
                         xs_ = torch.full((len(lx), 80, TMAX * S_SUB), float(np.log(1e-4)), device="cuda")
@@ -1826,18 +2102,21 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                         with torch.autocast("cuda", dtype=torch.bfloat16):
                             SFc[k0:k0 + 64] = stu((xs_ - s_mu) / s_sd).float()
                         del lx, xs_
-                SFc = (SFc * e_w + e_b).view(len(part), A, TMAX, 48)
+                SFc = (SFc * e_w + e_b)[inv].view(len(part), A, TMAX, 48)
             del P
             H[..., :5] = H[..., :5] * cal[:, 0] + cal[:, 1]
             T = torch.tensor([real[i]["T"] for i in part], device="cuda")
             live = torch.arange(TMAX, device="cuda")[None] < T[:, None]
             H[..., 5] = live[:, None].float()
             H[..., :5] *= live[:, None, :, None].float()
-            Ac[c0:c0 + len(part)] = torch.tensor(np.stack([_action(c[2], c[3], "", TMAX) for c in fl])).view(len(part), A, TMAX, -1).to(torch.uint8)
+            fa_, ia_ = same_rows([(c[2], c[3]) for c in fl]) if dd["on"] else (list(range(len(fl))), list(range(len(fl))))
+            Ac[c0:c0 + len(part)] = torch.tensor(np.stack([_action(fl[i][2], fl[i][3], "", TMAX) for i in fa_])).to(torch.uint8)[ia_] \
+                .view(len(part), A, TMAX, -1)
             Hh[c0:c0 + len(part)] = H.half().cpu()
             Mk[c0:c0 + len(part)] = live
             if NEV:
-                Ev[c0:c0 + len(part)] = EF.ticks([c[1] for c in fl], TMAX).view(len(part), A, TMAX, NEV).cpu()
+                Ev[c0:c0 + len(part)] = EF.ticks(one, TMAX)[inv].view(len(part), A, TMAX, NEV).cpu()
+            dd["all"], dd["played"] = dd["all"] + len(fl), dd["played"] + len(one)
             SS_[part] = ss.view(len(part), A).cpu().numpy()
             if ears:                                  # judge every moment (incl. made-up copies) of these renders now
                 SFc = SFc * live[:, None, :, None].float()
@@ -1882,6 +2161,8 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                 dash.feed(f"{m0['src']} | playing {ttl(m0['key'])}"
                           + (f" | smoothest crossfade (SeamNet): {cands[i0][bx][0]}" if bx is not None else ""))
             c0 += len(part)
+        if dd["all"]:
+            rep.setdefault("moves that had to be played (share)", []).append(round(dd["played"] / dd["all"], 3))
         del seam
         if ears:
             del stu
@@ -2062,7 +2343,8 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
             for i, (m, cs) in enumerate(zip(real_e, cands_e)):
                 up_ev, down_ev, shs = ent_l[i][1]
                 # a plain quick-fade jump only when nothing blends better (CONDUCTOR_JUMP_BLEND: the ones built as blends are blends)
-                RX[i, jp & np.array([SI.plain_jump(c_) for c_ in cs]) if SI.JUMP_BLEND else jp] = -JUMP_PEN
+                RX[i, jp & np.array([SI.plain_jump(c_) and not (AH.LP.ON and "(~" in c_[0]) for c_ in cs]) if SI.JUMP_BLEND else jp] = -JUMP_PEN
+                #                                               (the straight loops of nn/ahead.py are as good as a blend: 2026-12-21 user)
                 # 2026-12-11 pass 10 (G7/G8): pass 9 stripped the melody mid-horde and mid-boss with "drums build 4 bars"
                 # (132/188 low-melody crowd ticks, 49/62 not-full boss ticks). In the 8 s the move plays: 15+ near ->
                 # no DJ move that pulls the melody; boss -> no DJ move at all. Overrides any reaction credit below.
@@ -2241,6 +2523,9 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                 # so a clunky reaction earns ~nothing on top, a seamless one earns as much again as its seam credit.
                 q = np.where(xfn[None, :], 1.0 / (1.0 + np.exp(-2.0 * ssz)), 1.0) * np.ones_like(ssz)
                 RX = np.where(RX > 0, RX * q[ent_r], RX)
+            if FB.LOOP:                                       # 2026-12-21 pass 25: a kill burst or a surge is no reason for a move
+                same_ = FB.stays_same(E[..., NE_BASE:].cpu().numpy())   # inside the song that stays at the same intensity: no credit
+                RX = np.where(same_[ent_r] & (RX > 0), 0.0, RX)
             RX[dj_ban] = -1.5
             rep.setdefault("DJ moves banned (melody out in a crowd / any in a boss), share of DJ options", []).append(
                 round(float(dj_ban.sum() / max(1, sum(c[0].startswith("dj: ") for c in cands[0]) * len(ent_l))), 3))
@@ -2443,6 +2728,32 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         pf_ = TG.preflight_exam(FLG, R["Tb"], R["emp"], rids, va, moms, R["cands"], R["best"], ygo=R["ygo"] if tsw.GO else R["best"] != 0,
                                 major=R["jparts"]["_major"], miss=miss, every_s=every_s, dec=DEC, spans=sp_, spans_literal=spl_,
                                 device="cuda")
+        if FB.P24:                                            # 2026-12-20 pass 24: the teachers on the new points, unseen missions
+            va_n_ = np.array(va, int)
+            ex24_ = FB.exam(FLG[va_n_], R["Tb"][rids[va_n_]], R["emp"][rids[va_n_]], TG._np(R["best"]).astype(int)[va_n_])
+            keep_ = [n_ for n_ in ex24_ if n_ in FB.P24_POINTS]
+            rep["teacher exam: pass 24 points"] = {n_: ex24_[n_] for n_ in keep_}
+            for n_ in keep_:
+                print(f"teacher | pass 24 | {n_}: {ex24_[n_]}", flush=True)
+            mx_ = float(os.environ.get("CONDUCTOR_AHEAD_TEACHER_MAX", "0") or 0)
+            if FB.AHEAD and mx_ > 0:                          # the net can't learn what the teachers don't do
+                bad24_ = [(n_, ex24_[n_]["wrong when it could"]) for n_ in FB.AHEAD_POINTS
+                          if n_ in ex24_ and ex24_[n_]["wrong when it could"] is not None and ex24_[n_]["wrong when it could"] > mx_]
+                if bad24_:
+                    pf_["passes"] = False
+                    pf_["failed"] = list(pf_["failed"]) + [f"pass 24: the teachers lose on '{n_}' {w_:.0%} of the time a winning "
+                                                           f"move is on offer (max {mx_:.0%})" for n_, w_ in bad24_]
+                    pf_["lines"] = list(pf_["lines"]) + ["PASS 24 TEACHER CHECK FAILED: " + x_ for x_ in pf_["failed"][-len(bad24_):]]
+        if FB.LOOP:                                           # 2026-12-21 pass 25: hub and missions apart; the limit stops the run
+            rep["teacher exam: pass 25 points"], bad25_ = FB.loop_exam(
+                FLG[va_n_], R["Tb"][rids[va_n_]], R["emp"][rids[va_n_]], TG._np(R["best"]).astype(int)[va_n_],
+                float(os.environ.get("CONDUCTOR_FB_LOOP_TEACHER_MAX", "0") or 0))
+            for where_, rows_ in rep["teacher exam: pass 25 points"].items():
+                for n_, e_ in rows_.items():
+                    print(f"teacher | pass 25 | {where_} | {n_}: {e_}", flush=True)
+            if bad25_:
+                pf_["passes"] = False
+                pf_["failed"], pf_["lines"] = list(pf_["failed"]) + bad25_, list(pf_["lines"]) + ["PASS 25 TEACHER CHECK FAILED: " + x_ for x_ in bad25_]
         for ln_ in pf_["lines"]:
             print("teacher | " + ln_, flush=True)
         rep["teacher exam"], rep["teacher exam: passes"], rep["teacher exam: failed pass marks"] = pf_["exam"], pf_["passes"], pf_["failed"]
@@ -2513,7 +2824,7 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         hit_ = np.zeros(len(moms), bool)
         for i_, (nm_, _, fn_, w_, l_) in enumerate(FB.active_points()):   # = FB.POINTS unless CONDUCTOR_GOALS_1219=1
             if nm_.startswith(("horde", "boss", "a fight", "never", "a lull", "the music", "a song near", "a major", "a medium", "a minor", "a calm", "a fight doesn't", "no layer on top", "a fight gets a fast", "a cleared crowd", "no stem cut", "the right piece", "a long calm", "a larger change", "deep in a horde",
-                               "a first horde", "a crowd +/-8", "a boss may")):
+                               "a first horde", "a crowd +/-8", "a boss may", "a late move", "the hub is")):   # (the loop points: "a calm", "a fight")
                 for k0 in range(0, len(moms), 8192):
                     q_ = rids[k0:k0 + 8192]
                     wh_, wi_, _ = fn_(FB._V(FLG[k0:k0 + 8192], R["Tb"][q_]))
@@ -2539,6 +2850,30 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         stake = mw_ if stake is None else stake * mw_
         rep["major/medium moment decisions drawn more often"] = {"x": W_MOM, "training decisions": int((mw_ != 1).sum()),
                                                                  "of": int(len(tr_t))}
+    W_HIT = float(os.environ.get("CONDUCTOR_HIT_WEIGHT", "1") or 1)   # 2026-12-21: a moment is fresh and the last hit was < 8 s ago:
+    if W_HIT != 1.0:                                          # its teachers say no almost always, the net hit again (half of all hits
+        from . import tiers as TI_h                           # in three real missions): drawn W_HIT times as often
+        hm_ = np.array([float(m_.get("since_accent", 1e9)) < FB.PILE_S and TI_h.now_moment(m_.get("mo")) is not None for m_ in moms], bool)
+        hw_ = torch.tensor(np.where(hm_, W_HIT, 1.0), dtype=torch.float32, device="cuda")[tr_t]
+        stake = hw_ if stake is None else stake * hw_
+        rep["just hit, a moment fresh: decisions drawn more often"] = {"x": W_HIT, "training decisions": int((hw_ != 1).sum()), "of": int(len(tr_t))}
+    W_AH = float(os.environ.get("CONDUCTOR_AHEAD_WEIGHT", "1") or 1)   # 2026-12-20 pass 24: the song about to run into (or just
+    if W_AH != 1.0 and GRF.FREE and FB.P24:                   # ran into) a part that doesn't fit: drawn W_AH times as often
+        fa_ = FLG[:, FLG.shape[1] - len(FB.FLAGS_A):]
+        am_ = (fa_[:, 0] <= FB.HOT_S) | (fa_[:, 2] > 0.5) if not FB.LOOP else FB.loop_wanted(FB.loop_part(FLG), fa_)
+        kx_ = np.array([float(m_.get("ahead_kept_x", 1.0) or 1.0) for m_ in moms], np.float32)   # already kept kx_ x as
+        aw_ = torch.tensor(np.where(am_, np.maximum(1.0, W_AH / kx_), 1.0), dtype=torch.float32, device="cuda")[tr_t]   # readily
+        stake = aw_ if stake is None else stake * aw_
+        if FB.LOOP:                                           # 2026-12-21 pass 25: "a part change ahead" comes up as often with the
+            near_ = torch.tensor(np.array([FB.loop_fits_near(m_) for m_ in moms], bool) & ~np.asarray(am_, bool), device="cuda")[tr_t]   # crowd it
+            want_ = torch.tensor(np.asarray(am_, bool), device="cuda")[tr_t]                   # fits as with one it doesn't: the net sees
+            up_ = float((stake[want_].sum() / stake[near_].sum().clamp(min=1e-6)).clamp(1.0, 16.0)) if bool(near_.any()) else 1.0   # the same song
+            stake = torch.where(near_, stake * up_, stake)
+            rep["part change ahead: a misfit / one that fits (decisions, share of the draws)"] = \
+                [[int(want_.sum()), int(near_.sum())], [round(float(stake[w_].sum() / stake.sum()), 3) for w_ in (want_, near_)], round(up_, 2)]
+        rep["ahead / ran-into decisions drawn more often"] = {"x": W_AH, "x after the thinning's": round(float(aw_[aw_ != 1].mean()), 3) if bool((aw_ != 1).any()) else 1.0,
+                                                              "training decisions": int((aw_ != 1).sum()),
+                                                              "of": int(len(tr_t))}
     if ROUNDS:                                                # plan D4: half of each batch from the newest round (by weight)
         old_ =torch.tensor([int(moms[i].get("round", ROUND_K)) < ROUND_K for i in tr], dtype=torch.bool, device="cuda")
         if bool(old_.any()) and bool((~old_).any()):
@@ -2651,6 +2986,40 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         g2 = float((qs_[q_te[:, 0]] > qs_[q_te[:, 1]]).float().mean()) if len(q_te) else 0.5
         return round(g1, 3), round(g2, 3)
     stop_now = False
+    # 2026-12-21 user: a run that dies goes on where it was. Every check writes the whole state of the learning; a new start
+    # of the same round takes it up again if the net, the data and what the teachers want are still the same (a fix that
+    # changes the teachers' picks starts the steps afresh: half-learned old targets are no start). CONDUCTOR_CKPT=0: off.
+    CK = os.path.join(ROUND_DIR, "train_ckpt.pt") if ROUND_DIR and rounds == 1 and os.environ.get("CONDUCTOR_CKPT", "1") == "1" else None
+    ck_fp = {"steps": steps, "batch": nb, "moves": A, "inputs": FC, "moments": len(moms), "training": len(tr), "lr": LR,
+             "from": os.environ.get("CONDUCTOR_INIT", ""), "songs": SONG_SEED}
+    CK_REP = ("held-out KL per head, each check", "fit check, each check", "levelled off at step")
+
+    def ck_save(next_step):
+        try:
+            torch.save({"fp": ck_fp, "picks": np.asarray(R["best"]), "step": next_step, "net": cnet.state_dict(), "opt": opt.state_dict(),
+                        "sched": sched.state_dict(), "rng": (torch.get_rng_state(), torch.cuda.get_rng_state()), "mu": mu, "sd": sd,
+                        "best": (best_vl, best_state, best_step), "plat": dict(plat), "last": (vl, agree, ho_),
+                        "rep": {k: rep[k] for k in CK_REP if k in rep}}, CK + ".tmp")
+            os.replace(CK + ".tmp", CK)
+        except Exception as ex_:                              # a full disk must not cost the training
+            print(f"checkpoint not saved: {ex_!r}", flush=True)
+
+    def ck_load():
+        """The saved state if it belongs to this training, else None (and why)."""
+        if CK is None or not os.path.exists(CK):
+            return None
+        try:
+            c = torch.load(CK, map_location="cpu", weights_only=False)      # (each part goes back to its own place)
+            diff = [k for k in ck_fp if c["fp"].get(k) != ck_fp[k]]
+            same = float(np.mean(c["picks"] == np.asarray(R["best"]))) if not diff else 0.0
+        except Exception as ex_:
+            print(f"checkpoint not usable: {ex_!r}", flush=True)
+            return None
+        if diff or same < 0.98:
+            print("checkpoint not used, the steps start afresh: " + (f"different {diff}" if diff else
+                  f"the teachers now pick another move at {100 * (1 - same):.1f} % of the moments"), flush=True)
+            return None
+        return c
     plat = {"ref": float("inf"), "n": 0, "hit": False}
     for r in range(rounds):
         if stop_now:
@@ -2685,6 +3054,23 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                        f"{len(pairs):,} rated pairs and {len(q_tr):,} transition pairs from you as anchors",
                    bars_title="what the teachers want this round (target)",
                    bars=[(j, v / mxf, f"{100 * v:.0f}%") for j, v in sorted(fav.items(), key=lambda kv: -kv[1])])
+        ck_ = ck_load() if r == 0 else None
+        if ck_ is not None:
+            cnet.load_state_dict(ck_["net"])
+            opt.load_state_dict(ck_["opt"])
+            sched.load_state_dict(ck_["sched"])
+            mu.copy_(ck_["mu"])
+            sd.copy_(ck_["sd"])
+            step, (best_vl, best_state, best_step) = ck_["step"], ck_["best"]
+            plat.update(ck_["plat"])
+            vl, agree, ho_ = ck_["last"]
+            rep.update(ck_["rep"])
+            torch.set_rng_state(ck_["rng"][0].cpu())
+            torch.cuda.set_rng_state(ck_["rng"][1].cpu())
+            rep["went on from the checkpoint at step"] = step
+            print(f"going on from the checkpoint at step {step} of {steps}", flush=True)
+            dash.step(step)
+        del ck_
         pace_t[0] = time.monotonic()
         for _ in range(min(per_round, steps - step)):
             if plat["hit"]:                                  # 2026-12-11 user: levelled off -> stop, evaluate the best
@@ -2774,7 +3160,8 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                 ho_ = TG.heldout(lv, mlv_, tgt[va_t], ygo_t[va_t] if tsw.GO else mvt[va_t], nomove_t[va_t] if tsw.GO else None,
                                  tsw.W_GO if tsw.GO else 1.0)
                 rep.setdefault("held-out KL per head, each check", []).append([step, round(ho_["which"], 4), round(ho_["go"], 4)])
-                if tsw.EXAM and os.environ.get("CONDUCTOR_FIT_CURVE", "0") == "1":   # 2026-12-20 test: the fit check at every
+                if tsw.EXAM and os.environ.get("CONDUCTOR_FIT_CURVE", "0") == "1" and (
+                        step % int(os.environ.get("CONDUCTOR_FIT_CURVE_EVERY", "200")) == 0 or step == steps - 1):   # 2026-12-20 test: the fit check at every
                     fc_i, _ = TG.exam_rows(moms, va)                                   # check, on the rows the round is graded on
                     fc_s, fc_m = scores(torch.tensor(fc_i, device="cuda", dtype=torch.long))   # (report only; changes nothing)
                     fc_ = TG.net_vs_teacher(FLG[fc_i], R["Tb"][rids[fc_i]], R["emp"][rids[fc_i]],
@@ -2820,6 +3207,8 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
                 names_k = cands[moms[k]["rid"]]
                 dash.feed(f"step {step}: {moms[k]['src']} | net: {names_k[pk][0]} | teachers: {names_k[int(best[k])][0]}"
                           + ("  (match)" if pk == int(best[k]) else ""))
+                if CK is not None:
+                    ck_save(step + 1)
             step += 1
         rep.setdefault("unseen loss after each round", []).append(round(vl, 3))
         rep.setdefault("agrees with teachers after each round", []).append(round(agree, 3))

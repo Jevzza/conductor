@@ -11,6 +11,7 @@ never overruled for longer than the moment lasts.
 from __future__ import annotations
 
 import bisect
+import json
 import os
 import threading
 from collections import deque
@@ -21,7 +22,7 @@ COMING, ETA_10, ETA_20 = 20, 6.0, 8.0    # a crowd is on its way: right 85 % of 
 KILLS = 22                            # kills in 5 s: only the biggest bursts
 BACK_S = 15.0
 # moment -> importance. A bigger one may cut in right after a smaller one; otherwise GAP s between two
-PRIO = {"dead": 10, "down": 9, "boss": 8, "grabbed": 7, "thrown": 6, "crowd": 6, "back": 6, "up": 6, "freed": 6,
+PRIO = {"dead": 10, "down": 9, "boss": 8, "horde": 7, "beaten": 5, "grabbed": 7, "thrown": 6, "crowd": 6, "back": 6, "up": 6, "freed": 6,
         "special new": 5, "special": 4, "elites": 4, "coming": 3, "cleared": 3, "kills": 2, "felled": 5, "felled elite": 3}
 GAP, GAP_OVER = 4.0, 1.0
 # 2026-12-14 user: "everything can't be treated with the same weight". Major: song changes, long blends, anything. Medium: a
@@ -34,7 +35,35 @@ CLOSE = 15.0                              # m: a special / elite is a moment onl
 # damage. The mod now logs every kill with its enemy type; a special / monster / elite going down is the moment
 # "felled". Off until a net has been trained with it (it would get moments it never learned).
 KILL_MOMENTS = os.environ.get("CONDUCTOR_KILL_MOMENTS", "0") == "1"
+# 2026-12-21 user (approved; three real missions had 4-8 "felled" a minute, 70 % of all medium / major moments): only a special
+# that stands out - "a special after a whole bunch of lesser ones", isolated, close by. No special died near the player in the
+# STAND_S before it (one of several in a row is not it) and STAND_LESSER+ ordinary enemies were killed since. A monster always
+# counts. The other specials are the minor "felled elite". Off until a net has been trained with it (it goes in the switch file).
+KILL_STANDOUT = os.environ.get("CONDUCTOR_KILL_STANDOUT", "0") == "1"
+STAND_S, STAND_LESSER = 15.0, 5
+# 2026-12-21 user: a horde is worked out from the enemy counts alone, so it works in any game (the numbers are the game
+# profile's "horde"; Darktide's were tuned against its own horde signal, which nothing here reads). A horde: `near`+ enemies
+# within 20 m, up by `rise`+ within `within_s`; the next one once `over` or fewer are left. "horde": major when it is the first
+# after QUIET s without a crowd, medium mid-fight; "beaten": FEW or fewer left for BEATEN_S after a horde, major when the fight held CROWD_HELD s, else minor. A smaller crowd
+# is medium, its end minor; numbers going up and down in a fight are no moment. `sounds`: event names of the game's own horde
+# warning, if it has one - an extra "coming", never needed. Off until a net has been trained with it (it goes in the switch file).
+HORDE_COUNT = os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1"
+HORDE = {"near": 20, "rise": 16, "within_s": 6.0, "over": 8, "sounds": []}
+BEATEN_S = 2.0
 TIERS = ("major", "medium", "minor")
+
+
+def horde_of(profile: str | None = None) -> dict:
+    """The "horde" numbers and warning sounds of a game profile (default: the Darktide one)."""
+    p = profile or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "profiles", "darktide.json")
+    try:
+        d = json.load(open(p, encoding="utf-8")).get("horde") or {}
+    except (OSError, ValueError):
+        d = {}
+    return {**HORDE, **{k: v for k, v in d.items() if k in HORDE}}
+
+
+_HORDE: dict = {}
 
 
 class Moments:
@@ -46,7 +75,11 @@ class Moments:
         self.elites, self.stepped, self.warn = deque(), None, 0
         self.hist = deque(maxlen=64)          # [(time, name, tier)] of every moment, for the net
         self.crowd_at, self.crowd_from = -1e9, None
+        self.near = deque()                                 # HORDE_COUNT: [(time, enemies within 20 m)], the last few seconds
+        self.armed, self.in_horde, self.crowded, self.low_at, self.few_at, self.crowd_was = True, False, False, None, None, -1e9
+        self.special_at, self.lesser = -1e9, STAND_LESSER   # KILL_STANDOUT: the last special down near me, ordinary kills since
 
+    horde = None                          # HORDE_COUNT: another game's numbers (horde_of); None = the Darktide profile's
     sight = None                          # the net's foresight (nn/foresee.Sight); None = the hand rule below
 
     def _new(self, now, name, gap):
@@ -54,15 +87,23 @@ class Moments:
             return []
         self.last[name] = now
         self.hist.append((now, name, self.tier(name, now)))
-        if name in ("crowd", "back"):
+        if name in ("crowd", "back", "horde"):
+            if now - self.crowd_at > 10.0:                # (a horde passes through "crowd" on its way up: one rise)
+                self.crowd_was = self.crowd_at
             self.crowd_at = now
             if self.crowd_from is None:
                 self.crowd_from = now
-        elif name == "cleared":
+        elif name in ("cleared", "beaten"):
             self.crowd_from = None
         return [name]
 
     def tier(self, name, now) -> str:
+        if name == "horde":
+            return "major" if now - (self.crowd_at if now - self.crowd_at > 10.0 else self.crowd_was) >= QUIET else "medium"
+        if name == "beaten":                              # as "cleared" always was: a short one is stepping away
+            return "major" if self.crowd_from is not None and now - self.crowd_from >= CROWD_HELD else "minor"
+        if HORDE_COUNT and name in ("crowd", "cleared"):
+            return "medium" if name == "crowd" else "minor"
         if name == "boss" or name == "crowd" and now - self.crowd_at >= QUIET:
             return "major"
         if name == "cleared":
@@ -94,6 +135,8 @@ class Moments:
             k = d.get("kind")
             if d.get("event") == "enemy_down" and (not d.get("dead") or float(d.get("dist") or 99) > CLOSE):
                 return []
+            if KILL_STANDOUT and k in ("special", "monster", "horde", "other"):
+                return self._standout(k, d, now)
             if k in ("special", "monster"):
                 return self._new(now, "felled", 1.5)
             if k == "elite":
@@ -119,12 +162,18 @@ class Moments:
                     self.elites.popleft()
                 if len(self.elites) >= 2:
                     return self._new(now, "elites", 25)
+        elif HORDE_COUNT and kind == "sound":
+            if any(x in str(d.get("event")) for x in self._cfg()["sounds"]) and \
+                    now - max(self.last.get(k, -1e9) for k in ("crowd", "back", "horde")) >= 8:
+                return self._new(now, "coming", 14)
         elif kind == "param" and isinstance(d.get("value"), (int, float)):
             n, v = d.get("name"), float(d["value"])
             was = self.p.get(n)
             self.p[n] = v
             if n == "kills_5s" and v >= KILLS and (was or 0) < KILLS:
                 return self._new(now, "kills", 45)
+            if n == "foe_20" and HORDE_COUNT:
+                return self._count(v, now)
             if n == "foe_20":
                 self.foe.append((now, v))
                 while now - self.foe[0][0] > 4.5:
@@ -141,8 +190,64 @@ class Moments:
                     return self._new(now, "cleared", 8)
         return []
 
+    def _cfg(self) -> dict:
+        if self.horde is None and not _HORDE:
+            _HORDE.update(horde_of())
+        return self.horde or _HORDE
+
+    def _count(self, v, now) -> list[str]:
+        """HORDE_COUNT: the enemy count changed (v), or time passed (None)."""
+        c, q = self._cfg(), self.near
+        if v is not None:
+            q.append((now, v))
+        if not q:
+            return []
+        while len(q) > 1 and q[1][0] <= now - c["within_s"]:   # the count that held at the window's start stays: only changes come
+            q.popleft()
+        v = q[-1][1]
+        self.low_at = None if v > c["over"] else self.low_at or now
+        self.few_at = None if v > FEW else self.few_at or now
+        if self.low_at is not None and now - self.low_at >= BEATEN_S:
+            self.armed = True
+        least = min(x for _, x in q)
+        back = self.stepped is not None and now - self.stepped <= BACK_S
+        if self.armed and v >= c["near"] and v - least >= c["rise"]:
+            self.armed, self.in_horde, self.stepped = False, True, None
+            self.last["crowd"] = now
+            return self._new(now, "back" if back else "horde", 8)
+        if self.few_at is not None and now - self.few_at >= BEATEN_S:
+            was, self.crowded = self.crowded, False
+            if self.in_horde or was:
+                name, self.in_horde, self.stepped = "beaten" if self.in_horde else "cleared", False, now
+                return self._new(now, name, 8)
+        if v >= CROWD and least <= FEW and not self.crowded:
+            self.crowded = True
+            if not self.in_horde:
+                self.stepped = None
+                return self._new(now, "back" if back else "crowd", 8)
+        return []
+
+    def _standout(self, k: str, d: dict, now: float) -> list[str]:
+        """KILL_STANDOUT. "kill" is the player's own at any distance and says no distance: it counts the ordinary ones. A
+        special's end is taken from "enemy_down" (within CLOSE, whoever killed it), or from a user's hit mark (standin)."""
+        if d.get("event") == "kill" and not d.get("standin"):
+            if k in ("horde", "other"):
+                self.lesser += 1
+            return self._new(now, "felled", 1.5) if k == "monster" else []
+        if k == "monster" or d.get("standin"):
+            return self._new(now, "felled", 1.5)
+        if k != "special":
+            return []
+        out = now - self.special_at >= STAND_S and self.lesser >= STAND_LESSER
+        self.special_at, self.lesser = now, 0
+        return self._new(now, "felled" if out else "felled elite", 1.5)
+
     def tick(self, now: float) -> list[str]:
         """The crowd that isn't here yet. Called ~10 x a second; it has to hold for half a second."""
+        if HORDE_COUNT:
+            now_ = self._count(None, now)
+            if now_:
+                return now_
         g = self.p.get
         on = g("foe_20", 0) <= 6 and ((g("eta_10", 99) <= ETA_10 and g("foe_coming", 0) >= COMING) or g("eta_20", 99) <= ETA_20)
         if self.sight is not None:
@@ -151,7 +256,7 @@ class Moments:
             self.warn = 0
             return []
         self.warn = self.warn or now
-        if now - self.warn < 0.5 or now - max(self.last.get("crowd", -1e9), self.last.get("back", -1e9)) < 8:
+        if now - self.warn < 0.5 or now - max(self.last.get("crowd", -1e9), self.last.get("back", -1e9), self.last.get("horde", -1e9)) < 8:
             return []
         return self._new(now, "coming", 14)
 
@@ -205,7 +310,10 @@ class Reflex:
             self.bank, self.bank_for = b, path
             if self._loading == path:
                 self._loading = None
-        threading.Thread(target=run, daemon=True).start()
+        if getattr(self, "at_once", False):                  # a replay (net_director.snippet) runs many times faster than the
+            run()                                            # game: loaded on the side, a new song had no hits for 15-30 s of it
+        else:
+            threading.Thread(target=run, daemon=True).start()
 
     def _pick(self, *kinds):
         for k in kinds:

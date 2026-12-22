@@ -1111,6 +1111,32 @@ def lands_on_drop(B, t_land: float) -> bool:
     return _role(B, t_land + 0.1) in ("peak", "horde")
 
 
+# 2026-12-21 pass 25 (docs/goals.md "Staying at the same intensity"): the 1- and 2-bar blends for moves that stay at the
+# same intensity. (bars, where A's drums / bass / melody leave, where B's come in, fades): each lane changes hands once, on
+# one bar line, so nothing doubles; no hooks, no trails, no ramps ("any remixing stays subtle").
+SHORT_PLANS = {1: (((1, 1, 1), (0, 0, 0)), ((0, 0, 1), (0, 0, 0)), ((1, 1, 0), (0, 0, 0))),
+               2: (((1, 1, 2), (0, 0, 0)), ((2, 2, 1), (0, 0, 0)), ((1, 1, 1), (0, 0, 1)), ((1, 2, 2), (0, 0, 0)), ((2, 2, 2), (0, 0, 0)))}
+
+
+def short_sample(rng, bars: int) -> str:
+    """One 1- or 2-bar blend, as a generated style name (gen1_... / gen2_...: names no older net or list ever makes)."""
+    at, fade = rng.choice(SHORT_PLANS[int(bars)])
+    s = gen_name({"L": int(bars), "a": at, "b": at, "fade": fade + fade, "hook": (0, 0), "loud": 0, "trail": 0, "ramp": 0})
+    register_gen(s)
+    return s
+
+
+def is_beat_swap(g) -> bool:
+    """nn/heard.py's hand-over: the old beat stops on the bar line where the new one starts, the old melody is gone by then."""
+    return bool(g and g["b"][0] == g["b"][1] == g["b"][2] == g["a"][0] == g["a"][1] and 0 < g["a"][2] < g["a"][0] < g["L"]
+                and tuple(g["fade"][:2]) == (0, 0) and tuple(g["fade"][3:5]) == (0, 0) and g["a"][2] + g["fade"][2] <= g["a"][0]
+                and not g["hook"][0] and not g["trail"] and not g.get("ramp"))
+
+
+def is_short(style: str) -> bool:
+    return str(style).startswith(("gen1_", "gen2_"))
+
+
 def layer_plan(style: str, drop: bool = True) -> list[dict]:
     """Gain envelopes of a layered blend, as fractions of its length: [{"lane", "pts": [(x, gain), ...]}].
     The trainer draws these as lanes under the waveform; _join renders exactly these."""
@@ -1635,7 +1661,10 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
         # a hand-over (gpu_routes.handover): beats that can't lock - nothing of either song may play over the other's beat
         hand = bool(_gp and min(_gp["b"][:2]) > max(_gp["a"][:2]) and _gp["a"][2] == _gp["b"][2] and not _gp["hook"][0]
                     and not _gp["trail"] and not _gp.get("ramp"))
-        plan, gap_at = _adapt_plan(layer_plan(style, lands_on_drop(B, t_new + m / SR)), layers, ref_db, L, m,
+        hand = hand or src is None and is_beat_swap(_gp)
+        short = is_short(style)                                      # 1-2 bars: played exactly as planned (as the net trained on it)
+        plan, gap_at = (layer_plan(style, lands_on_drop(B, t_new + m / SR)), None) if short else \
+            _adapt_plan(layer_plan(style, lands_on_drop(B, t_new + m / SR)), layers, ref_db, L, m,
                                    keep_beat=src is not None and not style.startswith("breakdown") and not hand)   # 2026-11-26: unlocked = never refill A's beat over B
         if hand:
             gap_at = None
@@ -1779,7 +1808,7 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
                 if a_acc is not None:
                     a_acc[g0:] += add
         nlanes = len(plan)
-        if not hand:
+        if not hand and not short:
             mix = _sprinkle_sounds(mix, A, B, a_ml, t_new, m, plan, L, loud=loud,    # user-isolated signature sounds
                                    vg=vg, pa=P["A melody"], pb=P["B melody"], a_acc=a_acc, ref_db=ref_db, raw=SR_)
         LAST_PLAN = LAST_PLAN + plan[nlanes:]                          # show them on the trainer too

@@ -71,7 +71,10 @@ PASS_MARKS = (("no flurry of moves", KEPT, "<=", 0.15),
               (ROW_GO_MAJOR, "share", ">=", 0.90))
 REASONS = ("a major / medium moment", "a mark in reach", "a guess mark in reach", "a mission-end mark in reach",
            "the part does not fit the crowd", "the song runs into the wrong part", "the song is near its length or ending",
-           "the music is out and the lull is over")
+           "the music is out and the lull is over",
+           # 2026-12-21 (pass 24; never true without its flags): without these the yes / no target said "stay" there, whatever
+           # the points said - the teachers sat on a song that isn't calm at 64 % of the hub moments with a right move on offer
+           "the next part won't fit as it arrives", "the song ran into a part that doesn't fit", "the hub plays music that isn't calm")
 
 
 class Switches:
@@ -312,6 +315,11 @@ def justified(FLG, Tb, rids, extra=None, chunk: int = 8192):
         parts[REASONS[6]][sl] = (c(v.due) >= -SONG_LEEWAY) | c(v.ending)
         out = sil[sl] | c(v.resting)
         parts[REASONS[7]][sl] = out & (~c(v.lull) | c(v.soon) | (c(v.run_hot) > 0) | c(v.fight_on) | c(v.up))
+        parts[REASONS[8]][sl], parts[REASONS[9]][sl] = c(v.ahead), c(v.ran_into)
+        if v.loop:                                             # 2026-12-21 pass 25: in the next couple of bars, judged by the crowd
+            parts[REASONS[5]][sl] = False                      # as it arrives (12 s on, whatever the crowd: no reason any more)
+            parts[REASONS[8]][sl] = c(v.need_now | v.swap_far)
+        parts[REASONS[10]][sl] = c(v.hub & v.hub_bad_now)
     J = np.zeros(N, bool)
     for r in REASONS:
         J |= parts[r]
@@ -480,7 +488,7 @@ def points_t(F, T, empty, device=None, dtype=None, chunk: int = 8192) -> dict:
         W0.append(torch.as_tensor(np.stack(w0), device=dev))
         WS.append(torch.as_tensor(np.stack(ws), device=dev).to(dtype))
         LS.append(torch.as_tensor(np.stack(ls), device=dev).to(dtype))
-        pen = (v.has & v.change & ~empty[k0:k0 + chunk]) * (np.clip((60.0 - v.song_s) / 60.0, 0, 1) * (1 - v.late)).astype(np.float32)
+        pen = FB.begun_pen(v, empty[k0:k0 + chunk])           # (2026-12-20: one definition, feedback.begun_pen)
         PEN.append(torch.as_tensor(np.asarray(pen, np.float32), device=dev).to(dtype))
     return {"names": names, "w": torch.tensor(w, device=dev), "l": torch.tensor(l, device=dev), "when0": torch.cat(W0, 1),
             "ws": torch.cat(WS, 1), "ls": torch.cat(LS, 1), "pen": torch.cat(PEN, 0),

@@ -27,8 +27,8 @@ SEED = [os.path.join("live", "policy.json"), os.path.join("live", "model_styles.
 # The Conductor net: code the live path and song processing reach (conductor/nn), and the files it opens. Training-only
 # teachers (judge, MERT, SeamNet, state teacher) and their modules stay here; check_app() fails when a shipped module
 # needs something that isn't on these lists.
-NN = ["__init__", "airlock", "beatlock", "conductor_net", "decisions", "event_feats", "feedback", "foresee", "gpu",
-      "gpu_render", "gpu_routes", "mission_end", "seam", "selftrain", "shadow", "song_events", "song_prep", "state_in",
+NN = ["__init__", "ahead", "airlock", "beatlock", "conductor_net", "decisions", "event_feats", "feedback", "foresee", "gpu",
+      "gpu_render", "gpu_routes", "heard", "loops", "mission_end", "seam", "selftrain", "shadow", "song_events", "song_prep", "state_in",
       "stem_room", "thoughts", "tiers", "wave"]      # 2026-12-20: + what the live net reads since passes 14-22
 # put in data/ by boot.shipped() at every start (seed files are only put there once): an updated package updates them
 NET = ["models/conductor_net.pt", "models/conductor_net.env.json", "cache/nn/gpu_render_check.json"]
@@ -36,7 +36,7 @@ SHIP = {"net": "models/conductor_net.pt"}     # --net: package this one (with it
 NET_KEYS = ("loudness", "low", "mid", "high", "flux")      # what selftrain._calib reads of the render check
 # function-level imports of modules that don't ship: training, trainer and review code paths the app never runs
 DEV_CALLS = {"net_director.py", "nn/conductor_net.py", "nn/selftrain.py", "nn/shadow.py", "nn/airlock.py", "nn/mission_end.py",
-             "nn/tiers.py", "routes.py"}      # routes: candidates() / features() feed the training sets only
+             "nn/tiers.py", "nn/feedback.py", "routes.py"}      # feedback: set_hub() labels training data; routes: candidates() / features() feed the training sets only
 
 H = '__import__("conductor._home", fromlist=["HOME"]).HOME'
 

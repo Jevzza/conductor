@@ -584,11 +584,14 @@ def _off(args, cfg, why: str) -> None:
 
 
 def net_lacks(folder: str) -> bool:
-    """Was this playlist processed before the net was there? (most of its songs without the net's own data)"""
+    """Was this playlist processed before the net was there, or for an older one? (most of its songs without the net's own
+    data, or without the loudness per second it reads since 2026-12-21)"""
     from .library import scan
-    from .nn import gpu_render as G
+    from .nn import gpu_render as G, gpu_routes as GR, heard as HD
+    S = GR.struct() if os.path.exists(GR.STRUCT) else {}
+    keys = lambda p: G.key_for(p) or G.key_for(os.path.splitext(os.path.basename(p))[0])
     songs = scan(folder)
-    known = sum(1 for p in songs if G.key_for(p) or G.key_for(os.path.splitext(os.path.basename(p))[0]))
+    known = sum(1 for k in map(keys, songs) if k and k in S and HD._energy(k, S[k]) is not None)
     return known < len(songs) / 2
 
 
@@ -616,6 +619,9 @@ def run(args) -> None:
     from .nn import gpu as _gpu
     _gpu.live()                                          # 2026-12-20: the live app may play the net on the processor
     import conductor as _pkg
+    from . import smooth
+    if os.environ.get("CONDUCTOR_SMOOTH", "0") == "1":   # 2026-12-21: gaps in the live music (smooth.py); off until measured again
+        smooth.start()
     _pkg.LIVE_APP = True                                 # keeps normal priority when the net loads (moments.py)
     # 2026-11-29: single-row model predictions on every core stalled each other under load (1.3 s each
     # while the game ran); one thread is 3x faster even lightly loaded
@@ -949,11 +955,12 @@ def run(args) -> None:
     sight = None                               # what the net foresees (nn/foresee.py), when the net has it
     reflex = None                              # moment accents (reflex.py): config "accents": true, or CONDUCTOR_ACCENTS=1
     if os.environ.get("CONDUCTOR_ACCENTS", "1" if cfg.get("accents") else "0") == "1" and hasattr(player, "accent"):
-        from .reflex import Reflex
+        from .reflex import Reflex, horde_of
         reflex = Reflex(player, say=lambda n, m: (print(f"♪ moment: {n} -> {m}", flush=True),
                                                   _view_moments.append([round(time.time(), 2), n, m]),
                                                   vz.event("moment", f"{n.upper()}: {m}")),
                         log=lambda n, m, d: (_eval_moment(n, m, d, last_game_t), ais.moment_log(time.monotonic(), m, d)))
+        reflex.m.horde = horde_of(profile_path)    # what a horde looks like in this game (reflex.HORDE_COUNT)
 
         if hasattr(director, "_ask"):
             from .nn.foresee import Sight
@@ -967,12 +974,14 @@ def run(args) -> None:
                     or mix.get("focus_muted") or mix.get("disabled"))
     last_status = 0.0
     last_game_check = time.monotonic()
+    game_up = smooth.Ask(lambda: _game_running(cfg.get("game_process", "")))   # on the side: tasklist held the loop up
     last_game_t = None
     last_event = None      # monotonic time of the last bridge event (the mod sends one at least every 5 s)
     catching_up = True     # first read replays the log so far; old presses must not re-apply
     try:
         while True:
             now = time.monotonic()
+            smooth.tidy(now, bool(mix.get("cinematic") or mix.get("stale") or mix.get("focus_muted") or mix.get("disabled")))
             for ev in tail.poll():
                 last_event = now
                 if mix.get("stale"):
@@ -1119,7 +1128,7 @@ def run(args) -> None:
             if args.background and now - last_game_check >= 3.0:
                 last_game_check = now
                 archive_sessions()          # pick up archives from mod reloads mid-session
-                if not _game_running(cfg.get("game_process", "")):
+                if not game_up():
                     print("Game closed; exiting.")
                     file_last_session()
                     break

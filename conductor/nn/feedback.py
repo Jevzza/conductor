@@ -34,6 +34,30 @@ TE = TB + len(_TCOLS)
 from . import state_in as _SI                                                   # 2026-12-19 (plan B2): the net's own state
 if _SI.MUSIC_BACK:                                       # CONDUCTOR_MUSIC_BACK=1: the row is the "music back on the next bar" move
     COLS = COLS + ["music back"]
+# 2026-12-20 pass 24 (docs/goals.md "Change before the song does", "Move size by situation", "Hub"). All off by default.
+#   CONDUCTOR_FB_AHEAD=1         teachers only: the move lands before the song's own next part if that part won't fit the
+#                                crowd when it arrives; running into it and leaving after is a miss (FLAGS_A, points below)
+#   CONDUCTOR_FB_CROWD_NOJUMP=1  teachers only: the song's position only moves to keep / change the intensity
+#   CONDUCTOR_HUB_TRAIN=1        teachers + two net inputs (the last two columns): in the hub, calm songs and calm parts only
+AHEAD = os.environ.get("CONDUCTOR_FB_AHEAD", "0") == "1"
+NOJUMP = os.environ.get("CONDUCTOR_FB_CROWD_NOJUMP", "0") == "1"
+HUB = os.environ.get("CONDUCTOR_HUB_TRAIN", "0") == "1"
+P24 = AHEAD or NOJUMP or HUB
+if HUB:                                                  # the net must know it is in the hub (live: m["hub"], set by the director)
+    COLS = COLS + ["in the hub", "lands in a calm song"]
+# 2026-12-21 pass 25 (docs/goals.md "Staying at the same intensity"; nn/loops.py has the rule, the window and the switches).
+#   CONDUCTOR_SHORT_LOOPS=1  two net inputs (last): how long the music stays at its intensity from where a move lands (the
+#                            rows that stay: from here), and how soon the song's own next explore / bridge part comes
+#   CONDUCTOR_FB_LOOP=1      teachers only: FLAGS_L and the points under "pass 25" below (needs CONDUCTOR_FB_AHEAD=1)
+from . import loops as LP
+if LP.ON:
+    COLS = COLS + ["fits on for", "own calm part in"]
+# 2026-12-21 (CONDUCTOR_HEARD, nn/heard.py): four net inputs, the last ones: seconds of intense / between / calm music heard from
+# the decision to the landing, and of anything outside the intensities the move goes between
+from . import heard as HD
+if HD.ON:
+    COLS = COLS + list(HD.COLS)
+LOOP = LP.TEACH and AHEAD
 N = len(COLS)
 C = {c: i for i, c in enumerate(COLS)}
 BAR_TOL = 0.08
@@ -119,6 +143,13 @@ def table(m: dict, cands: list) -> np.ndarray:
     out[:, TB:TE] = TI.moment_cols(m)
     out[:, C["intense part in"]] = _hot_in(st, p, float(m["cur"].get("rate", 1.0)))
     out[:, C["calm part in"]] = _calm_in(st, p, float(m["cur"].get("rate", 1.0)))
+    if HUB:
+        out[:, C["in the hub"]] = float(bool(m.get("hub")))
+    if LP.ON:
+        r_, hub_ = float(m["cur"].get("rate", 1.0) or 1.0), bool(m.get("hub"))
+        out[:, C["fits on for"]] = min(1.0, LP.lasts(st, p, hub_) / r_ / LP.LEFT_S)
+        tc_ = LP.to_calm(st, p)
+        out[:, C["own calm part in"]] = 0.0 if not tc_ else max(0.0, 1.0 - tc_ / r_ / LP.LEFT_S)
     for i, c in enumerate(cands):
         if i == 0 or c[0].endswith("stays)"):
             continue
@@ -177,7 +208,38 @@ def table(m: dict, cands: list) -> np.ndarray:
         r[C["lands after"]] = min(1.0, max(0.0, ct - DEC) / 16.0)
         r[C["new song has horde+"]] = key != m["key"] and b["big"]
         r[C["music left"]] = min(1.0, max(0.0, sb["len"] - t) / 120.0)
+        if HUB:
+            r[C["lands in a calm song"]] = calm_song(key)
+        if LP.ON:
+            r[C["fits on for"]] = min(1.0, LP.lasts(sb, t + 0.05, bool(m.get("hub"))) / LP.LEFT_S)
+        if HD.ON:
+            w_ = HD.path(m, c)
+            if w_ is not None:
+                for nm_, x_ in zip(HD.COLS, HD.seconds(w_)):
+                    r[C[nm_]] = min(1.0, x_ / HD.SPAN_S)
     return out
+
+
+LOUD_BRIDGE_DEF = 0.45
+
+
+def calm_song(key: str) -> bool:
+    """2026-12-20 (CONDUCTOR_HUB_TRAIN): a calm song as the live director's _calm_song has it - at least 75 % of its length
+    in parts that serve "calm" (song_roles.serves: explore or bridge, a loud bridge not) - read from the song structure.
+    (The structure has no "wrong music" marks: a part marked wrong for calm counts as calm here.)"""
+    from . import gpu_routes as GR
+    st = GR.struct().get(key)
+    if st is None:
+        return False
+    if "_calm_song" not in st:
+        try:
+            from ..song_roles import LOUD_BRIDGE as lb
+        except Exception:
+            lb = LOUD_BRIDGE_DEF
+        tot = sum(float(s1) - float(s0) for s0, s1, _, _ in st["sec"])
+        calm = sum(float(s1) - float(s0) for s0, s1, r, e in st["sec"] if r in ("explore", "bridge") and not (r == "bridge" and e >= lb))
+        st["_calm_song"] = bool(tot > 0 and calm >= 0.75 * tot)
+    return st["_calm_song"]
 
 
 FLAGS = ("boss", "horde", "fight", "lull", "up", "down", "may", "due", "ending", "song_s", "calls", "part_ends")
@@ -185,7 +247,8 @@ FLAGS = ("boss", "horde", "fight", "lull", "up", "down", "may", "due", "ending",
 # these flags and swaps in POINTS_1219 below. Off, everything here is exactly as before.
 GOALS = os.environ.get("CONDUCTOR_GOALS_1219", "0") == "1"
 FLAGS_X = ("bar_s", "crowd8", "bigger", "foreseen")
-CROWD_JUMP = 12.0                # 2026-12-19 user: a crowd change of 12+ near within 4 s is a moment (8 fired ~5.5/min)
+HORDE_COUNT = os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1"   # 2026-12-21 user: a horde is the moment (reflex.py), not every swing of 12
+CROWD_JUMP = 1e9 if HORDE_COUNT else 12.0                # 2026-12-19 user: a crowd change of 12+ near within 4 s is a moment (8 fired ~5.5/min)
 PILE_S = 8.0                   # after an answer, smaller / equal moments are let go this long
 NEXT_BAR_TOL = 0.3               # s: a move heard this late after the next bar line still answers on it
 TIER_RANK = {"major": 3, "medium": 2, "minor": 1}
@@ -408,6 +471,218 @@ def _rest_flags(m: dict) -> list:
     return hot + [float(run is not None), float(run_hot), float(k[0] * SPAN_STEP) if len(k) else 999.0]
 
 
+# 2026-12-20 pass 24 (CONDUCTOR_FB_AHEAD / _CROWD_NOJUMP / HUB_TRAIN): FLAGS_A, the last flag columns, on every moment when
+# any of the three is on. Teachers only: the crowd when the song's next part arrives is read from the recording's future
+# (set_future), as the rest-span flags are; the net sees only "intense / calm part in" and its forecast inputs.
+FLAGS_A = ("ahead_s", "ahead_need", "ran_into", "ran_need", "hub", "calm_song", "crowd12")
+UP_ROLES = ("skirmish", "horde", "peak")
+NEED = {"calm": 0.0, "hot": 1.0, "boss": 2.0}          # what the crowd needs: a calm part / a horde-peak part / a peak
+AHEAD_NONE = 999.0
+RAN_S = 16.0                     # the song itself crossed into the part playing this recently: "ran into" it
+FORESEE_S = 8.0                  # an intense part this soon before enemies arrive is a build into the drop: it fits
+LULL_NEAR, LULL_S = 3.0, 10.0    # a real lull: this many near or fewer for this long, no boss (G7)
+CROWD_S = 4.0                    # a crowd: HOT_NEAR+ near on average over this long (or a boss)
+_HUB: dict = {}                  # recording -> [(t0, t1)] stretches on the ship (set_hub; calm or not: hub_calm)
+
+
+def set_hub(miss) -> None:
+    """Training (CONDUCTOR_HUB_TRAIN): which replayed stretches are time on the ship - a stretch that starts in a
+    moments.hub_spans span (whether it is calm there is hub_calm's call, moment by moment, as live)."""
+    from .. import moments as M
+    _HUB.clear()
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    spans = {}
+    for name, rows in miss:
+        if not rows:
+            continue
+        if name not in spans:
+            p = os.path.join(here, "recordings", name)
+            try:
+                spans[name] = M.hub_spans(p) if os.path.exists(p) else []
+            except Exception:
+                spans[name] = []
+        t0 = next((r.get("t") for r in rows if isinstance(r.get("t"), (int, float))), None)
+        if t0 is None or not any(a - 1.0 <= t0 <= b for a, b in spans[name]):
+            continue
+        _HUB.setdefault(name, []).append((float(t0), float(rows[-1]["t"])))
+
+
+def hub_calm(m: dict, zone=None) -> bool:
+    """2026-12-20: "calm time in the hub" - ONE definition for training and the game. zone: the game says the player is in
+    the hub (live: net_director._stretch() == "hub"); None = training, from the recording (set_hub). Calm: a real lull in
+    the moment's own past (LULL_NEAR or fewer near for LULL_S s, no boss: m["game"] columns 10, 3, 8), so a fight in the
+    Psykhanium is not "the hub"."""
+    if zone is None:
+        tg = float(m.get("tg", -1e9) or -1e9)
+        zone = any(a - 1.0 <= tg <= b + 1.0 for a, b in _HUB.get(str(m.get("src", "")).split("@")[0], ()))
+    if not zone:
+        return False
+    from .decisions import TICK
+    DEC = 10.0                                            # (conductor_net.DEC; not imported: the game calls this too)
+    g, d = m["game"], int(DEC / TICK)
+    w = g[max(0, d - int(LULL_S / TICK)):d + 1]
+    if not len(w):
+        return True
+    return bool(float(w[:, 10].max()) * 30.0 <= LULL_NEAR and not ((w[:, 3] > 0.5) | (w[:, 8] > 0.5)).any())
+
+
+def hub_of(m: dict) -> bool:
+    """The moment is calm time in the hub: m["hub"] when set (training sets it from hub_calm; live: the director), else
+    hub_calm(m)."""
+    if "hub" in m:
+        return bool(m["hub"])
+    return hub_calm(m)
+
+
+def _ahead_k(m: dict, c):
+    """_ahead plus whether each sample is known (the recording, or the moment's own strip)."""
+    from .decisions import TICK
+    c = np.asarray(c, np.float64)
+    near, boss, gt = _ahead(m, c)
+    _, _, known = _rec_at(m["src"].split("@")[0], gt)
+    T = int(m.get("T", len(m["game"])))
+    return near, boss, known | (c <= (T - 1) * TICK)
+
+
+def need_at(m: dict, c: float):
+    """What the crowd needs when music starts at clip time c: "boss", "hot" (a crowd), "calm" (a real lull with nothing
+    arriving within FORESEE_S s), or None (in between, or the recording does not say)."""
+    ts = c + np.arange(-LULL_S, max(CROWD_S, FORESEE_S) + SPAN_STEP / 2, SPAN_STEP)
+    near, boss, known = _ahead_k(m, ts)
+    after = ts >= c - 1e-6
+    if not known.all():
+        return None
+    w4 = after & (ts <= c + CROWD_S + 1e-6)
+    if boss[w4].any():
+        return "boss"
+    if float(near[w4].mean()) >= HOT_NEAR:
+        return "hot"
+    before = ~after
+    if near[before].max(initial=0.0) <= LULL_NEAR and not boss[before].any():
+        n = int(round(HOT_HOLD_S / SPAN_STEP))
+        fut = (near >= HOT_NEAR) & after & (ts <= c + FORESEE_S + 1e-6)
+        held = np.convolve(fut.astype(np.float32), np.ones(n, np.float32))[n - 1:] >= n - 1e-3
+        if held.any() or boss[after & (ts <= c + FORESEE_S + 1e-6)].any():
+            return None                                   # enemies arrive as it plays: build, then drop (it fits)
+        return "calm"
+    return None
+
+
+def _misfit(role: str, need) -> bool:
+    return need is not None and ((need == "calm") == (role in UP_ROLES))
+
+
+def ahead_flags(m: dict) -> list:
+    """FLAGS_A for one moment:
+      ahead_s    clip seconds until the playing song's own next part of the other kind (calm <-> intense) starts, when that
+                 part won't fit the crowd as it arrives (AHEAD_NONE: none within HOT_S s)
+      ahead_need what the crowd needs then (NEED)
+      ran_into   the song itself crossed into the part playing within RAN_S s (the segment playing began before that part:
+                 no move since) from a part of the other kind, and this part does not fit the crowd now
+      ran_need   what the crowd needs now (NEED; -1 when ran_into is 0)
+      hub, calm_song, crowd12: in a calm hub stretch; the playing song is a calm song; the crowd changed by 12+ in 4 s"""
+    from . import conductor_net as CN, gpu_routes as GR
+    from .decisions import TICK
+    g, d = m["game"], int(CN.DEC / TICK)
+    c12 = 0.0
+    if len(g) > d:
+        w = g[max(0, d - int(4.0 / TICK)):d + 1, 10] * 30.0
+        c12 = float(w[-1] - w.min() >= CROWD_JUMP or w.max() - w[-1] >= CROWD_JUMP)
+    out = [AHEAD_NONE, -1.0, 0.0, -1.0, float(hub_of(m)), float(calm_song(m["key"])), c12]
+    st = GR.struct().get(m["key"])
+    if st is None:
+        return out
+    p, rate = float(m["pdec"]), float(m["cur"].get("rate", 1.0) or 1.0)
+    now = GR.role_at(st, p)
+    up_now = now in UP_ROLES
+    for s0, s1, role, _ in st["sec"]:
+        if s0 <= p + 0.05 or role == "skip" or (role in UP_ROLES) == up_now:
+            continue
+        dt = (float(s0) - p) / rate
+        if dt > HOT_S:
+            break
+        nd = need_at(m, CN.DEC + dt)
+        if _misfit(role, nd):
+            out[0], out[1] = float(dt), NEED[nd]
+        break                                             # only the next part of the other kind
+    cp = GR.part_at(st, p)
+    if cp is not None and cp[2] != "skip":
+        age = (p - float(cp[0])) / rate
+        prev = GR.part_at(st, float(cp[0]) - 0.1)
+        # the segment playing began before that part; or it runs from the strip's start (the strip holds only the last
+        # 10 s: nothing changed in them) and the song has played longer than the part
+        crossed = 0.0 <= age <= RAN_S and (float(m["cur"].get("at", p)) < float(cp[0]) - 0.3
+                                           or float(m["cur"].get("t0", 1.0)) <= 0.05 and float(m.get("song_s", 0.0)) >= age)
+        if crossed and prev is not None and prev[2] != "skip" and (prev[2] in UP_ROLES) != (cp[2] in UP_ROLES):
+            if CN.boss_now(m):
+                nd = "boss"
+            else:
+                w4 = g[max(0, d - int(CROWD_S / TICK)):d + 1, 10] * 30.0
+                w10 = g[max(0, d - int(LULL_S / TICK)):d + 1, 10] * 30.0
+                nd = "hot" if len(w4) and float(w4.mean()) >= HOT_NEAR else "calm" if len(w10) and float(w10.max()) <= LULL_NEAR else None
+            if _misfit(cp[2], nd):
+                out[2], out[3] = 1.0, NEED[nd]
+    return out
+
+
+# 2026-12-21 pass 25 (CONDUCTOR_FB_LOOP): FLAGS_L, the columns just before FLAGS_A (which stays last). Teachers only.
+#   since_end  clip seconds since its last move was THROUGH (the end of the blend / remix, from the state's own runs: the
+#              same record live and in training, state_in.fields); 999 = none in the strip, then "since move" counts
+#   next_s     as ahead_s, and in the hub: seconds until the calm song's next part that is not explore / bridge
+#   next_need  as ahead_need (the hub: calm)
+#   own_calm_s the hub: seconds until the song itself reaches an explore / bridge part (999: not in the hub / never)
+#   bar_l      the playing song's bar, s
+FLAGS_L = ("since_end", "next_s", "next_need", "own_calm_s", "bar_l")
+
+
+def loop_flags(m: dict, ahead=None) -> list:
+    """FLAGS_L for one moment (ahead: its ahead_flags, if known already)."""
+    from . import conductor_net as CN, gpu_routes as GR
+    a = ahead_flags(m) if ahead is None else ahead
+    ends = [CN.DEC - float(r[2]) for r in m.get("runs") or () if r[0] in ("blend", "remix", "rest") and float(r[1]) <= CN.DEC + 1e-6]
+    out = [max(0.0, min(ends)) if ends else AHEAD_NONE, float(a[0]), float(a[1]), AHEAD_NONE, 2.0]
+    st = GR.struct().get(m["key"])
+    if st is None:
+        return out
+    p, rate = float(m["pdec"]), float(m["cur"].get("rate", 1.0) or 1.0)
+    out[4] = LP.bar_of(st) / rate
+    if a[4] > 0.5:                                          # the hub: only explore / bridge parts are right
+        out[1], out[2] = AHEAD_NONE, -1.0
+        if GR.role_at(st, p) in LP.CALM_ROLES:
+            b = LP.next_other(st, p, False, hub=True)
+            if b is not None and (b[0] - p) / rate <= HOT_S:
+                out[1], out[2] = (b[0] - p) / rate, NEED["calm"]
+        tc = LP.to_calm(st, p)
+        out[3] = AHEAD_NONE if tc is None else tc / rate
+    return out
+
+
+def loop_part(F) -> np.ndarray:
+    """The FLAGS_L columns of flag rows that carry them."""
+    n = F.shape[1] - len(FLAGS_A)
+    return F[:, n - len(FLAGS_L):n]
+
+
+def loop_wanted(L, A):
+    """One moment's (or every row's) loop_flags and ahead_flags: a misfit part starts within the window, or was run into."""
+    L, A = np.asarray(L, np.float32), np.asarray(A, np.float32)
+    return (L[..., 1] <= LP.window(L[..., 4])) | (A[..., 2] > 0.5)
+
+
+def loop_fits_near(m: dict) -> bool:
+    """The song's next part of the other kind starts within the window, whatever the crowd will need. Where loop_wanted says
+    no, this is its matched opposite: the same look of the song, and playing on is right (2026-12-21: pass 24 jumped in half
+    of these, the teachers in 4 %; only the misfit half had been drawn more often)."""
+    from . import gpu_routes as GR
+    st = GR.struct().get(m["key"])
+    if st is None:
+        return False
+    p, rate = float(m["pdec"]), float(m["cur"].get("rate", 1.0) or 1.0)
+    now = GR.role_at(st, p)
+    n = LP.next_other(st, p, LP.hot(now), bool(m.get("hub")) and now in LP.CALM_ROLES)
+    return n is not None and (n[0] - p) / rate <= LP.window(LP.bar_of(st) / rate)
+
+
 def flags(m: dict) -> list:
     """What the game is doing at one moment (a made-up variant: its own game)."""
     from . import conductor_net as CN
@@ -423,7 +698,16 @@ def flags(m: dict) -> list:
     out = [boss, horde, fight, CN.past_level(m, 10.0) <= CN.LULL, sh >= CN.SURGE or kb >= 8.0, sh <= -CN.SURGE, CN.may_change(m),
            CN.song_due(m), m["pdec"] > ln - END_S, m.get("song_s", 0.0), CN.move_belongs(m), CN.part_ends(m)]
     out = out + _extra_flags(m) if GOALS else out
-    return out + _rest_flags(m) if REST_SPAN else out
+    out = out + _rest_flags(m) if REST_SPAN else out
+    if LOOP:
+        af_ = ahead_flags(m)
+        return out + loop_flags(m, af_) + af_
+    return out + ahead_flags(m) if P24 else out                # 2026-12-20 pass 24: always the last columns
+
+
+_WIDTHS = {len(FLAGS) + x * len(FLAGS_X) + r * len(FLAGS_R) + (a > 1) * len(FLAGS_L) + (a > 0) * len(FLAGS_A): (x, r, a)
+           for x in (0, 1) for r in (0, 1) for a in (0, 1, 2)}      # a = 2: FLAGS_L and FLAGS_A (pass 25)
+assert len(_WIDTHS) == 12, "flag list widths must tell the lists apart"
 
 
 class _V:
@@ -450,6 +734,8 @@ class _V:
         s.left = T[..., C["music left"]] * 120
         s.since = T[:, :1, C["since move"]] * 40
         s.after = T[..., C["lands after"]] * 16
+        s.h_hot, s.h_mid, s.h_calm, s.h_wrong = ((T[..., C[n_]] * HD.SPAN_S for n_ in HD.COLS) if HD.ON else
+                                                 (np.zeros(s.music.shape, np.float32) for _ in range(4)))
         s.new_big = c("new song has horde+")
         s.calls, s.part_ends = f["calls"] > 0.5, f["part_ends"] > 0.5
         s.wrong = s.boss & ~s.at_peak | s.horde & (s.now < HORDE) | s.fight & (s.now < SKIRMISH)     # the part playing doesn't fit
@@ -491,9 +777,10 @@ class _V:
                   | g["cleared"] & (s.ins_calm | k["hook"]) | g["small"] & (k["hit"] | k["hook"]))
         # 2026-12-19 (CONDUCTOR_GOALS_1219): the extra flags, when the moments were flagged with them
         # ... the flag widths are 12, 16 (+ FLAGS_X), 18 (+ FLAGS_R) or 22 (+ both): each list is known by the width
-        nb_, nx_, nr_ = len(FLAGS), len(FLAGS_X), len(FLAGS_R)
-        s.goals = F.shape[1] in (nb_ + nx_, nb_ + nx_ + nr_)
-        s.rest_span = F.shape[1] in (nb_ + nr_, nb_ + nx_ + nr_)
+        # 2026-12-20: + FLAGS_A (pass 24), always last: 12 + 4x + 6r + 7a, every one of the 8 widths is different
+        nb_, nx_, nr_, na_ = len(FLAGS), len(FLAGS_X), len(FLAGS_R), len(FLAGS_A)
+        wx_, wr_, wa_ = _WIDTHS.get(F.shape[1], (0, 0, 0))
+        s.goals, s.rest_span, s.p24, s.loop = bool(wx_), bool(wr_), bool(wa_), wa_ == 2 and LOOP
         if s.goals:
             x = {k: F[:, len(FLAGS) + i:len(FLAGS) + i + 1] for i, k in enumerate(FLAGS_X)}
             s.bar_s = np.where(x["bar_s"] > 0, x["bar_s"], 2.0)
@@ -512,7 +799,7 @@ class _V:
         # 2026-12-19 (CONDUCTOR_FB_REST_SPAN): what the bars a music-out move covers hold; the music-back move
         s.back = c("music back") if "music back" in C else np.zeros_like(s.music)
         if s.rest_span:
-            R = F[:, F.shape[1] - nr_:]
+            R = F[:, nb_ + (nx_ if s.goals else 0):nb_ + (nx_ if s.goals else 0) + nr_]
             s.rest_hot = np.take_along_axis(R[:, :3], np.clip(np.cumsum(s.rest, 1) - 1, 0, 2), 1) * s.rest   # the k-th rest row: its bars
             s.resting, s.run_hot, s.arrive_s = R[:, 3:4] > 0.5, R[:, 4:5], R[:, 5:6]
         else:
@@ -520,6 +807,80 @@ class _V:
             s.resting, s.run_hot = np.zeros_like(s.boss), np.zeros(s.boss.shape, np.float32)
             s.arrive_s = np.full(s.boss.shape, 999.0, np.float32)
         s.soon = s.arrive_s <= 2.0 * s.bar_s                 # enemies arrive within 2 bars
+        # 2026-12-20 pass 24 (FLAGS_A): change before the song does, ran into a misfit part, the hub, crowd +/-12
+        if s.p24:
+            A_ = F[:, F.shape[1] - na_:]
+            s.ahead_s, s.ahead_need = A_[:, 0:1], A_[:, 1:2]
+            s.ran_into, s.ran_need = A_[:, 2:3] > 0.5, A_[:, 3:4]
+            s.hub, s.calm_song, s.crowd12 = A_[:, 4:5] > 0.5, A_[:, 5:6] > 0.5, A_[:, 6:7] > 0.5
+        else:
+            z_ = np.zeros_like(s.boss)
+            s.ahead_s, s.ahead_need = np.full(s.boss.shape, AHEAD_NONE, np.float32), np.full(s.boss.shape, -1.0, np.float32)
+            s.ran_into, s.ran_need, s.hub, s.calm_song, s.crowd12 = z_, np.full(s.boss.shape, -1.0, np.float32), z_, z_, z_
+        if s.loop:                                           # pass 25: the same, hub-aware
+            L_ = loop_part(F)
+            s.ahead_s, s.ahead_need = L_[:, 1:2], L_[:, 2:3]
+        s.ahead = s.ahead_s <= HOT_S
+        s.calm_land = s.music & (s.land >= 0) & (s.land < SKIRMISH)
+        fit_for = lambda need: np.where(need >= 1.5, s.music & s.peak, np.where(need >= 0.5, s.music & (s.land >= HORDE), s.calm_land))
+        s.ahead_fit = s.ahead & fit_for(s.ahead_need)        # a move that lands on music that fits the crowd as the part arrives
+        s.ran_fit = s.ran_into & fit_for(s.ran_need)         # ... that fits the crowd now
+        has_fit = lambda need: np.where(need >= 1.5, has("song has peak"), np.where(need >= 0.5, has("song has horde+"), has("song has calm")))
+        s.ahead_has, s.ran_has = has_fit(s.ahead_need), has_fit(s.ran_need)
+        s.misfit_now = s.wrong | s.calm_now & (s.now >= SKIRMISH)   # the part playing doesn't fit (G7), either way
+        # "the song's position only moves to keep the intensity, or to change it" (2026-12-20 user)
+        calm_to = T[..., C["lands in a calm song"]] > 0.5 if "lands in a calm song" in C else np.zeros_like(s.music)
+        s.calm_target = np.where(s.change, calm_to, s.calm_song)   # the song a move lands in is a calm song
+        s.hub_ok = s.music & (s.land >= 0) & (s.land < 2) & s.calm_target   # in the hub: a calm part (explore / bridge) of a calm song
+        s.hub_bad_now = ~s.calm_song | (s.now >= 2)          # the hub, and the song or the part playing is not calm
+        s.hub_leave = s.hub & ~s.calm_song                   # in the hub on a song that isn't calm: it should be left
+        # (in the hub, music that isn't calm is a reason to move too)
+        s.int_reason = s.misfit_now | s.ahead | s.ran_into | s.m_major | s.ending | s.hub & s.hub_bad_now
+        if s.loop:
+            s._loops(L_, T, has)
+
+    def _loops(s, L_, T, has):
+        """2026-12-21 pass 25: which moves stay at the same intensity, which of them are needed (docs/goals.md "Staying at the
+        same intensity"), and what else is a right move here."""
+        s.bar_l, s.win = L_[:, 4:5], LP.window(L_[:, 4:5])
+        s.since_end = np.minimum(s.since, L_[:, 0:1])
+        s.same = stays_same_v(s.inside, s.land, s.now, s.boss | (s.ahead_need >= 1.5), s.peak, s.at_peak)
+        s.left_same = T[..., C["fits on for"]] * LP.LEFT_S if "fits on for" in C else np.full(s.music.shape, AHEAD_NONE, np.float32)
+        s.need_now = s.ahead & (s.ahead_s <= s.win)          # a part that doesn't fit starts within the window
+        s.hub_wait = s.hub & s.calm_song & (s.now >= 2) & (L_[:, 3:4] <= s.win)   # the calm song gets to its own calm part by then
+        s.hub_bad_now = s.hub_bad_now & ~s.hub_wait
+        # (a song with no horde part is changed as a horde is on or coming: its skirmish part again never fits, 2026-12-21 user)
+        s.ahead_fit = s.ahead_fit & (~s.hub | s.hub_ok)
+        s.in_time = s.after <= s.ahead_s + LP.LAND_TOL
+        s.too_early = s.after < s.ahead_s - LP.early(s.bar_l)
+        s.short = s.bars <= LP.MAX_BARS + 0.1
+        if HD.ON:                                            # any length, if nothing else is heard on the way; its end may
+            s.short = s.h_wrong <= HD.TOL_S                  # run past the song's own change under the new part
+            s.in_time = s.in_time | s.same & s.short
+        s.loop_ok = s.need_now & s.same & s.ahead_fit & s.in_time & ~s.too_early & s.short
+        s.to_calm = s.hub & s.hub_bad_now & s.hub_ok         # the hub, the wrong part playing: onto a calm one
+        # what can ask for a move that stays at the same intensity: nothing else can
+        # (a skirmish part again is never the answer to a horde or a boss)
+        s.same_why = s.need_now & ~((s.ahead_need >= 0.5) & (s.land == SKIRMISH)) | s.wrong & s.right | s.ending & (s.left >= 45) | s.to_calm
+        s.needless = s.same & ~s.same_why
+        s.swap_far = s.ahead & ~s.need_now & (~s.ahead_has | (s.late > 0))    # only another song can help: it needs its long blend
+        s.needed = s.loop_ok | s.ran_fit | s.to_calm | s.right & s.misfit_now | s.change & s.ahead_fit & s.in_time & (s.need_now | s.swap_far)
+        s.int_reason = np.where(s.same, s.same_why, s.misfit_now | s.ahead & (s.ahead_need >= 1.5) | s.ran_into | s.m_major | s.ending
+                                | s.hub & s.hub_bad_now)
+
+
+def stays_same_v(inside, land, now, boss, peak, at_peak):
+    """In-song moves that keep the intensity playing (calm: explore / bridge / build; intense: skirmish / horde / peak).
+    Onto a peak from below one, with a boss, is a change of intensity."""
+    return inside & (land >= 0) & ((land >= SKIRMISH) == (now >= SKIRMISH)) & ~(boss & peak & ~at_peak)
+
+
+def stays_same(T) -> np.ndarray:
+    """stays_same_v from table rows alone (n, moves, cols); no boss known, so a landing on a peak from below one never counts."""
+    c = lambda n: T[..., C[n]] > 0.5
+    land = np.where(T[..., :6].max(-1) > 0, T[..., :6].argmax(-1), -1)
+    now = T[:, :1, C["now explore"]:C["now explore"] + 6].argmax(-1)
+    return stays_same_v(c("in-song"), land, now, np.ones_like(now, bool), c("lands at peak"), c("at peak")[:, :1])
 
 
 # name, what the user said; fn(v) -> (when it applies (n, 1), wins, loses), weights. Wins / loses are yes / no or 0..1 (how much);
@@ -707,19 +1068,276 @@ _NEW_REST = [
      # zero line) and no weight could move it, being 0 here; CONDUCTOR_FB_CROWD_L gives it a loss (default 0 = as before)
      float(os.environ.get("CONDUCTOR_FB_CROWD_L", "0") or 0)),
 ]
+# ── 2026-12-20 pass 24 (docs/goals.md "Change before the song does", "Move size by situation" 2026-12-20, "Hub") ──────
+# Laid over whichever list is in force, only when the moments carry FLAGS_A and the point's own switch is on.
+RAN_WIN = 0.25                   # a jump away after running into a misfit part wins this share of what moving in time wins
+
+
+def _ahead_point(sel):
+    """'Change before the song does': at moments `sel` picks, the song's own next part won't fit the crowd as it
+    arrives. Wins: a move that lands on fitting music before that part starts - another part of this song or a loop of
+    the one playing (in-song), another song only if this one has nothing that fits (or is due). Loses: letting the song
+    run on (keep, a remix, a layer / insert; music out in a lull is neither), more the nearer the part is (0 at HOT_S s,
+    1 at the line), and any move that lands after the line or on music that doesn't fit."""
+    def fn(v):
+        when = sel(v) & v.ahead
+        in_time = v.after <= v.ahead_s
+        near = np.clip((HOT_S - v.ahead_s) / HOT_S, 0.0, 1.0)
+        win = np.maximum((v.ahead_fit & in_time & v.inside) * 1.0,
+                         (v.ahead_fit & in_time & v.change) * np.where(v.ahead_has, v.late, 1.0))
+        stay = (v.idle & ~(v.rest & (v.ahead_need < 0.5)) | v.accent) * near
+        lose = np.maximum(stay, (v.music & (~in_time | ~v.ahead_fit)) * 1.0)
+        return when, win, lose
+    return fn
+
+
+_CHANGED_AHEAD = {          # CONDUCTOR_FB_AHEAD: the two "doesn't run into" points, judged by the crowd when the part arrives
+    "a calm stretch doesn't run into the song's intense part": _ahead_point(lambda v: v.ahead_need < 0.5),
+    "a fight doesn't run into the song's calm part": _ahead_point(lambda v: v.ahead_need >= 0.5),
+    # a move made because the song is about to run into (or ran into) a misfit part is not a flurry
+    "no flurry of moves": lambda v: ((v.since < 8) & ~v.wrong & ~v.ending & ~v.ahead & ~v.ran_into, v.keep, v.music | v.stems),
+    # (2026-12-21: music that isn't calm in the hub is a reason too - this point called every right hub move "no reason")
+    "leaves the music alone without a reason": lambda v: (~(v.reason | v.ahead | v.ran_into | (v.hub & v.hub_bad_now if HUB else v.hub & False)),
+                                                          v.keep, v.music | v.stems),
+}
+_RAN_SCALED = ("horde needs horde / peak parts", "boss gets a peak, all stems in", "a fight never lands on a calm part",
+               "a lull gets calm music", "a fight gets a fast move, not a long blend", "deep in a horde it stays in the song")
+_NEW_AHEAD = [
+    ("a late move is a miss: the song ran into a part that doesn't fit", "2026-12-20 user + interview: 'running into the misfit "
+     "part and jumping away after it is a miss, worth far less than moving in time' - once the song itself has crossed into "
+     "a part that doesn't fit the crowd, staying loses heavily and a jump to fitting music wins only a small share",
+     lambda v: (v.ran_into,
+                np.maximum((v.ran_fit & v.inside & (v.after <= 8.0)) * 1.0,
+                           (v.ran_fit & v.change & (v.after <= 8.0)) * np.where(v.ran_has, v.late, 1.0)),
+                np.maximum((v.idle & ~(v.rest & (v.ran_need < 0.5)) | v.accent) * 1.0, (v.music & ~v.ran_fit) * 1.0)),
+     RAN_WIN * 3.5, 6.0),
+]
+
+
+def _nojump(cond):
+    return lambda v: cond(v) & v.int_reason
+
+
+_CHANGED_NOJUMP = {         # CONDUCTOR_FB_CROWD_NOJUMP, on POINTS: no in-song jump wins without an intensity reason
+    "a medium moment gets a quick insert or layer": lambda v: (
+        (v.m_medium | v.crowd12) & (v.since_acc >= 8),
+        v.accent & (v.after <= 2.5) | v.stems & ~v.rest & (v.bars <= 2.0) & v.fight_on
+        | _nojump(lambda v: v.inside & (v.bars <= 1.0) & (v.after <= 4.0))(v),
+        (v.change | v.music & (v.after > 6)) & ~v.wrong | v.keep),
+    "deep in a horde it stays in the song": lambda v: (
+        (v.horde | v.boss) & v.has & ~v.ending,
+        _nojump(lambda v: v.inside & v.right & (v.bars <= 2.0))(v) | v.stems & ~v.rest & (v.bars <= 2.0) & v.m_any,
+        v.change * (1.0 - v.late)),
+    "a fight gets a fast move, not a long blend": lambda v: (
+        v.fight_on | v.up, _nojump(lambda v: v.inside & v.right & (v.bars <= 2.0))(v), v.inside & (v.bars >= 3.5)),
+}
+_CHANGED_NOJUMP_1219 = {    # ... on POINTS_1219 (CONDUCTOR_GOALS_1219)
+    "a medium moment gets a quick insert or layer": lambda v: (
+        (v.m_medium | v.crowd8 | v.crowd12) & v.answer_ok,
+        v.accent & v.in_bar | v.short_remix
+        | _nojump(lambda v: v.inside & (v.bars <= 1.0) & (v.after <= np.maximum(4.0, v.bar_s + NEXT_BAR_TOL)))(v),
+        (v.change | v.music & (v.after > 6)) & ~v.wrong | v.keep),
+    "deep in a horde it stays in the song": lambda v: (
+        (v.horde | v.boss) & v.has & ~v.ending,
+        _nojump(lambda v: v.inside & v.right & (v.bars <= 2.0))(v) | v.short_remix & (v.m_any | v.crowd8), v.change * (1.0 - v.late)),
+    "a fight gets a fast move, not a long blend": lambda v: (
+        (v.fight_on | v.up) & ~v.fh, _nojump(lambda v: v.inside & v.right & (v.bars <= 2.0))(v), v.inside & (v.bars >= 3.5)),
+}
+_NEW_NOJUMP = [
+    ("the position only moves for intensity", "2026-12-20 user: 'the song position only moves to keep the intensity, or change "
+     "it'; a crowd moment never moves the song's position - it gets a short remix / ducking on the bar, an inserted drop, a layer "
+     "or a short blend that returns. An in-song jump loses unless the part playing doesn't fit, the song is about to run into "
+     "(or ran into) a part that doesn't, a major moment or a foreseen first horde changes what fits, or the song runs out",
+     lambda v: (np.ones_like(v.boss), np.zeros_like(v.music), v.inside & ~(v.int_reason | v.fh)), 0.0, 2.5),
+]
+
+
+def _no_hub_win(fn):
+    return lambda v: (lambda r: (r[0], r[1] & ~v.hub if r[1].dtype == bool else r[1] * ~v.hub, r[2] | v.rest & v.hub
+                                 if r[2].dtype == bool else np.maximum(r[2], (v.rest & v.hub) * 1.0)))(fn(v))
+
+
+_HUB_REST = ("a long calm stretch with nobody near may rest",)
+_HUB_LEAVE = ("another song only when this one has nothing that fits, or is due",)
+_NEW_HUB = [
+    ("the hub is always calm", "2026-12-20 user: 'in the Mourningstar, always calm: only calm songs; the net picks parts "
+     "itself'; music out only as part of a song change (there is no such move: here, music out loses). A move to a calm "
+     "part (explore / bridge) of a calm song wins when the song or the part playing isn't calm; landing anywhere else, "
+     "a song change to a song that isn't calm, an intense insert, music out, or staying on music that isn't calm lose",
+     lambda v: (v.hub, v.hub_bad_now & v.hub_ok, v.music & ~v.hub_ok | v.rest | v.ins_hot | v.keep & v.hub_bad_now), 2.0, 3.0),
+]
+# ── 2026-12-21 pass 25 (CONDUCTOR_FB_LOOP): the user's rule for moves that stay at the same intensity ─────────────────
+# "Keep playing" is the default while the part fits. Loop only when the song's own next part, within the window
+# (loops.window), leaves what the crowd needs as it arrives; land before it, not bars early, over 1-2 bars. A needed loop is
+# never "too soon after the last move"; a needless one has no excuse. Every point is laid through _loop_safe, so no other
+# point can pay a needless loop or fine a needed one.
+def _loop_point(sel):
+    """'Change before the song does', in the window: a loop that lands on fitting music just before the part wins (more when
+    more fitting music is left there), letting the song run on loses, and so does a loop that lands late, early or on music
+    that doesn't fit. Further off (up to HOT_S), only another song counts, where this one has nothing that fits or is due:
+    its blend is long. A boss' peak from a horde part, and a new song that is due, may land after the line."""
+    def fn(v):
+        when = sel(v) & (v.need_now | v.swap_far)
+        left = np.where(v.left_same > v.win, 0.7 + 0.3 * np.clip((v.left_same - v.win) / (2.0 * v.win), 0.0, 1.0), 0.4)
+        other = v.ahead_fit & v.in_time & ~v.same
+        win = np.maximum(v.loop_ok * left * (1.0 - 0.6 * v.late), np.maximum((other & v.inside) * 1.0, (other & v.change) * np.where(v.ahead_has, v.late, 1.0)))
+        near = np.where(v.need_now, 1.0, np.clip((HOT_S - v.ahead_s) / HOT_S, 0.0, 1.0) * 0.45)
+        stay = (v.idle & ~(v.rest & (v.ahead_need < 0.5)) | v.accent) * near
+        bad = (v.same & v.need_now & ~v.loop_ok) * 1.0
+        bad = np.maximum(bad, (v.inside & ~v.same) * np.where(v.ahead_fit, np.where(v.in_time, 0.0, 0.4), 1.0))
+        bad = np.maximum(bad, v.change * np.where(v.ahead_fit & v.in_time, 0.0,
+                                                  np.where(v.ahead_fit, np.where(v.ahead_has, 1.0 - v.late, 0.25), 1.0)))   # nothing here fits: late is
+        return when, win, np.maximum(stay, bad)
+    return fn
+
+
+_CHANGED_LOOP = {
+    "a calm stretch doesn't run into the song's intense part": _loop_point(lambda v: v.ahead_need < 0.5),
+    "a fight doesn't run into the song's calm part": _loop_point(lambda v: v.ahead_need >= 0.5),
+    # counted from the END of the last move (since_end); a needed move is no flurry, whatever else moves then still is
+    "no flurry of moves": lambda v: ((v.since_end < 8) & ~v.wrong & ~v.ending & ~v.ran_into,
+                                     v.keep & ~v.need_now & ~(v.hub & v.hub_bad_now), (v.music | v.stems) & ~v.needed),
+    "leaves the music alone without a reason": lambda v: (~(v.reason | v.need_now | v.swap_far | v.ran_into | v.hub & v.hub_bad_now),
+                                                          v.keep, v.music | v.stems),
+    # a major moment moves the song only when the music has to change; at the right intensity it gets a layer, an insert or a
+    # short remix ("crowd moments never move the position")
+    "a major moment gets a real move": lambda v: (
+        v.m_major & v.answer_ok, v.change | v.inside & ~v.same | v.same & v.needed | ~v.misfit_now & (v.accent | v.short_remix) | v.drop_move & ~v.same,
+        v.keep | v.stems & ~v.short_remix | v.misfit_now & v.stems),
+}
+_FAST = ("a fight gets a fast move, not a long blend",)      # "fast up, long down" (2026-12-21 user): up over more than 2 bars loses,
+#                                                              down, and up to a boss' peak from an intense part, may be long
+_NEW_LOOP = [
+    ("a calm / intense part that fits just plays on", "2026-12-21 user: 'we can just keep the same intensity playing without the need "
+     "for a change, unless the song is about to change the target intensity' - a jump inside the song that stays at the same "
+     "intensity with nothing wrong coming in the next couple of bars is a miss",
+     lambda v: (np.ones_like(v.boss), np.zeros_like(v.music), v.needless), 0.0, 4.0),
+    ("a calm / intense loop is 1-2 bars", "2026-12-21 user: 'short blends that match up with bar breaks and or have very short fades ... "
+     "you're not going to have like an 8-bar blend'",
+     lambda v: (np.ones_like(v.boss), np.zeros_like(v.music), v.same & ~v.short), 0.0, 3.0),
+]
+
+
+_KEEPS = ("moves and ducks follow the bar", "a song near or past its length is left")   # hold for a needed loop too (G5, G6)
+
+
+def _loop_safe(nm, fn):
+    if nm in _CHANGED_LOOP:
+        return fn
+
+    def safe(v):
+        when, win, lose = fn(v)
+        if nm in _HUB_LEAVE:                                  # the hub, the wrong part playing and no way to a calm one in this song
+            when = when & ~(v.hub & v.hub_bad_now & ~(v.to_calm & v.inside).any(1, keepdims=True))
+        if nm in _FAST:
+            if HD.ON:                                          # long is fine when it sounds like the fight all along
+                win = np.maximum(win * 1.0, (v.inside & v.right & (_low(v) <= _free(v))) * 1.0)
+                lose = (v.inside & (_low(v) > _free(v))) * 1.0
+            else:
+                lose = np.maximum(lose * 1.0, (v.inside & (v.now < SKIRMISH) & (v.land >= SKIRMISH) & ~v.short) * 1.0)
+        off = (v.loop_ok if nm not in _KEEPS else False) | (v.inside & ~v.same & (v.right | v.to_calm) & (v.now >= SKIRMISH) if nm in _FAST else False)
+        return when, np.where(v.needless, 0, win), np.where(off, 0, lose) if np.ndim(off) else lose
+    return safe
+
+
+if HD.ON:
+    # what the crowd needs is what must be heard on the way too: a horde or a boss = intense, a fight = not calm
+    _low = lambda v: v.h_calm + v.h_mid * (v.horde | v.boss)
+    _free = lambda v: np.where(v.now >= SKIRMISH, HD.TOL_S, 2.0 * v.bar_s + HD.TOL_S)      # from a calm part: about 2 bars to get there
+    _NEW_LOOP[-1] = (
+        "a blend that stays at the same intensity sounds like it all the way", "2026-12-21 user: 'we should never hear a different "
+        "level of intensity when we're trying to stay within the same level' - of any length, as long as that holds",
+        lambda v: (np.ones_like(v.boss), np.zeros_like(v.music),
+                   (v.same | v.change & (v.h_wrong > 0)) * np.where(v.h_wrong > HD.TOL_S, np.clip(v.h_wrong / 4.0, 0.4, 1.0), 0.0)), 0.0, 5.0)
+    _NEW_LOOP.append((
+        "a blend in a fight sounds like the fight", "2026-12-21 user: blends 'need to be at the right intensity as well' - calm music heard "
+        "on the way to an intense part, in a fight, loses by its seconds (the build for a horde that is still coming does not)",
+        lambda v: (v.fight_on & ~v.fh, v.right & (_low(v) <= _free(v)) & ~v.needless & (v.inside | (v.change & (v.late > 0.25))),
+                   v.music * np.clip((_low(v) - _free(v)) / 6.0, 0.0, 1.0)), 0.5, 5.0))
+LOOP_NEW = tuple(p_[0] for p_ in _NEW_LOOP)
+
+
+def loop_exam(F, T, empty, pick, limit: float = 0.0):
+    """({"missions" / "hub": {point: exam row}}, [what fails the limit]) of a pick on the pass 25 points. A point with a
+    winning move on offer is held to "wrong when it could", one that only forbids to "wrong"."""
+    v = _V(F, T)
+    hub, out, bad = v.hub[:, 0], {}, []
+    names = AHEAD_POINTS + LOOP_NEW + ("no flurry of moves", "the position only moves for intensity",
+                                       "a late move is a miss: the song ran into a part that doesn't fit", "the hub is always calm")
+    r = np.arange(len(pick))
+    for where, q in (("missions", ~hub), ("hub", hub)):
+        if not q.any():
+            continue
+        ex = exam(F[q], T[q], empty[q], np.asarray(pick)[q])
+        out[where] = {n: ex[n] for n in names if n in ex and ex[n]["moments"]}
+        w = _V(F[q], T[q])
+        p_ = (r[:int(q.sum())], np.asarray(pick)[q])
+        same = w.same[p_]
+        out[where]["(picks) jumps that stay at the same intensity"] = {
+            "decisions": int(q.sum()), "share": round(float(same.mean()), 4), "needless": int(w.needless[p_].sum()),
+            "needed, in time": int(w.loop_ok[p_].sum()), "decisions where one is needed": int(w.need_now.sum()),
+            "... and one is on offer": int((w.loop_ok & ~empty[q]).any(1).sum())}
+        for n in AHEAD_POINTS + LOOP_NEW + (("the hub is always calm",) if where == "hub" else ()):
+            e = out[where].get(n)
+            x = None if e is None else e["wrong when it could"] if e["wrong when it could"] is not None else e["wrong"]
+            if limit > 0 and x is not None and e["moments"] >= 100 and x > limit:
+                bad.append(f"pass 25, {where}: the teachers lose on '{n}' {x:.0%} of the time (max {limit:.0%})")
+    return out, bad
+
+
+AHEAD_POINTS = ("a calm stretch doesn't run into the song's intense part", "a fight doesn't run into the song's calm part")
+P24_POINTS = AHEAD_POINTS + tuple(p_[0] for p_ in _NEW_AHEAD + _NEW_NOJUMP + _NEW_HUB) + tuple(_CHANGED_NOJUMP)
 _LISTS: dict = {}
+
+
+def _scale_ran(fn):
+    return lambda v: (lambda r: (r[0], r[1] * np.where(v.ran_into, RAN_WIN, 1.0), r[2]))(fn(v))
+
+
+def _p24(base: list, goals: bool, loop: bool = False) -> list:
+    """The pass-24 points laid over `base` (each by its own switch)."""
+    ch = {}
+    if NOJUMP:
+        ch.update(_CHANGED_NOJUMP_1219 if goals else _CHANGED_NOJUMP)
+    if AHEAD:
+        ch.update(_CHANGED_AHEAD)
+    out = []
+    for nm, why, fn, w, l in base:
+        fn = ch.get(nm, fn)
+        if AHEAD and nm in _RAN_SCALED:
+            fn = _scale_ran(fn)
+        if HUB and nm in _HUB_REST:
+            fn = _no_hub_win(fn)
+        if HUB and nm in _HUB_LEAVE:                      # in the hub a song that isn't calm has nothing that fits
+            fn = (lambda f_: lambda v: (lambda r: (r[0] & ~v.hub_leave, r[1], r[2]))(f_(v)))(fn)
+        out.append((nm, why, fn, w, l))
+    out = out + (_NEW_AHEAD if AHEAD else []) + (_NEW_NOJUMP if NOJUMP else []) + (_NEW_HUB if HUB else [])
+    if loop:                                                  # 2026-12-21 pass 25, over all of them
+        out = [(nm, why, _loop_safe(nm, _CHANGED_LOOP.get(nm, fn)), w, l) for nm, why, fn, w, l in out] + _NEW_LOOP
+    return out
 
 
 def active_points(v=None) -> list:
     """The points in force: POINTS_1219 when the moments carry the 2026-12-19 flags (CONDUCTOR_GOALS_1219=1), else POINTS;
     with the rest-span flags on them (CONDUCTOR_FB_REST_SPAN=1) the music-out point is the whole-length one and the
-    music-back points are added."""
-    goals, span = (v.goals, v.rest_span) if v is not None else (GOALS, REST_SPAN)
-    if not span:
+    music-back points are added; with the pass-24 flags on them (FLAGS_A) the pass-24 points of each switch on."""
+    goals, span, p24 = (v.goals, v.rest_span, v.p24) if v is not None else (GOALS, REST_SPAN, P24)
+    p24 = p24 and P24
+    loop = p24 and (v.loop if v is not None else LOOP)
+    if not span and not p24:
         return POINTS_1219 if goals else POINTS
-    if goals not in _LISTS:
-        _LISTS[goals] = [(nm, why, _CHANGED_REST.get(nm, fn), w, l) for nm, why, fn, w, l in (POINTS_1219 if goals else POINTS)] + _NEW_REST
-    return _LISTS[goals]
+    key = (goals, span, p24, loop)
+    if key not in _LISTS:
+        base = POINTS_1219 if goals else POINTS
+        if span:
+            base = [(nm, why, _CHANGED_REST.get(nm, fn), w, l) for nm, why, fn, w, l in base] + _NEW_REST
+        _LISTS[key] = _p24(base, goals, loop) if p24 else base
+    return _LISTS[key]
+
+
+# 2026-12-21 user (approved): a hit on top of the last one costs twice as much. Teachers only, off by default.
+HITS = os.environ.get("CONDUCTOR_FB_HITS", "0") == "1"
+HITS_X = 2.0
 
 
 def score(F, T, empty, scale: float = 1.5):
@@ -733,11 +1351,20 @@ def score(F, T, empty, scale: float = 1.5):
         for pre_, mul_ in fx:
             if nm.startswith(pre_.strip()):
                 w, l = w * float(mul_), l * float(mul_)
+        if HITS and nm == "no layer on top of the last one":
+            l *= HITS_X
         S += (when * win * ~empty).astype(np.float32) * np.float32(scale * w) - (when * lose * ~empty).astype(np.float32) * np.float32(scale * l)
         n[nm] = round(float(when.mean()), 3)
     # breaking off a song that has hardly begun is worse than leaving it a little early
-    S -= (v.has & v.change & ~empty) * (np.clip((60.0 - v.song_s) / 60.0, 0, 1) * (1 - v.late)).astype(np.float32) * 2 * scale
+    S -= begun_pen(v, empty) * 2 * scale
     return S, n
+
+
+def begun_pen(v, empty):
+    """(n, moves) "breaking off a song that has hardly begun", before its 2 x scale. 2026-12-20 (CONDUCTOR_HUB_TRAIN): not in
+    the hub on a song that isn't calm - that song is to be left at once."""
+    pen = (v.has & v.change & ~empty) * (np.clip((60.0 - v.song_s) / 60.0, 0, 1) * (1 - v.late)).astype(np.float32)
+    return pen * ~v.hub_leave if HUB else pen
 
 
 def exam(F, T, empty, pick) -> dict:
@@ -748,5 +1375,8 @@ def exam(F, T, empty, pick) -> dict:
         w, win, lose = when[:, 0], (np.asarray(win) >= 0.5) & ~empty, (np.asarray(lose) >= 0.5) & ~empty
         can = w & win.any(1)
         out[nm] = {"moments": int(w.sum()), "wrong": round(float(lose[r, pick][w].mean()), 3) if w.any() else None,
-                   "right when it could": round(float(win[r, pick][can].mean()), 3) if can.any() else None}
+                   "right when it could": round(float(win[r, pick][can].mean()), 3) if can.any() else None,
+                   # 2026-12-20: how often the pick loses where a winning move was on offer (the pass-24 teacher check)
+                   "wrong when it could": round(float(lose[r, pick][can].mean()), 3) if can.any() else None,
+                   "no winning move on offer (share)": round(float(1.0 - can.sum() / w.sum()), 3) if w.any() else None}
     return out

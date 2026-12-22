@@ -152,6 +152,50 @@ def _crowd8(t, foe, listed):
     return out
 
 
+def horde_moments(t, foe) -> list:
+    """[(t, name, tier)] of the hordes and crowds in a render's enemy count, by the live detector's own rule (2026-12-21 user:
+    reflex.HORDE_COUNT). Every net is judged on these, whatever crowd moments its own switches let it log."""
+    from .. import reflex
+    keep, reflex.HORDE_COUNT = reflex.HORDE_COUNT, True
+    try:
+        m = reflex.Moments()
+        m.hist, last = [], None
+        for a, v in zip(t, foe):
+            m._count(float(v) if v != last else None, float(a))
+            last = v
+        return [(float(a), n, r) for a, n, r in m.hist]
+    finally:
+        reflex.HORDE_COUNT = keep
+
+
+COUNTED = ("horde", "beaten", "crowd", "cleared", "back")     # the moments that come from the enemy count
+
+
+def recount(tiered: list, t, foe) -> list:
+    return sorted([x for x in tiered if x[1] not in COUNTED] + horde_moments(t, foe))
+
+
+def rescue_hop(cues: list, c: dict, t, foe, boss) -> bool:
+    """A quick hop out of a blend whose landing no longer fitted the crowd, onto a part that does (2026-12-21 user: the way out).
+    G4 does not count it; any other quick hop counts."""
+    from . import gpu_routes as GR
+    try:
+        if "land_now" not in str(c.get("reason")) or t is None or not len(t):
+            return False
+        pre = [q for q in cues if q.get("action", "play") == "play" and q["t"] < c["t"] and q.get("key") == c.get("key")]
+        st = GR.struct().get(c.get("key"))
+        if not pre or st is None:
+            return False
+        def lands(q):
+            return GR.role_at(st, float(q["start"]) + (float(q.get("dur") or 0.0) if q.get("lead") else 0.0) + 0.05)
+        k = min(len(t) - 1, max(0, int(np.searchsorted(t, float(c["t"]))) - 1))
+        need, was, to = _crowd_need(t, foe, boss if boss is not None else np.zeros(len(t)), k), lands(pre[-1]), lands(c)
+        hot, calm = ("horde", "peak"), ("explore", "bridge")
+        return need == "hot" and was not in hot and to in hot or need == "calm" and was not in calm and to in calm
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _runs(mask):
     """[(i0, i1)] index runs where mask is True (i1 exclusive)."""
     m = np.concatenate([[False], np.asarray(mask, bool), [False]])
@@ -206,7 +250,8 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
     dt = float(np.median(np.diff(t)))
     crowd = _crowd(foe, dt)
     mins = max((t[-1] - t[0]) / 60.0, 1e-3)
-    cues = [c for c in r["cues"] if c.get("net") and c.get("action", "play") == "play"]
+    # 2026-12-21: a clip from mid-mission lists the moves before its start too (t < 0): they are not in its minutes, not counted
+    cues = [c for c in r["cues"] if c.get("net") and c.get("action", "play") == "play" and c["t"] >= t[0] - dt]
     switch = [c for c in cues]
     bars = Bars(r["cues"], tracks)
     # stem moves: the top or drums+bass target moving by >= 0.2 (debounced 2 s)
@@ -259,7 +304,8 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
         elif x["name"] == "cleared":
             det.crowd_from = None
     # 2026-12-19 (G2b merged into G2): a crowd growing / shrinking by 8+ is a medium moment too
-    listed = sorted([x for x in tiered if x[2] in ("major", "medium")] + _crowd8(t, foe, [x for x in tiered if x[2] != "minor"]))
+    tiered = recount(tiered, t, foe)                      # 2026-12-21 user: hordes from the enemy count; swings of 12 are no moment
+    listed = sorted(x for x in tiered if x[2] in ("major", "medium"))
     size = lambda x: (TIER_RANK[x[2]], PRIO.get(x[1].split(" ")[0] if x[1].startswith("crowd") else x[1], 5))
     # build-drop answers: risers laid over the song, and switches into a build / drop / riser part (heard time)
     def _lands(s):
@@ -271,7 +317,7 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
         [(c["t"] + _wait(c), c["t"] + _wait(c) + float(c.get("fade") or 0)) for c in switch
          if any(w in str(c.get("reason", "")) for w in ("build", "riser", "drop")) or "[build/" in str(c.get("cue", ""))
          or "/drop " in str(c.get("cue", ""))]
-    first_horde = lambda x: x[1] == "crowd" and x[2] == "major"
+    first_horde = lambda x: x[1] in ("crowd", "horde") and x[2] == "major"
     def window(x):
         """(earliest, latest) an answer to moment x may be heard: by the next bar line; a first horde after calm with a
         build-drop may build up to BUILD_S early and land up to BUILD_S late."""
@@ -352,8 +398,8 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
     n_mm = n_t["major"] + n_t["medium"]
     tick("G2 answers moments by their weight", (got_t["major"] / max(1, n_t["major"]) >= 0.7 and got_t["medium"] / max(1, n_t["medium"]) >= 0.7
                                                 and on_share >= 0.8 and again_share <= 0.1) if n_mm else None,
-         f"major (first horde after calm, back to calm, boss): {got_t['major']} of {n_t['major']} answered by the next bar (4 s for a "
-         f"first horde's build-drop); medium (grabbed, thrown, down, elites, new special, crowd mid-fight, crowd +/-8): "
+         f"major (first horde after calm, horde beaten, boss): {got_t['major']} of {n_t['major']} answered by the next bar (4 s for a "
+         f"first horde's build-drop); medium (grabbed, thrown, down, elites, new special, a horde mid-fight, a crowd): "
          f"{got_t['medium']} of {n_t['medium']} by the next bar (need 70% each); {let_go} more let go in a pile-up (within 8 s of an "
          f"answer to a bigger or equal one); minor: {min2} of {n_minor} answered; {acc_rate:.1f} hits / layers / inserts a minute + "
          f"{len(remix_t) / mins:.1f} remixes, {on_share:.0%} of them by the next bar after a major / medium moment (need 80%), "
@@ -365,8 +411,9 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
                     f"accents; {len(m_hit)}/{len(mo)} single moments" if mo else "") + (f" ({', '.join(sorted({e[1] for e in ev}))})" if ev else "")}
     rate = len(move_t) / mins
     info["G3 (merged into G6) audible moves"] = {"measured": f"{rate:.1f} audible moves/min ({len(switch)} switches, {len(stem_t)} remix moves); no count goal"}
-    plain = [c for c in switch if (c.get("join") in (None, "cut")) and (c.get("fade") or 0) <= 0.5]
-    share = len(plain) / max(1, len(switch))
+    loops_ = {id(c) for c in switch if stays_same_cue(c, t, boss) or rescue_hop(r["cues"], c, t, foe, boss)}   # 2026-12-21: not counted by G4 (docs/goals.md)
+    plain = [c for c in switch if (c.get("join") in (None, "cut")) and (c.get("fade") or 0) <= 0.5 and id(c) not in loops_]
+    share = len(plain) / max(1, len(switch) - len(loops_))
     kinds = {}
     for c in switch:
         k = c.get("join") or f"{c.get('style')} fade {c.get('fade')}s"
@@ -442,6 +489,7 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
     out = {"render": os.path.basename(r.get("mp3", path)), "minutes": round(mins, 1),
            "score": f"{n_ok}/8", "measured": n_m, "goals": g, "info": info,
            "bars": f"{bars.known} of {len(bars.segs)} cues on a known beat grid"}
+    out["sub"] = _sub(r, tiered)                         # 2026-12-20 pass 24: measured lines under G7 and G1
     if write:
         json.dump(out, open(path[:-5] + "_goals.json", "w", encoding="utf-8"), indent=1)
     return out
@@ -471,6 +519,8 @@ TEXT = {
     "plain": ("share", "{} of switches are plain quick fades / cuts"),
     "boss": ("share", "drums, bass and melody all up {} of the time a boss was alive"),
     "onbeat": ("share", "{} of switches within 30 ms of phase"),
+    "hits": ("rate", "{} added hits / inserts a minute"),
+    "stacked": ("share", "{} of added hits / inserts within 8 s of the one before, not for a bigger moment"),
 }
 
 
@@ -478,7 +528,7 @@ TEXT = {
 # "drums target", "part" (index into feedback.ROLES; -1 nothing playing, -2 unknown) and "part ahead" (the part 12 s on
 # in the song) are logged from 2026-12-19 on. Readers find columns by name, never by position.
 COLS = {"t": "t", "foe_20": "foe", "kills_5s": "kills", "top (melody) target": "mel", "drums+bass (layer) target": "lay",
-        "boss": "boss", "drums target": "drums", "part": "part", "part ahead": "ahead"}
+        "boss": "boss", "drums target": "drums", "part": "part", "part ahead": "ahead", "heard": "heard"}
 
 
 def columns(r: dict) -> dict:
@@ -635,7 +685,8 @@ def ticks(board: dict) -> dict:
             tick(k, None, "not asked yet", "ask the user to listen; never assume")
     for key, name in (("silence", "silence, all of it"), ("fit_literal", "fit, every silence a miss"),
                       ("fidget_strict", "moves with no moment before them"), ("answered", "moments answered at all"),
-                      ("marks", "marks never trained on"), ("marks_seen", "marks trained on")):
+                      ("marks", "marks never trained on"), ("marks_seen", "marks trained on"),
+                      ("hits", "added hits a minute"), ("stacked", "added hits stacked on the last one")):
         info[name] = {"measured": _say(key, M.get(key))}
     if board.get("notes"):
         info["notes"] = {"measured": "; ".join(str(x) for x in board["notes"])}
@@ -655,16 +706,322 @@ def _check_v2(path: str | None = None, tracks: dict | None = None, write: bool =
     tracks = _tracks() if tracks is None else tracks
     out = ticks(SB.board_of_render(r, tracks))
     out["render"] = os.path.basename(r.get("mp3", path))
+    out["sub"] = _sub(r, tiered_of(r.get("moments")))         # 2026-12-20 pass 24: measured lines under G7 and G1
     if write:
         json.dump(out, open(path[:-5] + "_goals.json", "w", encoding="utf-8"), indent=1)
     return out
 
 
+# ── 2026-12-20 pass 24: two measured lines under G7 and G1 (docs/goals.md "Change before the song does", "Move size by
+# situation"). Not ticks: no line is set yet. Read from the render's timeline ("part", "part ahead": the part 12 s on).
+AHEAD_LOOK_S = 12.0      # the render logs the part this far ahead
+OWN_TOL = (1.5, 0.5)     # a part change this close after / before a net move is the net's own, not the song's
+
+
+def _crowd_need(t, foe, boss, k):
+    """What the crowd needs at timeline row k: "hot" (8+ near over 4 s, or a boss), "calm" (3 or fewer for 10 s), None."""
+    a4, a10 = int(np.searchsorted(t, t[k] - 4.0)), int(np.searchsorted(t, t[k] - 10.0))
+    if boss is not None and (boss[a4:k + 1] > 0).any():
+        return "hot"
+    if float(foe[a4:k + 1].mean()) >= 8:
+        return "hot"
+    if float(foe[a10:k + 1].max()) <= 3 and not (boss is not None and (boss[a10:k + 1] > 0).any()):
+        return "calm"
+    return None
+
+
+def ahead_sub(r: dict, tiered=None) -> dict:
+    """{"G7": [line], "G1": [line]}: how often the song ran into a part that doesn't fit (a change of part kind, calm <->
+    intense, that no net move made, into music that doesn't fit the crowd), against the times the net left before such a
+    part (a net move heard while the part 12 s on is of the other kind and won't fit the crowd then), and the seconds of
+    misfit music heard after running in; and in-song jumps a minute with no intensity reason (the part playing doesn't
+    fit, the part ahead won't, a major moment in the 4 s before, or the song is within 20 s of its end)."""
+    cl = columns(r)
+    t, foe, boss, part, ahd = cl["t"], cl["foe"], cl["boss"], cl["part"], cl["ahead"]
+    if t is None or part is None or ahd is None or len(t) < 3:
+        return {"G7": ["ran into a misfit part: not measurable (part / part ahead not logged in this render)"],
+                "G1": ["in-song jumps with no intensity reason: not measurable (part not logged in this render)"]}
+    mins = max((t[-1] - t[0]) / 60.0, 1e-3)
+    net = [c for c in r["cues"] if c.get("net") and c.get("action", "play") == "play" and t[0] - 1.0 <= float(c["t"]) <= t[-1]]
+    heard = np.array(sorted(float(c["t"]) + _wait(c) for c in net), float)
+    # 2026-12-20 review: a part change is the net's own when a net move was under way at it - heard by then, landed (start +
+    # its length) no more than OWN_TOL[1] before it; a long AI blend lands its new part at its end, not where it was heard
+    span_ = np.array([(float(c["t"]) + _wait(c), float(c["t"]) + _wait(c) + float(c.get("dur") or 0.0)) for c in net], float).reshape(-1, 2)
+    up, ok = part >= 3, part >= 0
+    mis = lambda role_up, nd: nd is not None and (nd == "calm") == bool(role_up)
+    ran, ran_s = 0, 0.0
+    for k in range(1, len(t)):
+        if not (ok[k] and ok[k - 1]) or up[k] == up[k - 1]:
+            continue
+        if len(span_) and ((span_[:, 0] <= t[k] + OWN_TOL[1]) & (span_[:, 1] >= t[k] - OWN_TOL[0])).any():
+            continue                                          # the net's own move made this change
+        if not mis(up[k], _crowd_need(t, foe, boss, k)):
+            continue
+        ran += 1
+        j = k
+        while j + 1 < len(t) and ok[j + 1] and up[j + 1] == up[k] and mis(up[k], _crowd_need(t, foe, boss, j + 1)):
+            j += 1
+        ran_s += float(t[j] - t[k])
+    avoided = 0
+    for h in heard:
+        k = int(np.searchsorted(t, h)) - 1
+        if k < 0 or not ok[k] or ahd[k] < 0 or (ahd[k] >= 3) == up[k]:
+            continue
+        k12 = int(np.searchsorted(t, t[k] + AHEAD_LOOK_S))
+        if k12 < len(t) and mis(ahd[k] >= 3, _crowd_need(t, foe, boss, k12)):
+            avoided += 1
+    n_into = ran + avoided
+    g7 = (f"ran into a misfit part: {ran} of {n_into} part changes into music that doesn't fit the crowd were not left before "
+          f"the line ({ran / n_into:.0%}); {ran_s:.0f} s of misfit music heard after them") if n_into else \
+        "ran into a misfit part: no part change into music that doesn't fit the crowd in this render"
+    majors = [x[0] for x in (tiered or []) if x[2] == "major"]
+    insong = [c for c in net if c.get("same_song") and "insert" not in str(c.get("reason", ""))]
+    no_reason = 0
+    for c in insong:
+        T = float(c["t"])
+        k = max(0, int(np.searchsorted(t, T)) - 1)
+        nd = _crowd_need(t, foe, boss, k)
+        why = ok[k] and mis(up[k], nd)
+        k12 = int(np.searchsorted(t, T + AHEAD_LOOK_S))
+        why = why or (ok[k] and ahd[k] >= 0 and (ahd[k] >= 3) != up[k] and k12 < len(t) and mis(ahd[k] >= 3, _crowd_need(t, foe, boss, k12)))
+        why = why or any(T - 4.0 <= x <= T + 0.5 for x in majors)
+        try:
+            why = why or float(c.get("song_len") or 1e9) - float(c.get("at") or 0.0) < 20.0
+        except (TypeError, ValueError):
+            pass
+        no_reason += not why
+    g1 = f"in-song jumps with no intensity reason: {no_reason / mins:.2f} a minute ({no_reason} of {len(insong)} in-song jumps)"
+    return {"G7": [g7], "G1": [g1]}
+
+
+HUB_CALM_SHARE = 0.75                                      # (net_director.HUB_CALM_SHARE: calm songs this share of hub time)
+
+
+def stays_same_cue(c: dict, t, boss) -> bool:
+    """G4 does not count this switch: a jump that stays at the same intensity (2026-12-21 user). Not known: it counts."""
+    try:
+        k = min(len(t) - 1, max(0, int(np.searchsorted(t, float(c["t"]))) - 1)) if t is not None and len(t) else None
+        return bool(loop_of(c, bool(k is not None and boss is not None and boss[k] > 0)))
+    except Exception:
+        return False
+
+
+def _is_hub(r: dict):
+    """True when the render's stretch is time on the ship (moments.hub_spans: a whole stretch), None when unknown."""
+    from .. import moments as M
+    rec, span = r.get("recording"), r.get("span")
+    if not rec:
+        return None
+    fs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                       "recordings", "darktide_*.jsonl")))
+    p = next((f for f in fs if str(rec) in f), None)        # (a snippet's own json names the recording as it was asked for)
+    if p is None:
+        return None
+    hub = M.hub_spans(p)
+    if not hub:
+        return False
+    if not span:                                           # a snippet's json: its mission number, as snippet counts them
+        if r.get("mission") is None:
+            return None
+        ms = [s_ for s_ in M._missions(M._events(p), end=False) if s_[1] - s_[0] > 120]
+        k = int(r["mission"])
+        if not 0 <= k < len(ms):
+            return None
+        span = ms[k]
+    return any(abs(float(a) - float(span[0])) < 1.0 for a, _ in hub)
+
+
+def hub_sub(r: dict) -> list:
+    """2026-12-20 pass 24 (hub measured, no line yet): on a render of hub time, the share of its seconds on calm songs
+    (feedback.calm_song; the bar is HUB_CALM_SHARE) and on calm parts (explore / bridge), and the seconds of music out."""
+    if not _is_hub(r):
+        return []
+    from . import feedback as FB
+    cl = columns(r)
+    t, part, mel, lay = cl["t"], cl["part"], cl["mel"], cl["lay"]
+    if t is None or len(t) < 3:
+        return ["hub: not measurable (no timeline)"]
+    dt = np.diff(t, append=t[-1] + (t[-1] - t[-2]))
+    plays = sorted((float(c["t"]) + _wait(c), c.get("key")) for c in r.get("cues") or []
+                   if c.get("action", "play") == "play" and c.get("key"))
+    key_at = [None] * len(t)
+    j, k_ = 0, None
+    for i, ti in enumerate(t):
+        while j < len(plays) and plays[j][0] <= ti:
+            k_ = plays[j][1]
+            j += 1
+        key_at[i] = k_
+    known = np.array([k is not None for k in key_at], bool)
+    calm_s = float(sum(dt[i] for i, k in enumerate(key_at) if k is not None and FB.calm_song(k)))
+    tot = float(dt[known].sum()) or 1e-9
+    out = [f"hub: {calm_s / tot:.0%} of {tot:.0f} s on calm songs (bar {HUB_CALM_SHARE:.0%})"]
+    if part is not None:
+        ok = part >= 0
+        out.append(f"hub: {float(dt[ok & (part <= 1)].sum()) / max(1e-9, float(dt[ok].sum())):.0%} of the time on calm parts (explore / bridge)")
+    if mel is not None and lay is not None:
+        out.append(f"hub: {float(dt[(mel < 0.05) & (lay < 0.05)].sum()):.0f} s of music out")
+    return out
+
+
+# ── 2026-12-21 pass 25 (docs/goals.md "Staying at the same intensity"): the jumps inside a song that stay at the same
+# intensity, judged with the teachers' own window (nn/loops.py) and crowd test (nn/feedback.need_at) ─────────────────
+def loop_of(c: dict, boss: bool = False, hub: bool = False):
+    """A cue as a jump that stays at the same intensity: {"sw", "land": when it is heard / has landed (render s), "bars", "bar",
+    "next": when the song would have reached its next part of the other kind (render s, None: not within feedback.HOT_S),
+    "to": the role it lands on, "now": the role it left, "left": song s left at the switch}. False: a song change or a
+    change of intensity. None: not known (an older render, or a song without a structure)."""
+    from . import gpu_routes as GR, loops as LP, feedback as FB
+    if not c.get("net") or c.get("action", "play") != "play" or not c.get("same_song"):
+        return False
+    st = GR.struct().get(c.get("key"))
+    if st is None or c.get("at") is None or c.get("start") is None:
+        return None
+    sw = float(c["t"]) + _wait(c)
+    dur = float(c.get("dur") or 0.0)
+    land = sw + (dur if c.get("lead") else 0.0)
+    p, t_in = float(c["at"]) - _wait(c), float(c["start"]) + (land - sw)
+    now, to = GR.role_at(st, p), GR.role_at(st, t_in + 0.05)
+    if LP.hot(now) != LP.hot(to) or boss and GR.at_peak(c["key"], t_in + 0.05) and not GR.at_peak(c["key"], p):
+        return False
+    bar = LP.bar_of(st)
+    n = LP.next_other(st, p, LP.hot(now), hub and now in LP.CALM_ROLES)
+    joined = str(c.get("join") or "")
+    return {"sw": sw, "land": land, "bar": bar, "now": now, "to": to, "left": float(st["len"]) - float(c["at"]),
+            "bars": dur / bar if c.get("lead") or joined.startswith("xfade") else 0.0,
+            "next": None if n is None or n[0] - p > FB.HOT_S else float(c["t"]) + (n[0] - p)}
+
+
+def _need_ahead(t, foe, boss, x: float):
+    """feedback.need_at on a render's timeline: what the crowd needs when a part starts at x ("hot" / "calm" / None in between),
+    "?" when the render does not reach that far."""
+    from . import feedback as FB
+    if x + FB.CROWD_S > t[-1] + 0.5:
+        return "?"
+    w = lambda a, b: slice(int(np.searchsorted(t, x + a)), max(int(np.searchsorted(t, x + a)) + 1, int(np.searchsorted(t, x + b))))
+    b_ = boss if boss is not None else np.zeros(len(t))
+    after, before, soon = w(0.0, FB.CROWD_S), w(-FB.LULL_S, 0.0), w(0.0, FB.FORESEE_S)
+    if (b_[after] > 0).any() or float(foe[after].mean()) >= FB.HOT_NEAR:
+        return "hot"
+    if float(foe[before].max()) <= FB.LULL_NEAR and not (b_[before] > 0).any():
+        dt = float(np.median(np.diff(t))) or 0.1
+        held = max((e - a for a, e in _runs(foe[soon] >= FB.HOT_NEAR)), default=0) * dt
+        return None if held >= FB.HOT_HOLD_S or (b_[soon] > 0).any() else "calm"
+    return None
+
+
+def _off_level(cl: dict, c: dict, L: dict):
+    """Seconds of this same-intensity jump's blend in which another intensity was heard, or None (an older render)."""
+    h, t = cl.get("heard"), cl["t"]
+    if h is None:
+        return None
+    want = {"explore": 0, "bridge": 0, "skirmish": 1, "horde": 2, "peak": 2}
+    ks = [want[x] for x in (L["now"], L["to"]) if x in want]
+    q = (t >= float(c["t"])) & (t < float(c["t"]) + _wait(c) + float(c.get("dur") or 0.0)) & (h >= 0)
+    if not ks or not q.any():
+        return None
+    return float(((h[q] < min(ks)) | (h[q] > max(ks))).sum() * np.median(np.diff(t)))
+
+
+def _one_level(cl, c, L) -> bool:
+    from .heard import TOL_S
+    x = _off_level(cl, c, L)
+    return x is not None and x <= TOL_S
+
+
+def loop_rows(r: dict) -> list:
+    """[(cue, loop_of's dict, verdict)] of a render's same-intensity jumps. needed: the song's next part would not have fitted
+    the crowd as it arrived, and the jump landed before it, not more than loops.EARLY_BARS bars early (also: up from a
+    skirmish part with a crowd on, off the song's last 20 s, and in the hub onto a calm part); late: it landed after that part
+    had started; early: more bars before it than that; needless: nothing was wrong; unknown: the render ends too soon."""
+    from . import loops as LP
+    cl = columns(r)
+    t, foe, boss = cl["t"], cl["foe"], cl["boss"]
+    if t is None or len(t) < 3:
+        return []
+    hub = bool(_is_hub(r))
+    out = []
+    for c in r.get("cues") or []:
+        if float(c["t"]) < float(t[0]) - 0.11:            # before the clip: no crowd is known there
+            continue
+        k = min(len(t) - 1, max(0, int(np.searchsorted(t, float(c["t"]))) - 1))
+        L = loop_of(c, bool(boss is not None and boss[k] > 0), hub)
+        if not L:
+            continue
+        v = "needless"
+        if L["left"] < 20.0 or hub and L["now"] not in LP.CALM_ROLES and L["to"] in LP.CALM_ROLES or \
+                not hub and L["now"] == "skirmish" and L["to"] in ("horde", "peak") and _crowd_need(t, foe, boss, k) == "hot":
+            v = "needed"
+        elif L["next"] is not None and not (not hub and L["to"] == "skirmish" and _need_ahead(t, foe, boss, L["next"]) == "hot"):
+            nd = "calm" if hub else _need_ahead(t, foe, boss, L["next"])
+            if nd == "?":
+                v = "unknown"
+            elif nd is not None and (nd == "calm") == (hub or not LP.hot(L["now"])):
+                late_ = L["land"] > L["next"] + LP.LAND_TOL and not _one_level(cl, c, L)   # 2026-12-21: nothing else was heard: in time
+                v = "late" if late_ else \
+                    "early" if L["land"] < L["next"] - LP.early(L["bar"]) else "needed"
+        out.append((c, L, v))
+    return out
+
+
+def loop_sub(r: dict) -> dict:
+    """{"G4": [line], "G7": [line]}: the same-intensity jumps by verdict and length, and the fit outside / inside blends."""
+    cl = columns(r)
+    t, foe, boss, part = cl["t"], cl["foe"], cl["boss"], cl["part"]
+    if t is None or part is None or len(t) < 3:
+        return {}
+    rows = loop_rows(r)
+    n = {v: sum(x[2] == v for x in rows) for v in ("needed", "needless", "late", "early", "unknown")}
+    longer = sum(x[1]["bars"] > 2.1 for x in rows)
+    mins = max((t[-1] - t[0]) / 60.0, 1e-3)
+    unk = sum(loop_of(c) is None for c in r.get("cues") or [])
+    g4 = [f"jumps that stay at the same intensity: {len(rows)} ({len(rows) / mins:.2f} a minute)" + (f"; {unk} more not known" if unk else ""),
+          f"... needed, landed in time: {n['needed']}", f"... needless: {n['needless']}", f"... late (landed after the misfit part began): {n['late']}",
+          f"... too early (more than 2 bars before it): {n['early']}" + (f"; not judged (the render ends): {n['unknown']}" if n["unknown"] else ""),
+          f"... longer than 2 bars: {longer} (fine if they sound the same all the way)"]
+    offs = [x for x in (_off_level(cl, c_, L_) for c_, L_, _ in rows) if x is not None]
+    if offs:
+        from .heard import TOL_S
+        g4.append(f"... another intensity heard on the way: {sum(x > TOL_S for x in offs)} of {len(offs)}, {sum(offs):.0f} s in all (goal 0)")
+    spans = [(float(c["t"]) + _wait(c), float(c["t"]) + _wait(c) + float(c.get("dur") or c.get("fade") or 0.0)) for c in r.get("cues") or []
+             if c.get("net") and c.get("action", "play") == "play"]
+    inside = np.zeros(len(t), bool)
+    for a, b in spans:
+        inside |= (t >= a) & (t <= b)
+    nd = [_crowd_need(t, foe, boss, k) for k in range(len(t))]
+    know = np.array([x is not None for x in nd], bool) & (part >= 0)
+    fit = np.array([x == "hot" and q >= 4 or x == "calm" and 0 <= q < 3 for x, q in zip(nd, part)], bool)
+    if cl.get("heard") is not None:                      # during a blend: what is heard, not the incoming part alone
+        h_ = cl["heard"]
+        fit = np.where(h_ >= 0, np.array([x == "hot" and q == 2 or x == "calm" and (q == 0 or q == 1 and pt == 2) for x, q, pt in zip(nd, h_, part)], bool), fit)
+    say = lambda m: f"{float(fit[m & know].mean()):.0%} of {float((m & know).sum()) * mins * 60.0 / len(t):.0f} s" if (m & know).any() else "-"
+    return {"G4": g4, "G7": [f"the part fits a crowd / a real lull: outside blends {say(~inside)}, inside blends {say(inside)}"]}
+
+
+def _sub(r: dict, tiered=None) -> dict:
+    try:
+        out = ahead_sub(r, tiered)
+    except Exception as e:                               # a measure that can't be read never costs the tick list
+        out = {"G7": [f"ran into a misfit part: not measured ({type(e).__name__}: {e})"]}
+    try:
+        out.setdefault("G7", []).extend(hub_sub(r))
+    except Exception as e:
+        out.setdefault("G7", []).append(f"hub: not measured ({type(e).__name__}: {e})")
+    try:                                                 # 2026-12-21 pass 25
+        for k_, ls_ in loop_sub(r).items():
+            out.setdefault(k_, []).extend(ls_)
+    except Exception as e:
+        out.setdefault("G4", []).append(f"jumps that stay at the same intensity: not measured ({type(e).__name__}: {e})")
+    return out
+
+
 def show(out: dict) -> str:
     lines = [f"{out['render']}  ({out['minutes']} min)  ticks {out['score']} machine goals ({out.get('measured', '?')} measurable) + G10 the ear"]
+    sub = out.get("sub") or {}
     for k, v in out["goals"].items():
         mark = "✓" if v["ok"] is True else "✗" if v["ok"] is False else "?"
         lines.append(f"  {mark} {k}: {v['measured']}" + (f"  [{v['note']}]" if v.get("note") else ""))
+        for s_ in sub.get(k.split(" ", 1)[0], ()):           # 2026-12-20: measured sub-lines (not ticks)
+            lines.append(f"      - {s_}  [measured, no line yet]")
     for k, v in (out.get("info") or {}).items():
         lines.append(f"  i {k}: {v['measured']}  [info, not a tick]")
     return "\n".join(lines)

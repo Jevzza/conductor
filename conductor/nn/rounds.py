@@ -7,25 +7,26 @@ One round k:
               had BEFORE deciding), older rounds' moments join thinned to the budget, the candidates are rendered on the
               GPU with a fresh song seed, the teachers score them (package C's exam first: exit 3 = they fail), the net
               learns from the parent, half of each batch from the newest round -> r<k>/conductor_net_<pass>_r<k>.pt
-  fit         teacher_target fit on the round's report (exit 4 = the net does not fit its teachers)
+  fit         teacher_target fit on the round's report: how well the net fits its teachers, written down (not a stop)
   sidecar     preflight write + check: the round net's switch file from the frozen switches
   scoreboard  package A's scoreboard on the held-out missions (live path, no audio)
   decide      scoreboard compare against the best net so far: improved / flat / mixed / worse. Two rounds in a row
               without "improved" stop the pass (stop on plateau); 5 rounds at most.
 One change per round: round 1 runs the plan's switches (pass 20's + phases B and C); a later round differs from the one
 before only by the one change queued with `change` (or not at all).
-Promotion (`report`): the best round's net against the installed net: the scoreboard's rule (better on fit and on
-silence with intervals apart, clearly worse on nothing), G1-G9 no worse on the live-path renders, and the paired gate as
+Promotion (`report`): the best round's net against the installed net: the scoreboard's rule (better on fit with
+intervals apart, silence within its goal line, clearly worse on nothing), G1-G9 no worse on the live-path renders, and the paired gate as
 a guard (it blocks only when it says the old net is better). G10 is the user's ear. Nothing is installed.
 
     python -m conductor.nn.rounds plan <pass> --parent NET [--seed-base 2200]      (switches = the CONDUCTOR_* of the call)
     python -m conductor.nn.rounds change <pass> --name TEXT K=V ...
     python -m conductor.nn.rounds preflight <pass>
-    python -m conductor.nn.rounds run <pass> [--rounds-tonight 2] [--max-rounds 5] [--until HH:MM] [--workers N]
+    python -m conductor.nn.rounds retry <pass>         after a fix: a pass that stopped on a failed exam may `run` again
+    python -m conductor.nn.rounds run <pass> [--rounds-tonight 2] [--max-rounds 5] [--until HH:MM] [--workers N] [--steps N]
     python -m conductor.nn.rounds status <pass>
     python -m conductor.nn.rounds report <pass>
     python -m conductor.nn.rounds smoke [--parent NET] [--minutes 2]     (one short rollout + its moments; no training)
-Exit codes: 0 ok, 75 Darktide is running (stopped, resumable), 3 teacher exam failed, 4 net does not fit, 5 preflight,
+Exit codes: 0 ok, 75 Darktide is running (stopped, resumable), 3 teacher exam failed, 5 preflight,
 1 anything else. Everything is written under cache/nn/rounds/<pass>/ (nothing new in models/).
 """
 from __future__ import annotations
@@ -149,24 +150,86 @@ def call(cmd: list, env: dict, logfile: str, watch_s: float = 20.0) -> int:
                     raise GameStarted(" ".join(cmd[:4]))
 
 
+def replay_workers(jobs: int = 99) -> int:
+    """How many missions are played side by side (2026-12-21; was 2). Each is one processor thread, ~1.2 GB of graphics
+    memory and up to 4 GB of memory (measured: 3.4 GB in one mission); half the threads and 2.5 GB of the card
+    stay free. Never fewer than the two it was, where the card has room for them."""
+    from .gpu import free_mb
+    try:
+        import psutil
+        ram = int((psutil.virtual_memory().available / 1e9 - 4) // 4)
+    except Exception:
+        ram = 2
+    mb = free_mb() or 0
+    return max(2 if mb >= 9000 and jobs > 1 else 1, min(6, jobs, (os.cpu_count() or 4) // 2, (mb - 2500) // 1200, ram))
+
+
+def call_many(cmds: list, env: dict, logs: list, watch_s: float = 10.0) -> list:
+    """call(), several at once: their exit codes. The game starting ends them all; one failing leaves the others to finish."""
+    env = dict(env, **({k: env.get(k, "2") for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")} if len(cmds) > 2 else {}))
+    procs = []
+    try:
+        for cmd, lf in zip(cmds, logs):
+            fh = open(lf, "a", encoding="utf-8")
+            procs.append((subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT), fh))
+        while any(p.poll() is None for p, _ in procs):
+            time.sleep(watch_s)
+            if game_running():
+                raise GameStarted(" ".join(cmds[0][2:5]))
+        return [p.returncode for p, _ in procs]
+    finally:                                                   # (also on ctrl-c: no player is left behind)
+        for p, fh in procs:
+            if p.poll() is None:
+                kill_tree(p.pid)
+            p.wait()
+            fh.close()
+
+
 # ── decisions (pure: unit-tested) ──────────────────────────────────────────────────────────────────────────
+# silence that meets its goal line (docs/goals.md G7b: 2 % / 0.5 %) in both nets is no difference between them: 0.0 % against
+# 0.2 % made pass 24's round "worse" (2026-12-21 review), and nothing can ever be better than 0
+MET = {"silence": 0.02, "silence_bad": 0.02, "silence_crowd": 0.005}
+PARENT_ON = ("fit", "fidget")                                 # a round clearly worse on these (paired test) is no parent
+
+
+def _met(r: dict) -> bool:
+    hi = [(r.get(n) or [None, None])[1] for n in ("a_ci", "b_ci")]
+    return r["measure"] in MET and None not in hi and max(hi) <= MET[r["measure"]]
+
+
 def verdict(rows: list) -> dict:
     """One round's scoreboard against the best so far (scoreboard.pair_rows, a = best so far, b = this round): a measure
-    is better / worse only when the two 95 % intervals do not overlap."""
+    is better / worse only when the two 95 % intervals do not overlap (silence: and not both within its goal line).
+    "not a parent": the paired test says it is worse on fit or needless moves, so the next round starts from the best net."""
+    rows = [r for r in rows if not _met(r) and r["measure"] != "hits"]   # (hits a minute is shown only: none at all is not better)
     better = [r["measure"] for r in rows if r.get("separate_dir") == "b better"]
     worse = [r["measure"] for r in rows if r.get("separate_dir") == "a better"]
     v = "improved" if better and not worse else "worse" if worse and not better else "mixed" if better else "flat"
-    return {"verdict": v, "better on": better, "worse on": worse}
+    return {"verdict": v, "better on": better, "worse on": worse,
+            "not a parent": [r["measure"] for r in rows if r["measure"] in PARENT_ON and r.get("paired") == "a better"]}
 
 
-def after_round(st: dict, k: int, v: str, net: dict) -> dict:
+def chain_next(st: dict | None, rounds: int = 2) -> tuple:
+    """(round the chain has to run next, or None; the training steps that round was started with, or None; minutes the pass
+    has used so far) - a chain that is started again picks up here."""
+    rs = (st or {}).get("rounds") or []
+    used = sum(float(p.get("secs") or 0) for r in rs for p in (r.get("phases") or {}).values()) / 60.0
+    for k in range(1, rounds + 1):
+        if len(rs) < k:
+            return k, None, used
+        if "verdict" not in rs[k - 1]:
+            return k, rs[k - 1].get("steps"), used
+    return None, None, used
+
+
+def after_round(st: dict, k: int, v: str, net: dict, no_parent: bool = False) -> dict:
     """Book-keeping after round k's verdict: best net, flat run, the next parent, whether the pass stops."""
     if v == "improved":
         st["best"], st["flat_run"] = k, 0
     else:
         st["flat_run"] = st.get("flat_run", 0) + 1
     best_net = st["parent0"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"]
-    st["next_parent"] = best_net if v == "worse" else net
+    st["next_parent"] = best_net if v == "worse" or no_parent and v != "improved" else net
     if st["flat_run"] >= FLAT_STOP:
         st["status"], st["why"] = "finished", f"flat for {FLAT_STOP} rounds (stop on plateau)"
     elif k >= st.get("max_rounds", MAX_ROUNDS):
@@ -219,12 +282,13 @@ def goals_no_worse(live_ticks: dict, cand_ticks: dict) -> list:
 
 
 def promotion(score_pr: dict, gate: dict, goals_worse: list) -> dict:
-    """The plan's promotion rule on top of the scoreboard's own (scoreboard.promotion: better on fit and silence with
-    intervals apart, clearly worse on nothing); the gate only guards; G1-G9 no worse than the live net."""
+    """The plan's promotion rule on top of the scoreboard's own (scoreboard.promotion: better on fit with intervals
+    apart, silence within its goal line, clearly worse on nothing); the gate only guards; G1-G9 no worse than the live net."""
     why = []
     if not score_pr.get("passes"):
         why.append(f"scoreboard: better on {score_pr.get('better on') or 'nothing'}, clearly worse on "
-                   f"{score_pr.get('clearly worse on') or 'nothing'}")
+                   f"{score_pr.get('clearly worse on') or 'nothing'}"
+                   + ("" if score_pr.get("silence ok", True) else ", silence over its goal line"))
     if gate.get("blocks"):
         why.append("the gate says the old net is better")
     if goals_worse:
@@ -332,26 +396,15 @@ def phase_rollout(st: dict, k: int, rnd: dict, workers: int) -> None:
     parts = [[] for _ in range(max(1, workers))]
     for n in recs:                                             # a recording's missions stay in order in one process
         min(parts, key=lambda p: sum(x[3] - x[2] for x in p)).extend(by[n])
-    procs = []
+    cmds, logs = [], []
     for j, part in enumerate(p for p in parts if p):
         mf = os.path.join(d, f"_missions_w{j}.json")
         write_json(mf, part)
-        cmd = [sys.executable, "-u", "-m", "conductor.net_director", "rollout", rnd["parent"]["path"], "--out", d,
-               "--missions", mf, "--strict", "--worker", f"w{j}", "--seed", str(k)]
-        fh = open(os.path.join(d, f"rollout_w{j}.log"), "a", encoding="utf-8")
-        procs.append((subprocess.Popen(cmd, cwd=HERE, env=clean_env(), stdout=fh, stderr=subprocess.STDOUT), fh))
-    try:
-        while any(p.poll() is None for p, _ in procs):
-            time.sleep(20)
-            if game_running():
-                for p, _ in procs:
-                    kill_tree(p.pid)
-                raise GameStarted("rollout")
-    finally:
-        for p, fh in procs:
-            p.wait()
-            fh.close()
-    bad = [p.returncode for p, _ in procs if p.returncode]
+        cmds.append([sys.executable, "-u", "-m", "conductor.net_director", "rollout", rnd["parent"]["path"], "--out", d,
+                     "--missions", mf, "--strict", "--worker", f"w{j}", "--seed", str(k)])
+        logs.append(os.path.join(d, f"rollout_w{j}.log"))
+    log(st, k, "rollout", "WORKERS", n=len(cmds), minutes=",".join(str(round(sum(x[3] - x[2] for x in p) / 60)) for p in parts if p))
+    bad = [c for c in call_many(cmds, clean_env(), logs) if c]
     if bad or not _rollout_ok(st, k, rnd):
         raise RuntimeError(f"rollout: exit codes {bad}; complete: {_rollout_ok(st, k, rnd)} (see {d}/rollout_w*.log)")
 
@@ -369,7 +422,8 @@ def net_path(st: dict, k: int) -> str:
 
 def phase_train(st: dict, k: int, rnd: dict) -> None:
     rd = rdir(st["pass"], k)
-    cmd = [sys.executable, "-u", "-m", "conductor.nn.conductor_net", "run", "all", "5", str(STEPS), str(COPIES), "2.0", "-", "1", "live"]
+    cmd = [sys.executable, "-u", "-m", "conductor.nn.conductor_net", "run", "all", "5", str(int(rnd.get("steps") or STEPS)), str(COPIES),
+           "2.0", "-", "1", "live"]
     rc = call(cmd, clean_env(train_env(st, k, rnd)), os.path.join(rd, "train.log"))
     if rc == EXIT_TEACHER:
         raise Stop(EXIT_TEACHER, "teacher exam failed")
@@ -380,14 +434,21 @@ def phase_train(st: dict, k: int, rnd: dict) -> None:
         raise RuntimeError("train: no night_best.pt in the round folder")
     shutil.copyfile(nb, net_path(st, k))
     rnd["net"] = {"path": net_path(st, k), "sha1": sha1(net_path(st, k))}
+    ck = os.path.join(rd, "train_ckpt.pt")                     # the round's net is there: nothing to go on from any more
+    if os.path.exists(ck):
+        os.remove(ck)
 
 
 def phase_fit(st: dict, k: int, rnd: dict) -> None:
     rd = rdir(st["pass"], k)
     rc = call([sys.executable, "-m", "conductor.nn.teacher_target", "fit", os.path.join(rd, "report.json")],
               clean_env(rnd["flags"]), os.path.join(rd, "fit.log"))
+    rnd["fits its teachers"] = rc == 0
     if rc == EXIT_FIT:
-        raise Stop(EXIT_FIT, "net fit failed")
+        # 2026-12-21 review: written down, no longer a stop. It ended passes 22, 23 and 24 after round 1, so no second round ever
+        # ran - and pass 22's net, which failed it on 9 rows, was the biggest gain so far. The scoreboard decides (phase_decide).
+        log(st, k, "fit", "NOTE", why="the net does not fit its teachers on every row (see fit.log); the scoreboard decides")
+        return
     if rc:
         raise RuntimeError(f"fit: exit {rc}")
 
@@ -410,21 +471,40 @@ def board_of(model: str) -> str:
     return SB.board_path(model)
 
 
+def _board_current(p: str) -> bool:
+    """The board counts G4 by today's rule (an older one is counted again from its renders; nothing is rendered twice)."""
+    from . import scoreboard as SB
+    try:
+        b = json.load(open(p, encoding="utf-8"))
+        return b.get("g4 rule", 1) == SB.G4_RULE and b.get("epoch", 1) == SB.RENDER_EPOCH    # (another epoch: played again)
+    except (OSError, ValueError):
+        return False
+
+
 def scoreboard(st: dict, model: str, logfile: str) -> None:
-    if os.path.exists(board_of(model)):
+    if _board_current(board_of(model)):
         return
+    n = replay_workers(9)
+    if n > 1:                                                  # the nine test missions side by side; `run` below then only counts
+        cmds = [[sys.executable, "-u", "-m", "conductor.nn.scoreboard", "render", model, "--only", "held", "--part", f"{i}/{n}"]
+                for i in range(n)]
+        codes = call_many(cmds, clean_env(), [f"{os.path.splitext(logfile)[0]}_p{i}.log" for i in range(n)])
+        if EXIT_GAME in codes:
+            raise GameStarted("scoreboard")
+        if any(codes):                                         # (what is missing is played by `run`, one after the other)
+            log(st, len(st["rounds"]), "scoreboard", "NOTE", why=f"exit codes {codes} side by side; the rest one by one")
     rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "run", model, "--only", "held"], clean_env(), logfile)
     if rc == EXIT_GAME:
         raise GameStarted("scoreboard")
-    if rc or not os.path.exists(board_of(model)):
+    if rc or not _board_current(board_of(model)):
         raise RuntimeError(f"scoreboard {os.path.basename(model)}: exit {rc} (see {logfile})")
 
 
 def compare_rows(a: str, b: str, logfile: str) -> dict:
     from . import scoreboard as SB
     ta, tb = SB.tag_of(a), SB.tag_of(b)
-    p = os.path.join(SB.root(), f"compare_{ta}_vs_{tb}.json")
-    if not os.path.exists(p):
+    p = os.path.join(SB.root(), f"compare_{ta}_vs_{tb}{SB.SFX}.json")
+    if not os.path.exists(p) or os.path.getmtime(p) < max(os.path.getmtime(board_of(x)) for x in (a, b)):   # (a board counted again)
         rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "compare", a, b], clean_env(), logfile)
         if rc == EXIT_GAME:
             raise GameStarted("compare")
@@ -445,7 +525,7 @@ def phase_decide(st: dict, k: int, rnd: dict) -> None:
     cmp = compare_rows(ref["path"], rnd["net"]["path"], os.path.join(rdir(st["pass"], k), "scoreboard.log"))
     v = verdict(cmp["pairs"])
     rnd["verdict"] = dict(v, against=os.path.basename(ref["path"]))
-    after_round(st, k, v["verdict"], rnd["net"])
+    after_round(st, k, v["verdict"], rnd["net"], bool(v["not a parent"]))
     log(st, k, "decide", "ROUND", verdict=v["verdict"], better=",".join(v["better on"]) or "-",
         worse=",".join(v["worse on"]) or "-", best=f"r{st['best']}" if st.get("best") else "parent", flat_run=st["flat_run"],
         next="stop" if st["status"] == "finished" else f"r{k + 1}")
@@ -493,7 +573,9 @@ def _lock(st: dict):
     return lp
 
 
-def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until: str | None = None, workers: int | None = None) -> int:
+def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until: str | None = None, workers: int | None = None,
+        steps: int | None = None) -> int:
+    """steps (2026-12-20, --steps): training steps of the rounds this call starts (default STEPS); kept in the round."""
     st = load_state(pass_)
     if st["status"] in ("finished", "teacher exam failed", "net fit failed"):
         print(f"rounds: {pass_} is {st['status']}" + (f" ({st.get('why')})" if st.get("why") else ""))
@@ -507,8 +589,7 @@ def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until
         if dl <= now:
             dl += datetime.timedelta(days=1)
     if workers is None:
-        from .gpu import free_mb
-        workers = 2 if (free_mb() or 0) >= 9000 else 1
+        workers = None                                         # as many as fit when the playing starts (replay_workers)
     lp = _lock(st)
     done_tonight = 0
     try:
@@ -518,7 +599,7 @@ def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until
                 if k > max_rounds:
                     st["status"], st["why"] = "finished", f"{max_rounds} rounds"
                     break
-                st["rounds"].append(_new_round(st, k))
+                st["rounds"].append(dict(_new_round(st, k), steps=int(steps or STEPS)))
                 save_state(st)
             rnd = st["rounds"][-1]
             k = rnd["k"]
@@ -541,7 +622,7 @@ def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until
                 rnd["phases"][ph] = {"status": "running", "t0": datetime.datetime.now().isoformat(timespec="seconds")}
                 save_state(st)
                 log(st, k, ph, "START", parent=os.path.basename(rnd["parent"]["path"]), song_seed=rnd["song_seed"])
-                {"rollout": lambda: phase_rollout(st, k, rnd, workers), "train": lambda: phase_train(st, k, rnd),
+                {"rollout": lambda: phase_rollout(st, k, rnd, workers or replay_workers()), "train": lambda: phase_train(st, k, rnd),
                  "fit": lambda: phase_fit(st, k, rnd), "sidecar": lambda: phase_sidecar(st, k, rnd),
                  "scoreboard": lambda: phase_scoreboard(st, k, rnd), "decide": lambda: phase_decide(st, k, rnd)}[ph]()
                 rnd["phases"][ph].update(status="done", secs=round(time.time() - t0))
@@ -568,6 +649,20 @@ def run(pass_: str, rounds_tonight: int = 2, max_rounds: int = MAX_ROUNDS, until
     finally:
         if os.path.exists(lp):
             os.remove(lp)
+
+
+def retry(pass_: str) -> int:
+    """After a fix: a pass that stopped on a failed teacher exam may run again. What is done stays done (missions played,
+    moves rendered, training steps up to the last checkpoint); `run` goes on from there."""
+    st = load_state(pass_)
+    if st["status"] == "finished":
+        print(f"rounds: {pass_} is finished")
+        return 0
+    was, st["status"] = st["status"], "retry"
+    st.pop("why", None)
+    save_state(st)
+    log(st, len(st["rounds"]), "-", "RETRY", was=repr(was))
+    return 0
 
 
 def _mark(st: dict, phase_status: str, status: str) -> None:
@@ -606,6 +701,25 @@ def preflight(pass_: str) -> int:
         except ValueError:
             wm_ = 0.0
         chk("major/medium moments weighted up (W_MOMENTS > 1)", wm_ > 1.0, str(flags.get(P + "W_MOMENTS")))
+    from . import preflight as PF_
+    if any(flags.get(n_) == "1" for n_ in PF_.PASS24):       # 2026-12-20 pass 24: its switches all on, hub kept, oversampling > 1
+        b24_ = PF_.pass24(flags, need=True)
+        chk("pass 24 switches on (ahead, ahead moves, crowd no-jump, hub; AHEAD_WEIGHT > 1; SKIP_HUB=0; teacher max set)",
+            not b24_, "; ".join(b24_))
+        rc24_ = subprocess.run([sys.executable, "-c", "from conductor.nn import feedback as FB, ahead as AH; import sys; "
+                                "sys.exit(0 if (FB.AHEAD and FB.NOJUMP and FB.HUB and AH.ON and 'in the hub' in FB.C) else 1)"],
+                               cwd=HERE, env=clean_env(flags), capture_output=True, text=True)
+        chk("pass 24 module switches read as on (feedback, ahead moves, hub inputs)", rc24_.returncode == 0, rc24_.stderr.strip()[-200:])
+    if any(flags.get(n_) == "1" for n_ in PF_.PASS25):       # 2026-12-21 pass 25
+        b25_ = PF_.pass25(flags, need=True)
+        chk("pass 25 switches on (short loops, hub moves, loop teachers; pass 24's too; teacher max set)", not b25_, "; ".join(b25_))
+        rc25_ = subprocess.run([sys.executable, "-c", "from conductor.nn import feedback as FB, ahead as AH, loops as LP; import sys; "
+                                "sys.exit(0 if (FB.LOOP and LP.ON and LP.HUB_MOVES and AH.N_MOVES == 4 and 'fits on for' in FB.C) else 1)"],
+                               cwd=HERE, env=clean_env(flags), capture_output=True, text=True)
+        chk("pass 25 module switches read as on (loops, hub moves, teachers, inputs)", rc25_.returncode == 0, rc25_.stderr.strip()[-200:])
+    if flags.get(P + "FB_GUESS_CHECK") == "1":                # 2026-12-21: a stale guess_check.json trains without any guess, silently
+        gc_ = PF_.guess_problem()
+        chk("the marker's guesses are measured on today's marks (guess_check.json)", gc_ is None, gc_ or "")
     probe = ("from conductor.nn import mark_reward as MR, conductor_net as CN, state_in as SI; import sys; "
              "sys.exit(0 if (MR.ON and MR.ROUGH_ON and MR.COMEBACK and CN.ROUNDS and SI.ON and not SI.BAD) else 1)")
     rc = subprocess.run([sys.executable, "-c", probe], cwd=HERE, env=clean_env(dict(flags, CONDUCTOR_ROUNDS="1")),
@@ -774,7 +888,9 @@ def main(a: list) -> int:
         return preflight(a[1])
     if cmd == "run":
         return run(a[1], int(opt("--rounds-tonight", 2)), int(opt("--max-rounds", MAX_ROUNDS)), opt("--until"),
-                   int(opt("--workers")) if opt("--workers") else None)
+                   int(opt("--workers")) if opt("--workers") else None, int(opt("--steps")) if opt("--steps") else None)
+    if cmd == "retry":
+        return retry(a[1])
     if cmd == "status":
         return status(a[1])
     if cmd == "report":

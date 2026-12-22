@@ -68,7 +68,7 @@ BOSS = os.environ.get("CONDUCTOR_BOSS", "0") == "1"
 
 def is_lead(style: str) -> bool:
     """A layered blend (recipe or generated plan): L bars over the old music, whatever join it stands in for."""
-    return style.startswith(("gen4_", "gen8_", "rhyfirst", "drumbridge", "basscarry"))
+    return style.startswith(("gen4_", "gen8_", "rhyfirst", "drumbridge", "basscarry", "gen1_", "gen2_"))   # gen1 / gen2: nn/loops.py
 
 
 def handover(rng, L: int) -> str:
@@ -271,7 +271,8 @@ def song_struct(tr) -> dict:
             "sec": secs, "db": np.array(tr.downbeats or tr.beats[::4], np.float32),
             "beats": np.array(tr.beats, np.float32), "len": float(tr.duration),
             "mean_e": float(tr.mean_energy), "title": tr.title,
-            "hooks": [(float(h["t"]), float(h.get("len") or 4.0)) for h in hk], "build_into": bi}
+            "hooks": [(float(h["t"]), float(h.get("len") or 4.0)) for h in hk], "build_into": bi,
+            "en": np.asarray(tr.energy, np.float32)}              # per second: nn/heard.py tells calm lead-ins from intense ones
 
 
 def _beat(st, t: float) -> float:
@@ -483,8 +484,11 @@ def join(cur: dict, ka: str, kb: str, t_in: float, tj: float, style: str, entry:
         if b0 is None:
             return None
         m = _bars_len(sb, b0, L)
-        if SEAMLESS and not _lock(ka, pA(tj), kb, b0, m):       # 2026-12-12 user: "AI blends completely off beat"
-            style = handover(rng, L)
+        if (SEAMLESS or L < 4) and not _lock(ka, pA(tj), kb, b0, m):       # 2026-12-12 user: "AI blends completely off beat"
+            if L < 4:                                            # 1-2 bars: no room to hand over, so not on offer
+                return None
+            from . import heard as HD_
+            style = (HD_.beat_swap(rng, sa, pA(tj), _speed(sa, pA(tj), sb, b0, same), sb, b0, L) if HD_.ON else None) or handover(rng, L)
         land = tj + m
         drop = UP.get(role_at(sb, t_in), 2) >= 2 and role_at(sb, t_in - 1.0) in ("build", "bridge")
         plan = routes.layer_plan(style, drop)

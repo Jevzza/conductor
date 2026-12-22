@@ -67,7 +67,8 @@ TOL = None
 def signature() -> dict:
     h = hashlib.sha1()
     for p in sorted(glob.glob(os.path.join(HERE, "review", "marks", "*.json"))):
-        h.update(open(p, "rb").read())
+        if not p.endswith((".audition.json", ".verdicts.json")):   # (marks.py _SIDE: side files hold no marks)
+            h.update(open(p, "rb").read())
     mk = os.path.join(HERE, "models", "marker.pt")
     return {"marks_sha1": h.hexdigest()[:16], "marker_mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(mk)))
             if os.path.exists(mk) else None}
@@ -227,8 +228,8 @@ def weights_for_training(path: str | None = None) -> dict:
     except Exception as ex:
         print(f"[guess_check] WARNING: no usable {p} ({ex!r}): guesses are OFF", file=sys.stderr, flush=True)
         return {}
-    if d.get("signature", {}).get("marks_sha1") != signature()["marks_sha1"]:
-        print("[guess_check] WARNING: guess_check.json is stale (the marks changed since): guesses are OFF; rerun guess_check",
+    if d.get("signature", {}) != signature():                 # the marks, or the marker itself, changed
+        print("[guess_check] WARNING: guess_check.json is stale (the marks or the marker changed since): guesses are OFF; rerun guess_check",
               file=sys.stderr, flush=True)
         return {}
     return {k: v["weight"] for k, v in d["kinds"].items() if v.get("weight", 0) > 0}

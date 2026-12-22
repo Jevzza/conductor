@@ -1,6 +1,11 @@
 {
  "game": "darktide",
  "protocol": 1,
+ "horde": {
+  "_note": "what a horde looks like in the enemy count: near+ within 20 m, up by rise+ within within_s; over = it can come again. sounds: parts of the names of the game's own horde warning, an optional hint",
+  "near": 20, "rise": 16, "within_s": 6.0, "over": 8,
+  "sounds": ["play_signal_horde", "play_minion_horde_poxwalker_ambush"]
+ },
  "_comment": "Maps Darktide's Wwise music states to game-agnostic musical intent. This file plus the Lua bridge are the only Darktide-specific parts of Conductor.",
  "scenes": [
   {

@@ -56,7 +56,7 @@ ENV_DT = 0.1                                         # envelope resolution kept 
 ROLES = ("explore", "bridge", "build", "skirmish", "horde", "peak")
 ROLE_WORD = {"explore": "CALM", "bridge": "BRIDGE", "build": "BUILD", "skirmish": "FIGHT", "horde": "HORDE", "peak": "PEAK"}
 GROUPS = {"crowd": "big", "back": "big", "boss": "big", "grabbed": "hurt", "down": "hurt", "dead": "hurt", "thrown": "blast",
-          "special new": "blast", "elites": "elites", "coming": "coming", "cleared": "cleared"}
+          "special new": "blast", "elites": "elites", "coming": "coming", "cleared": "cleared", "horde": "big", "beaten": "cleared"}
 GROUP_I = {g: i for i, g in enumerate(("big", "hurt", "blast", "elites", "coming", "cleared", "small"))}
 FORE = (("horde", ("horde 5s", "horde 10s")), ("boss", ("boss 10s", "boss 10s")), ("special", ("special 5s", "special 10s")),
         ("caught", ("caught 5s", "caught 10s")), ("clears", ("clears 5s", "clears 5s")), ("arrival", ("arrival 5s", "arrival 10s")))

@@ -160,7 +160,7 @@ def _plan(folder: str) -> list[dict]:
     """The folder's songs with something missing, what that is, and why nothing can be made for some ("why")."""
     from ..analysis import cache_key
     from ..library import scan
-    from . import conductor_net as CN, gpu_routes as GR, song_events as SE
+    from . import conductor_net as CN, gpu_routes as GR, heard as HD, song_events as SE    # HD: songs prepared before 2026-12-21
     S, P, E = _load(GR.STRUCT), _load(CN.PROFILES), _load(SE.OUT)
     jobs, seen = [], set()
     for p in scan(folder):
@@ -171,7 +171,7 @@ def _plan(folder: str) -> list[dict]:
         tag = grid_tag(k)
         j = {"key": k, "path": p, "title": os.path.splitext(os.path.basename(p))[0], "why": None, "new": k not in S,
              "mel": not _has_mel(k), "prof": k not in P, "events": k not in E,
-             "struct": k not in S or (tag is not None and S[k].get("grid") != tag)}
+             "struct": k not in S or (tag is not None and S[k].get("grid") != tag) or HD._energy(k, S[k]) is None}
         if not (j["mel"] or j["prof"] or j["struct"] or j["events"]):
             continue
         try:
