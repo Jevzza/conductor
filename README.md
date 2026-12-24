@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-light.png">
+    <img src="docs/images/logo-dark.png" alt="Conductor logo: a gothic cathedral organ" width="420">
+  </picture>
+</p>
+
 # Conductor
 
 **An adaptive soundtrack built from your own music.** Conductor plays your playlists in *Warhammer 40,000: Darktide* and steers them with the game. It stays calm while you explore and builds into fights, hordes and bosses, joining songs the way a DJ would: on the beat, layer by layer, so one song's drums carry the next song's melody in.
