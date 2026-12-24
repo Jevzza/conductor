@@ -9,7 +9,7 @@ mood, intensity, section - far richer than the judge's six loudness/band numbers
 If it helps, a small student of our own learns to predict MERT's description from the stem spectrograms the GPU
 renderer makes, so self-play keeps its speed and the shipped judge needs no MERT.
 
-  python -m conductor.nn.mert embed | test
+  python -m conductor.nn.mert embed | test          (needs: pip install "transformers>=5.25.0"; not part of the release)
 """
 from __future__ import annotations
 
