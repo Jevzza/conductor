@@ -175,3 +175,27 @@ def test_sung_window_refused_in_training_and_live(tmp_path, monkeypatch):
     m2 = dict(m, runs=[])                                   # no blend: a sung piece is still offered, as before
     monkeypatch.setattr(vocals, "insert_sung", lambda tr, t, L: True)
     assert any(not c[0].endswith("stays)") for c in TI.moves(m2, random.Random(1)) if c[6] == "insert")
+
+
+def test_a_hit_is_no_louder_than_the_music_under_it():
+    """2026-12-23 user: 'when it layers over a blend, the volume increases quite substantially'."""
+    import threading
+    import numpy as np
+    from conductor.players import LocalPlayer
+    p = LocalPlayer(stream=False, log=False)
+    n, SR = 2048, p.SR
+    rng = np.random.default_rng(1)
+    loud = rng.normal(0, 0.5, (SR, 2)).astype(np.float32)
+    loud = np.concatenate([loud, np.repeat(loud, 5, 0) * 0.05])        # it rings on for 5 s: the strike counts, not the tail
+    for level in (0.05, 0.2):
+        p._music_ms, p._frames, p._accents = None, 0, []
+        music = lambda: rng.normal(0, level, (n, 2)).astype(np.float32)
+        for _ in range(60):
+            p._mix_accents(n, music()); p._frames += n
+        # the file itself is quiet, the pieces it is mixed from are not: those are what is heard
+        p._accents = [[loud * 0.1, p._frames, False, 1 << 62, (loud, loud, loud), p._shot_level(loud), None]]
+        top = 0.0
+        for _ in range(20):
+            m = music(); p._mix_accents(n, m); p._frames += n
+            top = max(top, float(np.sqrt(np.mean(m ** 2))))
+        assert 0.3 < 20 * np.log10(top / level) < 1.6

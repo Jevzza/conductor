@@ -7,6 +7,7 @@ There's also a **standalone mode** that needs no game. You get a web page with C
 Needs a graphics card with 8 GB or more (NVIDIA, or AMD on Linux). Without one, the net plays on the processor if it is fast enough; otherwise Conductor stays off and the game's own music plays.
 
 - **Players:** grab the zip from [Releases](../../releases) and follow **[INSTALL.md](INSTALL.md)**. It's a drop-in mod folder with everything inside.
+- **Playlists:** mix the intensities: a few calm songs, plenty with build-ups and drops, and some that stay intense. [More on that](INSTALL.md#adding-music).
 - **Developers:** read on.
 
 ---

@@ -36,6 +36,12 @@ LAYERS = ("hit", "big hit", "fill", "riser", "hook", "stinger")   # stinger: the
 INSERTS = tuple((tag, L) for tag in ("hot", "build", "breakdown") for L in (1, 2))
 N_MOVES = len(LAYERS) + len(INSERTS)
 NOW_S = 3.0                       # a moment this recent is "now"
+# 2026-12-22 (audit): the list named the next bar from 0.15 s on, the player (reflex.play_net) needs 0.6 s for an insert or a hook
+# and 0.18 s for a hit, so those landed a bar later than the net was told (5 % of all moments missed by it), and a hook over a
+# running blend was on offer and refused. CONDUCTOR_LEAD_TIMES=1: the player's own times. It changes the list, so the game's too:
+# in the net's switch file. Off (the default): as before.
+LEAD_TIMES = os.environ.get("CONDUCTOR_LEAD_TIMES", "0") == "1"
+LEAD_HIT, LEAD_CUT, LEAD_FILL, FILL_MORE = 0.18, 0.6, 0.1, 2.5         # reflex: LEAD; _next(c, "bar", 0.6); the fill's own test
 VERSION = 3                                # 2: specials / elites only within 15 m (reflex.CLOSE); every moment kept
 #                                            3: the recordings' rounded clocks repaired (moments._declock); + "felled"
 
@@ -196,10 +202,12 @@ def moves(m, rng) -> list:
     db, beats = np.asarray(st["db"], np.float64), np.asarray(st["beats"], np.float64)
     bar = float(np.median(np.diff(db)))
     x_of = lambda s: DEC + (s - p) / rate                       # song time -> clip time
-    nb = beats[beats >= p + 0.15 * rate]
+    nb = beats[beats >= p + (LEAD_HIT if LEAD_TIMES else 0.15) * rate]
     xb = x_of(float(nb[0])) if len(nb) and x_of(float(nb[0])) - DEC <= 2.0 else None
-    nd = db[db >= p + 0.15 * rate]
-    xd = x_of(float(nd[0])) if len(nd) and x_of(float(nd[0])) - DEC <= 5.0 else None
+    bar_at = lambda lead: next((x_of(float(d)) for d in db[db >= p + lead * rate][:1] if x_of(float(d)) - DEC <= 5.0), None)
+    xd = bar_at(LEAD_HIT if LEAD_TIMES else 0.15)
+    xc = bar_at(LEAD_CUT) if LEAD_TIMES else xd                 # a piece cut from the song: a hook, an insert
+    in_blend = LEAD_TIMES and any(r[0] == "blend" and r[2] > DEC for r in m.get("runs") or ())   # running, or waiting for its bar
     pc = pieces(key)
     from . import state_in as SI
     over_blend = SI.insert_over_blend(m, DEC)       # off (the default): nothing below differs from before
@@ -232,7 +240,18 @@ def moves(m, rng) -> list:
                                              "gains": {"top": _flat(0.0), "drums": _flat(1.4), "bass": _flat(1.4)}}))
     else:
         out.append(stay("layer big hit", "layer"))
-    if "fill" in pc and xd is not None and xd - DEC >= pc["fill"][1] - 0.05:   # the song's own drums make room for it
+    fb = db[db >= p + LEAD_FILL * rate][:2]
+    if LEAD_TIMES:                                               # the player: over the next whole bar, into the bar line after it
+        if "fill" in pc and len(fb) == 2 and not in_blend and x_of(float(fb[1])) - DEC <= pc["fill"][1] + FILL_MORE:
+            (t, L), x1 = pc["fill"], x_of(float(fb[1]))
+            L = min(L, x1 - DEC)
+            x0 = max(DEC, x_of(float(fb[0])))
+            g = {"drums": [(x0 - 0.02, 1.0), (x0, 0.0), (x1 - 0.01, 0.0), (x1, 1.0)]}
+            out.append(lay("layer fill", x1 - L, {"key": key, "t0": x1 - L, "t1": x1, "at": t + pc["fill"][1] - L, "fade_in": 0.02, "fade_out": 0.03,
+                                                  "gains": {"top": _flat(0.0), "bass": _flat(0.0)}}, g, land=x1))
+        else:
+            out.append(stay("layer fill", "layer"))
+    elif "fill" in pc and xd is not None and xd - DEC >= pc["fill"][1] - 0.05:   # the song's own drums make room for it
         t, L = pc["fill"]
         g = {"drums": [(xd - L - 0.05, 1.0), (xd - L, 0.0), (xd - 0.01, 0.0), (xd, 1.0)]}
         out.append(lay("layer fill", xd - L, {"key": key, "t0": xd - L, "t1": xd, "at": t, "fade_in": 0.02, "fade_out": 0.03,
@@ -249,7 +268,9 @@ def moves(m, rng) -> list:
     else:
         out.append(stay("layer riser", "layer"))
     hk = [h for h in st.get("hooks") or [] if abs(h[0] - p) >= 8.0]
-    if hk and xd is not None:                                   # its hook over the next 1-2 bars, the melody pulled back
+    xd_ = xd
+    xd = xc                                                      # (from here on: the pieces cut from the song)
+    if hk and xd is not None and not in_blend:                  # its hook over the next 1-2 bars, the melody pulled back
         h = hk[rng.randrange(len(hk))]
         L = min(float(h[1]), 2 * bar)
         g = {"top": [(xd - 0.3, 1.0), (xd, 0.3), (xd + L, 0.3), (xd + L + 0.4, 1.0)]}
@@ -262,6 +283,7 @@ def moves(m, rng) -> list:
     sb = stingers(key)
     want = "died" if any(x[1] == "dead" for x in (m.get("mo") or [])) else "downed"
     s = sb.get(want) or sb.get("died" if want == "downed" else "downed")
+    xd = xd_
     if s and xd is not None:
         L = float(s.get("len", 3.0))
         g = {k: [(xd - 0.05, 1.0), (xd, 0.9), (xd + L, 0.9), (xd + L + 0.9, 1.0)] for k in ("drums", "bass", "top")}
@@ -274,6 +296,7 @@ def moves(m, rng) -> list:
                "build": next((float(s[0]) for s in sorted(st["sec"], key=lambda s: rng.random())
                               if s[2] == "build" and abs(s[0] - p) >= 6 and s[1] - s[0] >= 4), None),
                "breakdown": GR.landing(key, rng, up=False)}
+    xd = xc
     for tag, L in INSERTS:
         t_in = targets.get(tag)
         if t_in is None or xd is None or abs(t_in - p) < 6.0:

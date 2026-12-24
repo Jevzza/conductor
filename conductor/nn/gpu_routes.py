@@ -66,8 +66,19 @@ JOIN_LABELS = tuple(JOIN_SET)
 BOSS = os.environ.get("CONDUCTOR_BOSS", "0") == "1"
 
 
+# 2026-12-23 user, on two quick jumps inside a song: "one bar where it just might be the drum ... hitting the toms, to bridge into a
+# section really quickly". CONDUCTOR_FILL_JOIN=1 (live too: in the switch file): the loop slots and the in-song riser build are a
+# one-bar drum fill when an intense part goes to an intense one (ahead.fill_join).
+FILL_JOIN = os.environ.get("CONDUCTOR_FILL_JOIN", "0") == "1"
+# 2026-12-23 user, on an intense song going to an intense song through one bar: "it'd be nice to have more of an introduction to the
+# song so that you know it's coming" (and on the drop). CONDUCTOR_SONG_INTRO=1 (live too): no lead-in of under 4 bars to another song.
+SONG_INTRO = os.environ.get("CONDUCTOR_SONG_INTRO", "0") == "1"
+
+
 def is_lead(style: str) -> bool:
     """A layered blend (recipe or generated plan): L bars over the old music, whatever join it stands in for."""
+    if FILL_JOIN and style == "fill1":                    # the player builds it as the lead-in it is, in any slot
+        return True
     return style.startswith(("gen4_", "gen8_", "rhyfirst", "drumbridge", "basscarry", "gen1_", "gen2_"))   # gen1 / gen2: nn/loops.py
 
 
@@ -384,6 +395,8 @@ def join(cur: dict, ka: str, kb: str, t_in: float, tj: float, style: str, entry:
         beat_ = _beat(sb, t_in)
         opts = [s for s in ("strip4", "strip2") if callout(kb, "riser", 4 * int(s[-1]) * beat_)]
         opts += ["fill1"] if callout(kb, "fill", 4 * beat_) else []
+        if SONG_INTRO and not same:
+            opts = ["strip4"]
         style = rng.choice(opts or ["strip4"])                    # neither: strip4 rises on the song's own lead-up
     if style == "layer*":                                         # as the live director: its recipes or a generated plan
         if rng.random() < 0.4:
@@ -448,8 +461,9 @@ def join(cur: dict, ka: str, kb: str, t_in: float, tj: float, style: str, entry:
         if b0 is None:
             return None
         m = _bars_len(sb, b0, L)
-        if SEAMLESS and (style == "fill1" or callout(kb, "riser", m) is None) and not _lock(ka, pA(tj), kb, b0, m):
-            return None                                          # its own beat would play over one it doesn't sit on
+        own_fill = FILL_JOIN and same and style == "fill1" and callout(kb, "fill", m) is not None
+        if SEAMLESS and not own_fill and (style == "fill1" or callout(kb, "riser", m) is None) and not _lock(ka, pA(tj), kb, b0, m):
+            return None                                          # its own beat would play over one it doesn't sit on (a fill alone: no)
         land = tj + m
         sp = _speed(sa, pA(tj), sb, b0, same)
         xs_ = np.linspace(0, 1, 9)

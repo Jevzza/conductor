@@ -308,7 +308,7 @@ class LocalPlayer(Player):
                 print("action log unavailable:", e, flush=True)
         self._lock = threading.RLock()     # RLock: logged setters may be called while the lock is already held
         self._volume = volume
-        self._act("init", volume=volume, sr=self.SR, cache_size=cache_size, stem_level=1)
+        self._act("init", volume=volume, sr=self.SR, cache_size=cache_size, stem_level=1, acc_level=1)
         self._decks: list[_Deck] = []
         self._current: _Deck | None = None
         self._rest_release = None
@@ -545,6 +545,9 @@ class LocalPlayer(Player):
                 if bar:                                        # 2026-12-13 user: big hits land on the bar line
                     nb = next((x for x in cur.track.downbeats or [] if cur.pos / self.SR + 0.18 <= x < cur.pos / self.SR + 8), nb)
                 wait = max(0, int((nb - cur.pos / self.SR) * self.SR))
+            if not getattr(self, "_acc_fixed", False) and getattr(self, "_music_ms", None):
+                lv = self._shot_level(data) * gain
+                gain *= min(1.0, max(self.ACC_FLOOR, float(np.sqrt(self._music_ms))) / lv) if lv > 0 else 1.0
             self._oneshots = getattr(self, "_oneshots", []) + [[data * gain, -wait]]
             self._duck = getattr(self, "_duck", 1.0)
             self._duck_target, self._duck_frames_left = duck, len(data) + wait
@@ -598,6 +601,8 @@ class LocalPlayer(Player):
                 return None
             return tuple(self._part(f"{b}_{x}.wav") for x in "frd")
         loaded = [(self._part(p), int(f), int(skip * self.SR), float(g), piece(p)) for p, f, skip, g in shots]
+        levels = [None if getattr(self, "_acc_fixed", False) else self._shot_level((pc[0] if pc else d)[sk:], os.path.basename(os.path.dirname(s[0])) == "net")
+                  for (d, _, sk, _, pc), s in zip(loaded, shots)]
         cur = self._current
         dr = self._drums_for(cur.track) if cur is not None and any(min(v[2], 1 - v[5]) < 1 for _, v, _ in pts) else None
         with self._lock:
@@ -609,8 +614,8 @@ class LocalPlayer(Player):
                 at = max(self._frames, min([f for _, f, _, _, _ in loaded] + [int(f) for f, _, _ in pts] + [1 << 62]))
                 for a in acc:
                     a[3] = min(a[3], at)
-            acc += [[d[sk:] * g, f, sk > 0, 1 << 62] + ([tuple(x[sk:] * g for x in pc)] if pc is not None else [])
-                    for d, f, sk, g, pc in loaded]
+            acc += [[d[sk:] * g, f, sk > 0, 1 << 62, tuple(x[sk:] * g for x in pc) if pc is not None else None,
+                     lv * g if lv is not None else None, None] for (d, f, sk, g, pc), lv in zip(loaded, levels)]
             if pts:
                 self._lane_pts = sorted((int(f), tuple(v), float(s)) for f, v, s in pts)
 
@@ -643,8 +648,35 @@ class LocalPlayer(Player):
             self._lane_st = None
         return out
 
+    # 2026-12-23 user: "when it layers over a blend, the volume increases quite substantially". Hits were cut at a fixed
+    # loudness (5 dB over a song's loud parts) whatever played under them: 71 of 207 raised the output by more than 4 dB. A
+    # piece laid on top (a stinger too) is now at most this loud against the music it lands on (dB; a hit / an insert or a hook), never raised.
+    ACC_OVER_DB, ACC_LONG_DB, ACC_FLOOR = -6.0, 0.0, 0.03
+
+    def _shot_level(self, d: np.ndarray, long_: bool = False) -> float:
+        """How loud a piece is (RMS): the loudest 0.4 s of a hit, however long it rings; of an insert or a hook (long_),
+        what most of it reaches."""
+        w = int(0.4 * self.SR)
+        n = max(1, len(d) // w)
+        r = [float(np.sqrt(np.mean(np.square(d[i * w:(i + 1) * w])))) for i in range(n) if len(d[i * w:(i + 1) * w])]
+        if not r:
+            return 0.0
+        return (float(np.percentile(r, 75)) if long_ else max(r)) / 10 ** ((self.ACC_LONG_DB if long_ else self.ACC_OVER_DB) / 20)
+
+    def _music_level(self, frames: int, mix: np.ndarray, sounding: bool) -> float:
+        """The music's own RMS over the last ~3 s (it holds while a piece sounds on top), or this block's if that is louder."""
+        now = float(np.mean(np.square(mix))) if frames else 0.0
+        old = getattr(self, "_music_ms", None)
+        if old is None:
+            self._music_ms = now
+        elif not sounding:
+            self._music_ms = old + (now - old) * min(1.0, frames / (3.0 * self.SR))
+        return max(self.ACC_FLOOR, float(np.sqrt(max(self._music_ms, now))))
+
     def _mix_accents(self, frames: int, mix: np.ndarray) -> None:
         acc = getattr(self, "_accents", None)
+        music = self._music_level(frames, mix, any(a[1] < self._frames + frames for a in acc or ())
+                                  or bool(getattr(self, "_oneshots", None)))
         if not acc:
             return
         t0, fade, keep = self._frames, int(0.06 * self.SR), []
@@ -654,7 +686,7 @@ class LocalPlayer(Player):
             lo, hi = max(t0, at), min(t0 + frames, at + len(d), end + fade)
             if hi > lo:
                 x = d[lo - at:hi - at]
-                if len(a) > 4:                           # a crash in pieces: the song's own levels right now
+                if a[4] is not None:                     # a crash in pieces: the song's own levels right now
                     if lv is None:
                         c = self._current
                         on = c is not None and not c.built and c.rhythm is not None
@@ -668,6 +700,10 @@ class LocalPlayer(Player):
                     x = x * np.minimum(1.0, np.arange(lo - at, hi - at) / fade, dtype=np.float32)[:, None]
                 if hi > end:
                     x = x * np.clip(1.0 - (np.arange(lo, hi) - end) / fade, 0, 1).astype(np.float32)[:, None]
+                if a[5] is not None:                     # its level: set once, as it starts
+                    if a[6] is None:
+                        a[6] = min(1.0, music / a[5]) if a[5] > 0 else 1.0
+                    x = x * np.float32(a[6])
                 mix[lo - t0:hi - t0] += x
             if t0 + frames < min(at + len(d), end + fade):
                 keep.append(a)
@@ -878,6 +914,29 @@ class LocalPlayer(Player):
         stem *= routes._GAIN.get(path, 1.0)
         return stem
 
+    def _shared_stem(self, track, kind: str):
+        """The blend builder's own copy (routes._stem, same file and gain): the player kept a second one of each,
+        ~0.2 GB a song (2026-12-22). Never written to."""
+        from . import routes
+        if not getattr(self, "_raw_stems", False):
+            return routes._stem(track, kind)
+        import os
+        import soundfile as sf
+        from .analysis import cache_key
+        p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
+                         cache_key(track.path) + f"_{kind}.flac")
+        return self._stem_level(track.path, sf.read(p, dtype="float32", always_2d=True)[0]) if os.path.exists(p) else None
+
+    def _trim_cache(self, track) -> None:
+        """Forget the oldest stems, never those of the song coming in or of one still sounding."""
+        from . import routes
+        used = {track.path} | {d.track.path for d in list(self._decks) if getattr(d, "track", None) is not None}
+        for k in list(self._cache):
+            if len(self._cache) <= 2 * routes.KEEP:
+                break
+            if k.split(":", 1)[-1] not in used:
+                self._cache.pop(k, None)
+
     def _rhythm_for(self, track, load: bool = True):
         """drums+bass stem for vertical layering (cache/stems/<key>_rhythm.flac), if analysed.
         2026-11-29: this ran INSIDE the audio callback on
@@ -899,12 +958,7 @@ class LocalPlayer(Player):
             threading.Thread(target=self._rhythm_for, args=(track,), daemon=True).start()
             return None
         try:
-            import os
-            import soundfile as sf
-            from .analysis import cache_key
-            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
-                             cache_key(track.path) + "_rhythm.flac")
-            r = self._stem_level(track.path, sf.read(p, dtype="float32", always_2d=True)[0]) if os.path.exists(p) else None
+            r = self._shared_stem(track, "rhythm")
         except Exception:
             r = None
         self._cache[key] = r
@@ -931,11 +985,7 @@ class LocalPlayer(Player):
         if not load:
             return None
         try:
-            import soundfile as sf
-            from .analysis import cache_key
-            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "stems",
-                             cache_key(track.path) + "_drums.flac")
-            r = self._stem_level(track.path, sf.read(p, dtype="float32", always_2d=True)[0]) if os.path.exists(p) else None
+            r = self._shared_stem(track, "drums")
         except Exception:
             r = None
         self._cache[key] = r
@@ -1059,6 +1109,9 @@ class LocalPlayer(Player):
             self._last_stretch = routes.STRETCH
             SR = self.SR
             at, t_new = float(cue.at), float(cue.start)
+            if routes.SELF_ALIGN and routes.same_song(cur.track, cue.track):
+                from .tempo import period_at
+                t_new += routes.self_lag(cur.track, at, t_new, period_at(cur.track, at)) or 0.0
             if not force and (cur.loop is not None or at * SR <= cur.pos + 0.05 * SR):
                 return None
             pre = cur.data[max(0, int((at - 2.0) * SR)):int(at * SR)].copy()
@@ -1068,22 +1121,17 @@ class LocalPlayer(Player):
             tail = routes._join(out, seams, cur.data, at, data, t_new, r["dur"], r["style"], cur.track, cue.track, None)
             body = out[-1]
             s0 = int(round(t_new * SR)) - routes.LAST_SHIFT     # a tempo glide makes the blend longer/shorter
-            new = data.copy()
-            if s0 < 0:                                          # glide longer than the song's start: make room
-                new = np.concatenate([np.zeros((-s0, new.shape[1]), new.dtype), new])
-                s0 = 0
-            n = min(len(body), len(new) - s0)
-            new[s0:s0 + n] = body[:n]
+            lead = max(0, -s0)                                  # glide longer than the song's start: make room
+            s0 = max(0, s0)
+            n = min(len(body), len(data) + lead - s0)
             sp = routes._speed(cur.track, at, cue.track, t_new)
             wash = None
             if r["style"] == "djverb":
                 wash = routes._reverb_wash(cur.data, at + r["dur"] * sp, body)
             elif r["style"] == "djblend":
                 wash = tail
-            if wash is not None:
-                e = s0 + n
-                m = min(len(wash), len(new) - e)
-                new[e:e + m] += wash[:m]
+            from .pcm import Spliced
+            new = Spliced(data, s0, body, wash, lead)           # only the blend is held; the rest is the song's own copy
             # 2026-12-12 watch page: what this blend really layers (the trainer's lanes: stems, hooks, signature sounds)
             self._built_plan = None
             if r["style"] in routes.LAYER_STYLES and routes.LAST_PLAN:
@@ -1104,8 +1152,7 @@ class LocalPlayer(Player):
         t0 = _t.time()
         data = self._decode(cue.track.path)        # may take a moment; the switch beat may pass
         self._rhythm_for(cue.track)                # off the audio thread: the callback only takes the cached one
-        while len(self._cache) > 2 * self._cache_size:
-            self._cache.popitem(last=False)
+        self._trim_cache(cue.track)
         t1 = _t.time()
         # 2026-11-28 (standalone: "so buggy and hardly working"): the beat is picked before the decision and
         # decode run; when they ran long it had passed and the blend was thrown away for a punch on a random

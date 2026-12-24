@@ -95,6 +95,45 @@ def _short_join(cur, key, t_in, tj, L, rng):
     return None
 
 
+def fill_join(m, st, cur, t_in: float, tj: float, rng):
+    """CONDUCTOR_FILL_JOIN: from an intense part to an intense one through one bar of drums (the song's own fill, else its own
+    drums on their own) that lands on the first beat of the new part. None: not such a move, or it can't be built."""
+    from . import gpu_routes as GR
+    if not (LP.hot(GR.role_at(st, float(m["pdec"]))) and LP.hot(GR.role_at(st, t_in + 0.05))):
+        return None
+    j = GR.join(cur, m["key"], m["key"], t_in, tj, "fill1", "lead", rng)
+    if j is None or HD.ON and not HD.is_clean(m, ("", [dict(s) for s in m["pre"]] + j[0], {}, [], j[1], m["key"], LABEL)):
+        return None
+    return j
+
+
+def fills(m, cands: list) -> list:
+    """The in-song riser build slots as that fill, where they go from an intense part to an intense one. The other in-song
+    blends stay in the list: which one is right is the net's call."""
+    from . import gpu_routes as GR
+    from .conductor_net import _route_of
+    st = GR.struct().get(m["key"])
+    if st is None:
+        return cands
+    npre, out = len(m["pre"]), []
+    for i, c in enumerate(cands):
+        land = next((s for s in reversed(c[1][npre:]) if s.get("t1", 0) >= 1e3), None)
+        if c[6] != "in-song riser build" or c[0].endswith("stays)") or c[5] != m["key"] or land is None or c[1][npre].get("t1", 1e4) >= 1e3:
+            out.append(c)
+            continue
+        t_in = float(land["at"]) + (float(c[4]) - float(land["t0"])) * float(land.get("rate", 1.0))
+        tj = float(c[1][npre]["t1"])
+        rng = random.Random(zlib.crc32(f"{m.get('src', m['key'])}|{float(m['pdec']):.2f}|fill|{i}".encode()))
+        j = fill_join(m, st, m["cur"], _bar_line(st, t_in), tj, rng)
+        if j is None:
+            out.append(c)
+            continue
+        tail = c[0].split("]", 1)[1] if "]" in c[0] else f" loop -> @{t_in:.0f}s {GR.role_at(st, t_in + 0.05)}"
+        out.append((f"{c[6]} [{j[2]}]{tail}", [dict(s) for s in m["pre"]] + j[0], dict(_route_of(j[2], "lead", tj, j[1]), steps=[]),
+                    [0.0, j[1]], j[1], m["key"], c[6]))
+    return out
+
+
 def _straight(m, st, t_in: float, why: str, fade: float = 0.3):
     """A straight join to t_in on the first bar line the player can make (no beat lock needed), or None. "(~" in its name:
     it stays straight (conductor_net.candidates_x does not send it through the blend builder)."""
@@ -190,6 +229,17 @@ def short_moves(m) -> list:
                         {"kind": "cutmix", "steps": [1], "layers": [{"name": "blend", "t0": tc - 0.3, "t1": tc + 0.3}]},
                         [0.0, tc], tc, m["key"], STRAIGHT))
         L, j = rng.choice((1, 2)), None
+        if GR.FILL_JOIN:                                  # through one bar of drums, on the last bar line that lands in time
+            for tj in [x for x in lines if x >= DEC + LP.LEAD_S and tb - LP.early(bar / rate) <= x + bar / rate <= tb][::-1]:
+                j = next((q for q in (fill_join(m, st, cur, t, tj, rng) for t in tg[tag][:3]) if q is not None and q[1] <= tb + 1e-3), None)
+                if j is not None:
+                    break
+            if j is not None:
+                t_in = float(j[0][-1]["at"])
+                role = GR.role_at(st, t_in + 0.05)
+                out.append((f"in-song ahead [{j[2]}] {'loop' if tag == 'loop' else 'hot'} -> @{t_in:.0f}s {role}", pre + j[0],
+                            dict(_route_of(j[2], "lead", tj, j[1]), steps=[]), [0.0, j[1]], j[1], m["key"], LABEL))
+                continue
         if HD.ON:                                         # any length, as long as only this intensity is heard on the way
             got = _heard_loop(m, cur, pre, tg[tag], tag, lines, tb, rng)
             if got is not None:

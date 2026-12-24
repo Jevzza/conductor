@@ -69,6 +69,7 @@ class Track:
     phrases8: list[float] = field(default_factory=list)   # 8-bar phrase starts (incl. every section start)
     intensity: float = 0.0     # 0..1 how hard this song can go (library-relative rank)
     tier: int = 1              # 1 skirmish, 2 horde, 3 peak — the fights this song can carry
+    rms_db: list[float] = field(default_factory=list)      # loudness per second, dB (net_director.opens_calm)
     chill: bool = False        # no real drums even at its strongest: hub / early exploring only (user 2026-12-03)
 
     def next_beat(self, t: float) -> float:
@@ -386,6 +387,7 @@ class Library:
                 hits=sorted(hits), stops=[(s["t"], s["drop"]) for s in r.get("stops", [])],
                 path=r["path"], title=r["title"], duration=r["duration"], tempo=r["tempo"],
                 beats=r["beats"], mode=r["mode"], key=r["key"], energy=energy, beat=beat, segments=segs,
+                rms_db=(r.get("curve") or {}).get("rms_db") or [],
                 downbeats=r.get("downbeats", []), downbeat_strength=r.get("downbeat_strength", []),
             ))
         for t, r in zip(tracks, raws):

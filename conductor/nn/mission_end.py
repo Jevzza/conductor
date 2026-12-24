@@ -7,6 +7,9 @@ intense part plays on under the results screen, then it eases out to calm. Learn
 In the recordings: music_game_state goes mission -> victory (t_v); 3-10 s later (mostly 6-8) back to mission and then
 game_score_win = the results screen (t_r); 20-75 s after that, loading (t_out). Defeat is not part of this.
 
+2026-12-23 user: no calm "hold music" under the results screen. With CONDUCTOR_END_STAY=1 (training) the intense part stays
+up until that screen closes: calm or silence anywhere from victory to t_out loses, nothing rewards calm.
+
 Everything here is off unless CONDUCTOR_MISSION_END=1 (training, and the live app only with a net trained with it):
   * moments._missions: a mission stretch that ends in a victory runs on through the cutscene and the results screen
     (to loading, at most RESULTS_S after t_r, + TAIL_S of game strip after the last decision);
@@ -32,6 +35,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ON = os.environ.get("CONDUCTOR_MISSION_END", "0") == "1"
+STAY = os.environ.get("CONDUCTOR_END_STAY", "0") == "1"             # 2026-12-23: intense until the results screen closes
 W_END = float(os.environ.get("CONDUCTOR_W_END", "3.0"))            # the move that does it, at the right time
 W_MISS = float(os.environ.get("CONDUCTOR_W_END_MISS", "1.5"))      # a song change / calm / silence where it doesn't belong
 W_SKIP = float(os.environ.get("CONDUCTOR_W_END_SKIP", "2.0"))      # nothing done although the build / drop / calm could be met now
@@ -167,6 +171,8 @@ def level(m: dict, e: dict, base: np.ndarray, tick: float = 0.4, dec: float = 10
     tv, tr = e["t_v"], e["t_r"]
     lv = np.where(t < tr, 1.5 + (t - tv) / max(1e-3, tr - tv),
                   np.where(t < tr + 15.0, 3.0, np.clip(3.0 * (1.0 - (t - tr - 15.0) / 10.0), 0.0, 3.0)))
+    if STAY:
+        lv = np.where(t < tr, lv, 3.0)
     out = np.where(t >= tv, lv, base).astype(np.float32)
     out[t >= e["t_out"]] = 0.0
     return out
@@ -190,7 +196,7 @@ def score(moments: list, cands: list, Tb, dec: float, tab: dict):
             continue
         tg = float(m.get("tg", m["src"].split("@")[1]))
         tv, tr = e["t_v"], e["t_r"]
-        if tg > min(e["t_out"], tr + CALM[1]):
+        if tg > (e["t_out"] if STAY else min(e["t_out"], tr + CALM[1])):
             continue
         n["decisions judged"] += 1
         reach = False
@@ -202,6 +208,9 @@ def score(moments: list, cands: list, Tb, dec: float, tab: dict):
                     d = abs(g - tr)
                     if d <= TOL:
                         best = max(best, W_END * (1.0 - 0.5 * d / TOL))
+                elif k == "calm" and STAY:
+                    if tv <= g < e["t_out"]:
+                        worst = min(worst, -W_MISS)
                 elif k == "calm":
                     if tr + CALM[0] <= g <= tr + CALM[1]:
                         mid = (CALM[0] + CALM[1]) / 2
@@ -212,7 +221,7 @@ def score(moments: list, cands: list, Tb, dec: float, tab: dict):
                     if tv <= g < tr - TOL:
                         worst = min(worst, -W_MISS)
                 elif k == "nothing":
-                    if tv <= g <= tr + QUIET:
+                    if tv <= g <= (e["t_out"] if STAY else tr + QUIET):
                         worst = min(worst, -W_END)
             S[i, j] = best if best > 0 else worst
             reach = reach or best > 0
@@ -275,7 +284,8 @@ def check(path: str) -> dict:
         rows.append({"t_v": round(tv, 1), "t_r": round(tr, 1), "unseen": e["unseen"],
                      "build arrives on the results screen": near("build", tr, TOL),
                      "drop on the results screen": near("drop", tr, TOL),
-                     "calm 14-26 s into the results screen": inside("calm", tr + CALM[0], tr + CALM[1]) > 0,
+                     **({"calm moves before the results screen closes (0 wanted)": inside("calm", tv, e["t_out"] - t0)} if STAY else
+                        {"calm 14-26 s into the results screen": inside("calm", tr + CALM[0], tr + CALM[1]) > 0}),
                      "song changes inside the cutscene": inside("song", tv, tr - TOL),
                      "silent ticks (0.1 s) victory .. t_r + 25": inside("silent", tv, tr + QUIET),
                      "calm before t_r + 12": inside("calm", tv, tr + CALM_EARLY)})

@@ -258,7 +258,8 @@ class Strip:
                         return
                     n = int(routes.SR * ENV_DT)
                     k = len(y) // n
-                    r = np.sqrt(np.mean(np.square(y[:k * n].reshape(k, n, -1)), axis=(1, 2)) + 1e-9)
+                    r = np.concatenate([np.sqrt(np.mean(np.square(y[a * n:min(k, a + 256) * n].reshape(min(k, a + 256) - a, n, -1)),
+                                                axis=(1, 2)) + 1e-9) for a in range(0, k, 256)])
                     db = 20 * np.log10(r)
                     lo_, top = float(np.percentile(db, 15)), float(np.percentile(db, 99))   # the song's own range fills the lane
                     self._env[path] = np.clip(0.08 + 0.92 * (db - lo_) / max(6.0, top - lo_), 0.04, 1.0).astype(np.float32)

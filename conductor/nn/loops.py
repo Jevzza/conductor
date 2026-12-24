@@ -35,6 +35,46 @@ CALM_ROLES = ("explore", "bridge")
 SHORT = ("gen1_", "gen2_")   # the short layered blends' style names (routes.SHORT_PLANS)
 
 
+# 2026-12-22 user (a song went round the same 29 s for over 4 minutes in a long fight): "blend into another song at that intensity".
+# CONDUCTOR_STUCK_DUE=1 (live too: in the switch file): an intense part gone round about twice makes the song count as due, by the
+# input the net already has for a song at its length (conductor_net.song_due). Off (the default): as before.
+STUCK = os.environ.get("CONDUCTOR_STUCK_DUE", "0") == "1"
+STRETCH_S = 32.0          # the same stretch: the music stays within this many seconds of the song
+STUCK_S = 64.0            # ... for this long: about twice round, the song is due (it starts to count at STRETCH_S, once round)
+RAMP_S = 45.0             # the "due" scale: feedback counts a song as nearly due from 45 s before its length
+
+
+class Stretch:
+    """How long the music has stayed within STRETCH_S of one song, without a break: add() every sample, in order."""
+    def __init__(self):
+        self.key, self.h = None, []
+
+    def add(self, t, key, pos) -> float:
+        if key is None or pos is None or pos != pos:           # nothing known just now: the count goes on
+            return float(t - self.h[0][0]) if self.h else 0.0
+        if key != self.key or self.h and t < self.h[-1][0]:
+            self.key, self.h = key, []
+        if not self.h or t - self.h[-1][0] >= 0.5:
+            self.h.append((float(t), float(pos)))
+            far = [i for i, (_, p) in enumerate(self.h) if abs(p - pos) > STRETCH_S]
+            if far:                                            # what lies further off is not this stretch
+                del self.h[:far[-1] + 1]
+            while max(p for _, p in self.h) - min(p for _, p in self.h) > STRETCH_S:
+                del self.h[0]
+        return float(t - self.h[0][0])
+
+
+def stretches(ts, keys, pos) -> list:
+    """Stretch over a whole mission: s, per sample."""
+    s = Stretch()
+    return [s.add(float(t), k, p) for t, k, p in zip(ts, keys, pos)]
+
+
+def stuck_due(stretch_s: float) -> float:
+    """That stretch on the "seconds past its length" scale: -45 once round (STRETCH_S), 0 at STUCK_S, and on."""
+    return (float(stretch_s) - STUCK_S) * RAMP_S / (STUCK_S - STRETCH_S)
+
+
 def window(bar):
     """s before a misfit part from which a loop is the right answer (bar: s, a number or an array)."""
     return LEAD_S + EVERY_S + 2.0 * bar

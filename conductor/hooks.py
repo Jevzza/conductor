@@ -58,7 +58,7 @@ def find(track) -> list[dict]:
         return json.load(open(p, encoding="utf-8"))
     import librosa
     from . import routes
-    y = routes._audio(track)
+    y = routes._audio(track)[:]
     st = routes._stem(track)
     mel = (y - st[:len(y)] if st is not None and len(st) >= len(y) * 0.98 else y).mean(1)
     sr = 22050
@@ -116,7 +116,7 @@ def candidates(track, k: int = 5) -> list[dict]:
     import librosa
     from . import routes
     from .song_roles import role_of
-    y = routes._audio(track)
+    y = routes._audio(track)[:]
     st = routes._stem(track)
     mixm = y.mean(1)
     mel = (y - st[:len(y)]).mean(1) if st is not None and len(st) >= len(y) * 0.98 else mixm
@@ -181,7 +181,7 @@ def sound_candidates(track, k: int = 3) -> list[dict]:
     sections, and the picker's live filter + spectrum lets the user dial the sound in by ear."""
     import librosa
     from . import routes
-    y = routes._audio(track)
+    y = routes._audio(track)[:]
     st = routes._stem(track)
     mel = (y - st[:len(y)]).mean(1) if st is not None and len(st) >= len(y) * 0.98 else y.mean(1)
     sr = 22050

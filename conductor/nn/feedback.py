@@ -224,7 +224,7 @@ LOUD_BRIDGE_DEF = 0.45
 
 
 def calm_song(key: str) -> bool:
-    """2026-12-20 (CONDUCTOR_HUB_TRAIN): a calm song as the live director's _calm_song has it - at least 75 % of its length
+    """2026-12-20 (CONDUCTOR_HUB_TRAIN): a calm song as the live director's _calm_song has it - at least half of its length (75 % until 2026-12-23)
     in parts that serve "calm" (song_roles.serves: explore or bridge, a loud bridge not) - read from the song structure.
     (The structure has no "wrong music" marks: a part marked wrong for calm counts as calm here.)"""
     from . import gpu_routes as GR
@@ -238,7 +238,7 @@ def calm_song(key: str) -> bool:
             lb = LOUD_BRIDGE_DEF
         tot = sum(float(s1) - float(s0) for s0, s1, _, _ in st["sec"])
         calm = sum(float(s1) - float(s0) for s0, s1, r, e in st["sec"] if r in ("explore", "bridge") and not (r == "bridge" and e >= lb))
-        st["_calm_song"] = bool(tot > 0 and calm >= 0.75 * tot)
+        st["_calm_song"] = bool(tot > 0 and calm >= 0.5 * tot)
     return st["_calm_song"]
 
 
@@ -246,12 +246,132 @@ FLAGS = ("boss", "horde", "fight", "lull", "up", "down", "may", "due", "ending",
 # 2026-12-19 user interview (docs/goals.md "How conflicts are settled"). Training only, opt-in: CONDUCTOR_GOALS_1219=1 adds
 # these flags and swaps in POINTS_1219 below. Off, everything here is exactly as before.
 GOALS = os.environ.get("CONDUCTOR_GOALS_1219", "0") == "1"
+# 2026-12-22 user (approved): one answer per moment, whatever the answer was. On the held-out missions 241 of 444 answered moments
+# were answered twice, most often a jump or a remix and then a hit on top: "since accent" counts hits and inserts only, so the
+# teachers still paid for that hit. CONDUCTOR_FB_ONE_ANSWER=1 (training only) adds the flag "held" and lays _one over the points.
+ONE = os.environ.get("CONDUCTOR_FB_ONE_ANSWER", "0") == "1"
+# 2026-12-22 (audit; training only): "answered already" by the scoreboard's own rule. held() let any hit < 8 s ago count, whatever it
+# answered and however late, and knew major / medium only: over half of the net's wrong "no"s sat under it.
+# CONDUCTOR_FB_HELD2=1 (needs ONE): only an answer heard by its moment's next bar line counts, for 8 s, against moments no
+# bigger than that one by (tier, reflex.PRIO); and an answer is only paid when it is heard in time (nn/scoreboard._measure).
+HELD2 = ONE and os.environ.get("CONDUCTOR_FB_HELD2", "0") == "1"
+if ONE:
+    FLAGS = FLAGS + ("held",)
+# 2026-12-23 user (training only): CONDUCTOR_FB_FILL=1 (needs HELD2 for the extra column, and FILL_JOIN for the moves): a needed jump
+# from an intense part to an intense one goes through one bar of drums. CONDUCTOR_FB_INTRO=1: another song gets 4 bars or more.
+FILL = HELD2 and os.environ.get("CONDUCTOR_FB_FILL", "0") == "1"
+INTRO = os.environ.get("CONDUCTOR_FB_INTRO", "0") == "1"
+# 2026-12-23 (training only): CONDUCTOR_FB_BEGUN=1 (needs FB_LOOP): a song under a minute old loops, it is not left for another one.
+BEGUN = os.environ.get("CONDUCTOR_FB_BEGUN", "0") == "1"
+BEGUN_S = 60.0
+if HELD2:
+    FLAGS = FLAGS + ("due_in", "due_build")          # s until the open moment's bar line (a build: 4 s)
 FLAGS_X = ("bar_s", "crowd8", "bigger", "foreseen")
 HORDE_COUNT = os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1"   # 2026-12-21 user: a horde is the moment (reflex.py), not every swing of 12
 CROWD_JUMP = 1e9 if HORDE_COUNT else 12.0                # 2026-12-19 user: a crowd change of 12+ near within 4 s is a moment (8 fired ~5.5/min)
 PILE_S = 8.0                   # after an answer, smaller / equal moments are let go this long
 NEXT_BAR_TOL = 0.3               # s: a move heard this late after the next bar line still answers on it
 TIER_RANK = {"major": 3, "medium": 2, "minor": 1}
+
+
+def held(m: dict) -> bool:
+    """The moment was answered already: a hit / insert < PILE_S s ago, or a move (jump, song change, remix) heard < PILE_S s ago
+    (or about to be heard: 2 in 5 were ordered before the moment they answered) that fell on a major / medium moment - and the
+    moment now is not a bigger one than the one answered."""
+    from . import conductor_net as CN
+    from .tiers import now_moment
+    mo, cur = m.get("mo") or [], now_moment(m.get("mo"))
+    rank = lambda lo, hi: max([TIER_RANK[x[2]] for x in mo if x[2] in ("major", "medium") and lo <= x[0] <= hi], default=0)
+    over = lambda ago, was: cur is not None and cur[0] < ago and TIER_RANK.get(cur[2], 0) > was
+    sa, sm = float(m.get("since_accent", 1e9)), float(m.get("since_move", 1e9))
+    if sa < PILE_S and not over(sa, rank(sa, sa + 4.0)):
+        return True
+    if sm >= 40.0:
+        return False
+    ha = min([sm] + [a for a in (CN.DEC - float(r[1]) for r in m.get("runs") or []) if a <= sm + 0.5])   # s since it was heard
+    was = rank(ha - NEXT_BAR_TOL, ha + 4.0)
+    return ha < PILE_S and was > 0 and not over(ha, was)
+
+
+LATE_BAR_S = 0.5               # s: a moment this close before a bar line may be answered on the one after it (2026-12-22 user)
+BUILD_S = 4.0                  # s: a first horde may be answered by a build this late (goal_check.BUILD_S)
+NO_DUE = -99.0
+
+
+def answers(m: dict):
+    """What it already did, as [(s ago at the most, s ago at the least)] each may have been heard (negative: still to be
+    heard): its blends and remixes from the bar they start on, an insert from its bar, a hit from the order on (0.18 to ~0.7 s later: the next beat)."""
+    from . import conductor_net as CN
+    runs = m.get("runs") or ()
+    out = [(CN.DEC - float(r[1]),) * 2 for r in runs if r[0] in ("blend", "remix", "insert")]
+    sa, sm = float(m.get("since_accent", 1e9)), float(m.get("since_move", 1e9))
+    hits = sorted({round(CN.DEC - float(x), 2) for x in m.get("acc") or ()} | ({round(sa, 2)} if sa < 1e8 else set()))
+    ins = [CN.DEC - float(r[1]) for r in runs if r[0] == "insert"]
+    out += [(h - 0.18, h - 0.7) for h in hits if not any(h - 5.5 <= x <= h + 0.1 for x in ins)]    # (an insert's own bar is known)
+    if sm < 1e8 and not any(r[0] in ("blend", "remix", "rest") and CN.DEC - float(r[1]) <= sm + 0.5 for r in runs):
+        out.append((sm, sm))                              # a move with no run on record (recorded moments)
+    return out
+
+
+def open_moment(m: dict) -> tuple:
+    """(answered already, s until the open moment's bar line, the same for a build) by the scoreboard's rule. The
+    open moment: the biggest major / medium one, by (tier, PRIO), of the last few seconds that nobody answered in time and that
+    no answer < PILE_S s ago to one as big lets go. NO_DUE: there is none, or its bar line has gone."""
+    from . import conductor_net as CN, gpu_routes as GR
+    from ..reflex import PRIO
+    st, rate = GR.struct().get(m["key"]), float(m["cur"].get("rate", 1.0) or 1.0)
+    f = _song(m["key"], st) if st is not None else {}
+    bar, db, p = (f.get("bar") or 2.0) / rate, f.get("db"), float(m["pdec"])
+
+    def line(ago):                                         # s from now to the first bar line after a moment `ago` s ago
+        if db is not None and len(db) > 8:
+            i = int(np.searchsorted(db, p - ago * rate - 1e-3))
+            if 0 < i < len(db) and db[i] - (p - ago * rate) <= 2.5 * bar * rate:
+                return (float(db[i]) - p) / rate
+        return bar - ago
+    size = lambda x: (TIER_RANK[x[2]], PRIO.get(x[1].split(" ")[0] if x[1].startswith("crowd") else x[1], 5))
+    big = lambda x: x[1] in ("crowd", "horde") and x[2] == "major"
+    mo = sorted([x for x in m.get("mo") or () if x[2] in ("major", "medium")], key=lambda x: -x[0])
+    heard, done, opened = answers(m), [], []
+    for x in mo:                                           # the oldest first, as the scoreboard goes through them
+        ago = float(x[0])
+        if any(q >= ago and a - PILE_S <= ago and size(y) >= size(x) for q, a, y in done):
+            continue                                       # let go: one as big was answered just before
+        end = line(ago)
+        if end + ago < LATE_BAR_S:
+            end += bar
+        hit = [a for a, b in heard if b <= ago + 1e-6 and -a <= end + NEXT_BAR_TOL]
+        if hit:
+            done.append((ago, min(ago, max(hit)), x))
+        else:
+            opened.append((size(x), end, BUILD_S - ago if big(x) else end))
+    live = [o for o in opened if max(o[1], o[2]) + NEXT_BAR_TOL > 0.0]
+    if live:
+        z, end, bld = max(live)
+        return False, end, max(end, bld)
+    # nothing open: another answer now would be a second one, or a hit on top of the last hit
+    return any(a < PILE_S for _, a, _ in done) or float(m.get("since_accent", 1e9)) < PILE_S, NO_DUE, NO_DUE
+
+
+def heard_table(moms: list, cands: list) -> np.ndarray:
+    """(moments, moves, 1): s from the decision until each move is first heard - a blend from its start, not from where it lands
+    (`lands after`). For the teachers only: laid behind the table's own columns, which are the net's inputs too."""
+    from . import conductor_net as CN
+    out = np.zeros((len(moms), max(map(len, cands)), 1 + FILL), np.float32)       # (FILL: + is it the one-bar drum fill)
+    for i, (m, cs) in enumerate(zip(moms, cands)):
+        n = len(m["pre"])
+        for j, c in enumerate(cs):
+            if j == 0 or c[0].endswith("stays)"):
+                continue
+            t = float(c[4])
+            if FILL and "[fill1]" in c[0]:
+                out[i, j, 1] = 1.0
+            if c[6] == "stem remix":
+                t = float(((c[2].get("layers") or [{}])[0]).get("t0", t))
+            elif c[6] not in ("layer", "insert") and len(c[1]) > n and c[1][n].get("t1", 1e4) < 1e3:
+                t = float(c[1][n]["t1"])
+            out[i, j, 0] = max(0.0, t - CN.DEC)
+    return out
 
 
 def _extra_flags(m: dict) -> list:
@@ -696,7 +816,7 @@ def flags(m: dict) -> list:
     kb = float(np.max(g[max(0, d - 5):d + 1, 12])) * 10.0 if len(g) > d else 0.0
     ln = (CN._meta().get(m["key"]) or {}).get("len", 1e9)
     out = [boss, horde, fight, CN.past_level(m, 10.0) <= CN.LULL, sh >= CN.SURGE or kb >= 8.0, sh <= -CN.SURGE, CN.may_change(m),
-           CN.song_due(m), m["pdec"] > ln - END_S, m.get("song_s", 0.0), CN.move_belongs(m), CN.part_ends(m)]
+           CN.song_due(m), m["pdec"] > ln - END_S, m.get("song_s", 0.0), CN.move_belongs(m), CN.part_ends(m)] + (list(open_moment(m)) if HELD2 else [held(m)] if ONE else [])
     out = out + _extra_flags(m) if GOALS else out
     out = out + _rest_flags(m) if REST_SPAN else out
     if LOOP:
@@ -838,6 +958,20 @@ class _V:
         s.int_reason = s.misfit_now | s.ahead | s.ran_into | s.m_major | s.ending | s.hub & s.hub_bad_now
         if s.loop:
             s._loops(L_, T, has)
+        if ONE:                                              # already answered (a build that plays still gets its drop)
+            s.held = (f["held"] > 0.5) & ~(s.m_major & (s.now == 2))
+            s.second = s.accent | s.stems & ~s.rest | s.music & ~(s.needed if s.loop else s.right & s.misfit_now) & ~s.wrong \
+                & ~s.ran_into & ~s.ending & (s.late <= 0.25)  # a second answer: any move the music itself does not ask for
+        if HELD2:
+            s.since_acc = np.where(s.held, 0.0, np.maximum(s.since_acc, PILE_S))   # (the points' own "8 s since a hit" = held)
+            s.answer_ok = ~s.held
+            if T.shape[-1] != N + 1 + FILL:
+                raise ValueError("CONDUCTOR_FB_HELD2: the moves' table needs heard_table() behind it")
+            s.heard_in = T[..., N]                            # when each move is first heard
+            s.fill = T[..., N + 1] > 0.5 if FILL else np.zeros_like(s.music)
+            due = np.where(s.build_move | (s.now == 2) & s.drop_move, f["due_build"], f["due_in"])
+            s.open = f["due_build"] > NO_DUE
+            s.on_time = s.open & (s.heard_in <= due + NEXT_BAR_TOL) | s.m_major & (s.now == 2) & s.drop_move   # (a build's drop)
 
     def _loops(s, L_, T, has):
         """2026-12-21 pass 25: which moves stay at the same intensity, which of them are needed (docs/goals.md "Staying at the
@@ -1332,7 +1466,73 @@ def active_points(v=None) -> list:
         if span:
             base = [(nm, why, _CHANGED_REST.get(nm, fn), w, l) for nm, why, fn, w, l in base] + _NEW_REST
         _LISTS[key] = _p24(base, goals, loop) if p24 else base
+        if ONE:
+            _LISTS[key] = [(nm, why, _one(nm, fn), w, l) for nm, why, fn, w, l in _LISTS[key]] + (_NEW_HELD2 if HELD2 else [])
+        _LISTS[key] = _LISTS[key] + (_NEW_FILL if FILL and loop else []) + (_NEW_INTRO if INTRO else []) + (_NEW_BEGUN if BEGUN and loop else [])
     return _LISTS[key]
+
+
+_ANSWERS = ("a major moment gets a real move", "a medium moment gets a quick insert or layer")
+
+
+def _one(nm: str, fn):
+    """A point under "one answer per moment" (ONE): answered already, nothing asks for another answer, no second one is paid,
+    and one that is made loses, a move or a remix as much as a hit."""
+    if nm == "no layer on top of the last one":
+        return lambda v: (v.held, v.keep, v.second)
+
+    def one(v):
+        when, win, lose = fn(v)
+        if HELD2 and nm in _ANSWERS:                          # an answer counts when it is heard by the moment's bar line; with
+            win = np.asarray(win) * v.on_time                 # no move left that is, the moment is over and nothing is asked
+            return when & ~v.held & (win > 0).any(1, keepdims=True), win, lose
+        if HELD2:                                             # ... and a late one is not paid as an answer by any other point
+            win = np.where((v.m_major | v.m_medium) & v.second & ~v.on_time, 0, win)
+        return (when & ~v.held if nm in _ANSWERS else when), np.where(v.held & v.second, 0, win), lose
+    return one
+
+
+# 2026-12-22 (audit): 86 of the net's 144 own build-ups / bridges were left again within ~9 s, the crowd back before they had
+# played. What the recording holds next is known here (FLAGS_R's arrive_s); the net has its forecast to learn it from.
+_NEW_HELD2 = [
+    ("a calm or build part gets the time to play", "2026-12-22 audit: going to its own build-up or bridge and out again a few "
+     "seconds later, as the crowd came back - no calm part when enemies are back within 8 s of its landing, no build with less "
+     "than 2 s to go",
+     lambda v: (~v.boss, np.zeros_like(v.music),
+                v.music * (v.land >= 0) * (v.land < SKIRMISH)
+                * np.clip((v.after + np.where(v.land == 2, 2.0, PILE_S) - v.arrive_s) / 4.0, 0.0, 1.0)), 0.0, 3.0),
+]
+
+
+def _bridged(v):
+    """A needed loop between intense parts: which ones go through the drum fill, which don't; only where a fill is on offer."""
+    j = v.inside & v.same & v.needed & (v.now >= SKIRMISH)
+    return (j & v.fill).any(1, keepdims=True), j & v.fill, j & ~v.fill
+
+
+_NEW_FILL = [
+    ("one bar of drums bridges a needed jump in a fight", "2026-12-23 user on two quick jumps in a big fight: 'it still has that jumping "
+     "kind of aspect of chopping to a different part ... one bar where it just might be the drum ... hitting the toms, to bridge into a "
+     "section really quickly' - also between parts that sound alike", _bridged, 2.0, 2.0)]
+_NEW_INTRO = [
+    ("the next song is introduced over 4 bars or more", "2026-12-23 user on an intense song going to an intense song through a one-bar fill: "
+     "'we should be able to do an AI blend there ... nice that it's changing on the drop ... more of an introduction to the song so that "
+     "you know it's coming'", lambda v: (np.ones_like(v.boss), np.zeros_like(v.music), v.change & (v.bars < 2.5)), 0.0, 4.0)]   # (counted in the old song's bars: 4 of a faster song can be 3)
+
+
+
+def _begun(v):
+    """A song under BEGUN_S old that can go on by itself: the part playing fits and goes on, or a move inside the song fits."""
+    goes_on = ~v.misfit_now & ~v.need_now & ~v.ran_into & ~v.ending
+    inside = (v.inside & (v.loop_ok | v.ran_fit | v.right & v.misfit_now)).any(1, keepdims=True)
+    young = np.clip((BEGUN_S + 30.0 - v.song_s) / 30.0, 0.0, 1.0)          # full for a minute, gone at a minute and a half
+    when = (young > 0) & (v.late <= 0.25) & ~v.hub_leave & (goes_on | inside)
+    return when, np.zeros_like(v.music), v.change * young
+
+
+_NEW_BEGUN = [
+    ("a song that has just begun loops, it is not left", "2026-12-23 scoreboard of the net in the game: 16 of 88 song changes cut a song short, "
+     "mostly mid-fight for another song's intense part after 10-40 s, with a fitting part still in the song (G6)", _begun, 0.0, 4.0)]
 
 
 # 2026-12-21 user (approved): a hit on top of the last one costs twice as much. Teachers only, off by default.

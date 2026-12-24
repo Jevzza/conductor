@@ -24,7 +24,7 @@ local loc = {
 		en = "Conductor (bridge)",
 	},
 	mod_description = {
-		en = "Streams Darktide's music state to the Conductor app so it can score the game with your own playlist. Turn in-game music volume to 0.",
+		en = "Streams Darktide's music state to the Conductor app so it can score the game with your own playlist: calm while you explore, building into fights, hordes and bosses. For the best result, mix your playlist: a few calm songs, plenty with build-ups and drops, and some that stay intense for hordes and bosses. Turn in-game music volume to 0.",
 	},
 	auto_start = {
 		en = "Start Conductor with the game",

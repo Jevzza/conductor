@@ -61,7 +61,40 @@ def register(name: str, folder: str) -> None:
     pl = all_playlists(cfg)
     pl[name] = folder
     cfg["playlists"] = pl
+    if cfg.get("removed_playlists"):                          # added again: no longer a removed one
+        cfg["removed_playlists"] = [f for f in cfg["removed_playlists"] if _norm(f) != _norm(folder)]
     _save(cfg)
+
+
+def _norm(folder: str) -> str:
+    return os.path.normcase(os.path.normpath(folder))
+
+
+def remove(name: str) -> bool:
+    """Take a playlist off the list (2026-12-23). Its songs stay on the disk; its folder is remembered in config
+    "removed_playlists", or discover() would put it back. Not the playlist that is playing."""
+    cfg = _load()
+    pl = dict(cfg.get("playlists") or {})
+    if name not in pl or name == cfg.get("playlist"):
+        return False
+    folder = pl.pop(name)
+    cfg["playlists"] = pl
+    cfg["removed_playlists"] = [f for f in cfg.get("removed_playlists") or [] if _norm(f) != _norm(folder)] + [folder]
+    _save(cfg)
+    return True
+
+
+def rename(old: str, new: str) -> bool:
+    """Another name on the list, in the same place; the folder keeps its own."""
+    cfg = _load()
+    pl = dict(cfg.get("playlists") or {})
+    if old not in pl or new in pl:
+        return False
+    cfg["playlists"] = {new if n == old else n: f for n, f in pl.items()}
+    if cfg.get("playlist") == old:
+        cfg["playlist"] = new
+    _save(cfg)
+    return True
 
 
 def set_current(name: str) -> None:
@@ -100,6 +133,7 @@ def discover() -> list[str]:
     if not os.path.isdir(DATA):
         return added
     have = {os.path.normcase(os.path.normpath(f)) for f in all_playlists().values()}
+    have |= {_norm(f) for f in _load().get("removed_playlists") or []}
     for d in sorted(os.listdir(DATA)):
         f = os.path.join(DATA, d)
         if os.path.isdir(f) and os.path.normcase(os.path.normpath(f)) not in have and scan(f):

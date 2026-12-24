@@ -71,6 +71,7 @@ def _apply(g, rec) -> dict | None:
     """Replay one logged action on the ghost player. Returns switch info for a commit."""
     op = rec["op"]
     if op == "init":
+        g._acc_fixed = not rec.get("acc_level")           # ... from before 2026-12-23: hits at a fixed loudness
         g._raw_stems = not rec.get("stem_level")          # logs from before 2026-12-13: stems without the song's level
     if op in ("init", "volume"):
         g._volume = rec.get("volume", rec.get("value"))
@@ -213,7 +214,7 @@ def selftest(seconds: float = 75.0) -> dict:
         if os.path.exists(f):
             os.remove(f)
     p._act_log = lg
-    p._act("init", volume=p._volume, sr=p.SR, cache_size=p._cache_size, stem_level=1)
+    p._act("init", volume=p._volume, sr=p.SR, cache_size=p._cache_size, stem_level=1, acc_level=1)
     stop = threading.Event()
     buf = np.zeros((2048, 2), np.float32)
 

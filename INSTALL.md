@@ -50,6 +50,14 @@ Conductor plays from **playlists**. A playlist can come from any of three source
 | **YouTube Music / YouTube** | Paste a playlist link. Conductor downloads the songs. |
 | **Your own files** | Make a new folder inside `mods\conductor\data\playlists\`, for example `data\playlists\My Battle Mix\`, and copy your songs into it (mp3, m4a, flac, ogg, opus or wav). |
 
+**What makes a good playlist:** a mix of intensities. Conductor matches the music to what's happening, so it needs something to pick from at every level:
+
+- **A few calm songs,** or songs with long quiet stretches, for the hub and for exploring.
+- **Plenty of songs with build-ups and drops,** for ordinary fights. These are the most useful, because one song covers calm, build and fight.
+- **Some songs that stay intense,** for hordes and bosses.
+
+You don't need many calm songs, because Conductor can loop the calm parts. More songs means less repetition.
+
 Every new song gets **processed** once: Conductor finds its beats, sections and instruments. This is the slow part. Expect it to take a while for a big playlist, even with a fast graphics card. A progress bar shows how far along it is, and Conductor switches to the playlist by itself when it's done. Adding the same link again later only fetches the new songs.
 
 The last step, "getting the neural net ready", gets what the neural net needs to know about your songs. It needs the graphics card.

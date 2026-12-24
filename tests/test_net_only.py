@@ -308,3 +308,24 @@ def test_state_label_holds_like_the_state_director():
     L.land(4.0, "horde", 10.0, 30.0, 0.5)                                 # a part: 3 s
     assert L.update("horde", 5.0) == "fight"                              # held (UP_HOLD and the dwell)
     assert L.update("boss", 5.5) == "boss"                                # a boss breaks every hold
+
+
+def test_calm_start_really_opens_calm(net):
+    """2026-12-23 user: missions opened on intense music (the loud tail of the part before, or the end of the song)."""
+    d, tr, dv, loads, decided = net
+    tail, end, good = Seg(30, 60), Seg(80, 90), Seg(60, 80)
+    b = tr["b"]
+    b.segments, b.duration = [Seg(0, 30, "combat", 0.9), tail, good, end], 120.0
+    b.rms_db = [-10.0] * 32 + [-22.0] * 58 + [-10.0] * 30           # 30 s: still loud for 2 s; 60 s: quiet from the start
+    assert not ND.opens_calm(b, tail) and ND.opens_calm(b, good)
+    b.duration = 90.0
+    assert not ND.opens_calm(b, end)                                  # the song is nearly over
+    b.duration = 120.0
+    for t in (tr["a"], tr["c"]):
+        t.duration, t.rms_db = 90.0, [-10.0] * 90                    # their calm parts are as loud as the rest
+    d.gs, d.player = Game(), Player()
+    for s in range(20):
+        d.reseed(s)
+        d._calm_next, d._last_calm = "test", -1e9
+        c = d._calm_tick(0.0, None)
+        assert c.track is b and c.start in (60.0, 80.0)

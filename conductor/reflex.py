@@ -559,7 +559,8 @@ class Reflex:
                 if c["rhythm"] is None:
                     return None
                 L = float(name.split("s ", 1)[1].split("s", 1)[0])
-                top = c["data"][:len(c["rhythm"])] - c["rhythm"]
+                from .pcm import Minus
+                top = Minus(c["data"], c["rhythm"])
                 f = self._cut(c, top, t_src, L + 0.4, 0.05, 0.4, "hook")
                 if f is None:
                     return None

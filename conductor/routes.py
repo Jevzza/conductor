@@ -269,8 +269,9 @@ _STEM: dict = {}
 
 
 import threading as _threading
+from .pcm import pack
 _CACHE_LOCK = _threading.RLock()       # 2026-11-29: the player, the planner and the warm-up thread share these
-KEEP = 8                               # songs (and their stems) kept decoded: playing + likely next ones
+KEEP = 4                               # songs (and their stems) kept decoded: playing + the latest ones (~0.3 GB a song; 8 until 2026-12-22)
 
 
 def _lru(d: dict, key):
@@ -324,7 +325,7 @@ def _stem(track, kind: str = "rhythm") -> np.ndarray | None:
             y = np.atleast_2d(librosa.load(p, sr=SR, mono=False)[0])
             y = np.vstack([y, y]) if y.shape[0] == 1 else y[:2]
             _audio(track)
-            y = np.ascontiguousarray(y.T, dtype=np.float32) * _GAIN.get(track.path, 1.0)
+            y = pack(np.ascontiguousarray(y.T, dtype=np.float32) * _GAIN.get(track.path, 1.0))
         with _CACHE_LOCK:
             _STEM[(track.path, kind)] = y
             while len(_STEM) > 2 * KEEP:
@@ -749,6 +750,9 @@ def _tw_plan(plan: list, L: int) -> list:
     return out
 
 
+SELF_ALIGN = os.environ.get("CONDUCTOR_SELF_ALIGN", "1") == "1"   # joins inside one song lined up on the sound (self_lag)
+
+
 def _drum_lag(a: np.ndarray, b: np.ndarray, beat: float) -> float:
     """Seconds A's drums (already on B's beat) hit late vs B's (+ = late), from the onset envelopes; 0
     when unsure. Searches +-30 % of a beat."""
@@ -768,6 +772,28 @@ def _drum_lag(a: np.ndarray, b: np.ndarray, beat: float) -> float:
     if c[best] < 0.3 or c[best] < 1.1 * c[r]:
         return 0.0
     return float(lags[best] * hop / SR)
+
+
+def self_lag(track, t_old: float, t_new: float, beat: float, most: float = 0.012) -> float | None:
+    """A join inside ONE song: seconds the drums at t_new come later than those at t_old, to the sample, from the sound
+    itself. 2026-12-22 user: "some of the transitions are not seamless, very jittery". The beat grid put the two halves of
+    a song 1-8 ms apart, so the same drum hit played twice, smeared. None when the two parts do not play the same drums."""
+    d = _stem(track, "drums")
+    if d is None:
+        d = _audio(track)
+    n = int(8 * beat * SR)
+    a, b = (np.asarray(_take(d, t, n=n), np.float64).mean(1) for t in (t_old, t_new))
+    a, b = a - a.mean(), b - b.mean()
+    k = int(most * SR)
+    N = 1 << int(np.ceil(np.log2(2 * n)))
+    c = np.fft.irfft(np.fft.rfft(b, N) * np.conj(np.fft.rfft(a, N)), N)
+    c = np.concatenate([c[-k:], c[:k + 1]]) / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-12)
+    j = int(np.argmax(c))
+    return (j - k) / SR if c[j] >= 0.5 and 0 < j < 2 * k else None
+
+
+def same_song(A, B) -> bool:
+    return A is B or getattr(A, "path", 0) == getattr(B, "path", 1)
 
 
 class _VoxGuard:
@@ -1243,6 +1269,7 @@ def decoded(path: str) -> np.ndarray:
         y = np.ascontiguousarray(y.T, dtype=np.float32)
         g = _level_gain(path, y, SR)
         y *= g
+        y = pack(y)
         with _CACHE_LOCK:
             _GAIN[path] = g
             _AUDIO[path] = y
@@ -1627,7 +1654,8 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
           if src is not None:
             # 2026-11-26: the fitted grids can sit 30-60 ms apart - line the real drum hits up
             db0 = _stem(B, "drums")
-            if _stem(A, "drums") is not None and db0 is not None:
+            if _stem(A, "drums") is not None and db0 is not None and not (
+                    SELF_ALIGN and same_song(A, B) and self_lag(A, t_old, t_new, beat) is not None):   # (one song: lined up by self_lag)
                 src = src + _drum_lag(grid.take_at(_stem(A, "drums"), src, SR), _take(db0, t_new, n=m), period_at(B, t_new))
             oa = grid.take_at(old, src, SR)
             sa, da = _stem(A), _stem(A, "drums")

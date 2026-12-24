@@ -27,8 +27,10 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
   medium; a horde beaten (4 or fewer left for 2 s) is major after a fight of 20+ s, else minor. A smaller crowd (4 or fewer to 12+) is medium. Numbers going up and down in a
   fight are no moment. If the game plays a warning sound before a horde, it is an extra hint to build up, never relied on.
 - **Moments:** When moments pile up, answer the biggest; after an answer,
-  smaller moments are let go for about 8 s (a bigger one may still be answered).
+  smaller moments are let go for about 8 s (a bigger one may still be answered). A change within those 8 s that the crowd
+  really asks for (the part playing no longer fits, and it goes to one that does) is not a second answer (2026-12-22 user).
 - **Timing:** every answer lands on the next bar line, however long the bar. "Within N s" means "by the next bar".
+  A moment less than half a second before a bar line may be answered on the one after it (2026-12-22 user).
 - **Remix = short.** Any of drums / bass / melody may go down as an answer, for up to 2 bars, then the whole song is back.
   A remix that short is never "calm" (G7) and never "not whole" (G1).
 - **First horde after calm:** build, then drop - start the build as the horde is foreseen so the drop lands as it hits.
@@ -39,14 +41,26 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
   no second within 8 s unless it answers a bigger one. Measured: hits a minute and the share stacked (shown under the ticks).
 - **Song changes** (old G3 merged into G6): a song plays about its own length, and is left any time it has nothing
   that fits (a calm song in a horde), with a long blend or a build-drop.
+- **The next song is introduced (2026-12-23 user, on an intense song going to an intense song through one bar):** an AI blend of
+  4 bars or more brings the new song in, so "you know it's coming", and it lands on the new song's drop.
+- **Nothing laid on top raises the volume (2026-12-23 user):** hits, inserts and the song's stingers are set against the music
+  they land on (players.ACC_OVER_DB), whatever is playing.
+- **A song that has just begun is not left (2026-12-23):** under a minute old, it goes on or loops while it has a part that fits;
+  another song only when it has none.
+- **A won mission ends high (2026-12-23 user, replaces the calm ending of 2026-12-18):** a build from boarding the Valkyrie
+  (the victory cutscene), a drop as the results screen appears, and the intense part plays on until that screen closes. No
+  calm part, no silence there. Learned, not a rule (nn/mission_end.py, CONDUCTOR_END_STAY).
+- **A mission opens calm (2026-12-23 user):** the first part is quiet from its first second and has 25 s or more of the song
+  left (net_director.opens_calm).
 - **Boss:** short remixes are allowed but stay at boss intensity: hits and risers on top, drops and builds remixed in,
   parts dropped only to make those blends work. Never calm.
 - **Silence (2026-12-19):** long silence is fine in a real lull (3 or fewer near for 10 s, no boss), as long as it stays
   a lull. The music comes back when enemies arrive. No music usually sits right at the start of a mission and between
   airlocks / checkpoints. All music out anywhere else, and above all with a crowd or a boss, is a miss (G7b).
 - **Hub (2026-12-20, user order):** in the Mourningstar, always calm: only calm songs;
-  the net picks parts itself. Live: the hub song pool is cut to calm songs (net_director `_hub_ok`, at least 75 %
+  the net picks parts itself. Live: the hub song pool is cut to calm songs (net_director `_hub_ok`, at least 50 %
   calm parts), the one rule besides cutscenes and voice ducking, until a pass is trained on the hub (training still skips it).
+  Few calm songs: the same ones are played again. None calm enough: the song with the calmest parts (2026-12-23, user).
   Music out in the hub only as part of a song change (out, then the next song), the way the game does it (2026-12-20).
 - **Change before the song does (2026-12-20 user + interview):** when the song's own next part won't fit (calm with a
   crowd of 8+ or a boss, intense in a real lull) judged by the crowd when that part arrives (a foreseen horde makes an
@@ -66,9 +80,16 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
     intensity when we're trying to stay within the same level". The blend may be short or long, but everything heard on the
     way, the lead-in included, is at that intensity. The strongest thing playing counts: the end of an intense part may run a
     little into its calm part under another intense part, and a calm part's drop may lead into another calm part.
+  - **Bridge it with one bar of drums (2026-12-23 user, on two quick jumps in a big fight):** "one bar where it just might be the
+    drum ... hitting the toms, to bridge into a section really quickly". A needed jump between intense parts goes through one bar
+    at most: the song's own drum fill, or its drums on their own, landing on the first beat of the new part. Also when the two
+    parts sound alike: the tone at the two ends still differs. That bar is not a change of intensity.
   - **How a jump is judged:** needed = what the game's intensity asks for against what the song has coming up in the next
     couple of bars. They don't match: the jump was valid. They match: it was needless, a miss.
-  - **No limit on how often**, and no "too soon after the last move", when the loop is needed.
+  - **No limit on how often**, and no "too soon after the last move", when the loop is needed - until the song is stuck:
+  - **A stuck song (2026-12-22 user, after a song went round the same 29 s for over 4 minutes in a long fight):** when a fight
+    outlasts the song's intense part, blend into another song at that intensity. Stuck = the music has stayed inside the same
+    32 s of the song for about 64 s (twice round) with an intense part playing. Leaving then is never "cut short" (G6).
 - **A blend whose landing no longer fits (2026-12-21 user, on four rendered examples):** when a fight starts while the music is
   blending to a calm part or a build (or ends while it blends to an intense one), a quick hop on the bar line takes it to a
   part that fits; the hop beat a one-bar crossfade in every example. The point has to make sense: it leaves on a whole bar
@@ -101,7 +122,7 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 |---|------|-------|
 | P1 | ONE GPU-trained net (Conductor net) ships: telemetry + now-playing + candidates → next song/section, blend type + timing, live drums / bass / melody gains. Teachers (judge, MERT, SeamNet) are training-only. | only models/conductor_net.pt is loaded live |
 | P2 | Self-training is the main fuel: replay missions → net proposes → GPU renders → teachers score → net learns. Ratings seed teachers and hold out the gate. | run report |
-| P3 | Promotion (2026-12-19, silence part changed 2026-12-21): a net goes live only if the scoreboard says it is better - Fit better than the live net with intervals that do not overlap, silence outside a lull within its 2 % line (or clearly better than the live net's), and no other measure clearly worse - **and** the gate does not block it. The gate (held-out rated moments the net never saw) is a guard, not a measure of progress: it only blocks when the old net is clearly better. Then the user's ear (G10). | `scoreboard compare <live.pt> <new.pt>` **and** `gate_compare guard <live.pt> <new.pt>` |
+| P3 | Promotion (2026-12-19, silence part changed 2026-12-21, moments part 2026-12-22): a net goes live only if the scoreboard says it is better - Fit **or** moments answered exactly once (G2) clearly better than the live net's (paired test on the same missions, both nets played by the same code, p < 0.01), silence outside a lull within its 2 % line (or better than the live net's with intervals that do not overlap), and no other guarded measure clearly worse by the same test - **and** the gate does not block it. The gate (held-out rated moments the net never saw) is a guard, not a measure of progress: it only blocks when the old net is clearly better. Then the user's ear (G10). | `scoreboard compare <live.pt> <new.pt>` **and** `gate_compare guard <live.pt> <new.pt>` |
 | P4 | GPU, not CPU: batched torch on CUDA; no time lost to CPU loops; models released after each job. | timing breakdown in the run report |
 | P5 | Portable: works on any playlist and genre; song-agnostic; tested on songs it never saw; results reported per genre. | per-playlist breakdown |
 

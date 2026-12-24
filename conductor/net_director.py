@@ -71,6 +71,11 @@ class _Warming(Exception):
     """The net is being loaded (and timed) on the processor in the background: the music plays on meanwhile."""
 
 
+class CardLost(Exception):
+    """A replay's graphics card failed. The game goes on on the processor; a replay (training data, a score) must not:
+    the net sits out while it reloads, and nothing in the file would say so."""
+
+
 _CARD_WORDS = ("cuda", "hip", "cudnn", "miopen", "device", "kernel", "rocm", "hsa", "out of memory")
 
 
@@ -99,6 +104,44 @@ def _presence(gs):
     return P(gs.states, gs.params)
 
 
+CALM_RUN_S = 60.0                                         # ...and stays calm at least this long, if any song's does (2026-12-23)
+CALM_LEFT_S = 25.0                                        # a calm start leaves at least this much of the song to play
+CALM_DB, CALM_SILENT_DB = -5.0, -30.0                    # ... this far under the song's loud level, and not (nearly) silence
+
+
+def opens_calm(t, s) -> bool:
+    """Does the calm part really sound calm from its first second? 2026-12-23 user: missions opened on intense music. A part
+    called calm can begin on the loud tail of the part before it, or be the last seconds of the song dying away."""
+    if (getattr(t, "duration", None) or t.segments[-1].end) - s.start < CALM_LEFT_S:
+        return False
+    r = np.asarray(getattr(t, "rms_db", None) if getattr(t, "rms_db", None) is not None else [], float)
+    i = int(s.start)
+    if len(r) < i + 4:
+        return True                                      # its loudness isn't known: the part's own label decides
+    r = r - np.percentile(r, 80)
+    body = float(np.mean(r[i + 2:max(i + 4, int(min(s.end, s.start + 12)))]))
+    return float(np.max(r[i:i + 3])) <= CALM_DB + 1.0 and CALM_SILENT_DB <= body <= CALM_DB
+
+
+def calm_run(t, s) -> float:
+    """Seconds of music from this part's start until the song turns loud (4 s in a row well over CALM_DB) or ends.
+    2026-12-23 user: "a really sudden change inside of the hub" - the song's calm part was over after 30 s."""
+    end = float(getattr(t, "duration", None) or t.segments[-1].end)
+    r = np.asarray(getattr(t, "rms_db", None) if getattr(t, "rms_db", None) is not None else [], float)
+    if len(r) < int(s.start) + 4:                        # its loudness isn't known: the parts' own labels decide
+        from .song_roles import serves
+        e = s.end
+        for q in t.segments:
+            if q.start >= e - 0.5 and serves(q, "calm"):
+                e = q.end
+        return e - s.start
+    r = (r - np.percentile(r, 80))[int(s.start):]
+    if len(r) < 4:
+        return end - s.start
+    loud = np.flatnonzero(np.convolve(r > CALM_DB + 3.0, np.ones(4), "valid") >= 4)
+    return float(loud[0]) if len(loud) else end - s.start
+
+
 def _known_key(tr):
     """The song's key, the one the net knows first. 2026-12-15: a playlist copy at a new path had spectrograms under its
     path key but its sections / net data under the title key, and `path or title` never got to the title: the net saw
@@ -124,6 +167,7 @@ class NetDirector:
         self._label = StateLabel()                             # the net's "director" state input
         self.gs, self.player = None, None
         self.rows, self._sched = [], []
+        self._stretch_of = None                                # loops.Stretch: how long the music has gone round one stretch
         self._net = None
         self._last_row = self._last_dec = self._last_move = -1e9
         self._last_accent = -1e9                               # the net's last layer / insert (nn/tiers.py)
@@ -229,6 +273,11 @@ class NetDirector:
                           "kills": float(g("kills_5s", 0) or 0), "inten": float(g("player_attack_intensity", 0) or 0),
                           "tens": float(g("tension", 0) or 0), "combat": gs.states.get("music_combat"),
                           "obj": gs.states.get("music_objective"), "rest": False})
+        from .nn import loops as LP
+        if LP.STUCK:                                       # 2026-12-22 (CONDUCTOR_STUCK_DUE)
+            if self._stretch_of is None:
+                self._stretch_of = LP.Stretch()
+            self.rows[-1]["stretch"] = self._stretch_of.add(now, self.rows[-1]["key"], position)
         if self._tracking():                               # drums / bass / melody as the player has them (its state)
             self.rows[-1]["lv"] = self._levels_now()
         while self.rows and self.rows[0]["t"] < now - self.KEEP_S:
@@ -316,11 +365,16 @@ class NetDirector:
         dv = self.downvotes
         pool = [t for t in self.lib.tracks if (cur is None or t.path != cur.path) and not (dv is not None and dv.has(t))]
         if self._stretch() == "hub":                       # 2026-12-20 user: only calm songs in the hub
-            pool = [t for t in pool if self._calm_song(t)] or pool
+            pool = [t for t in pool if self._calm_song(t)] or sorted(pool, key=self._calm_s, reverse=True)[:1]
         if not pool:                                       # no other song: a calm part of the one playing, if it has one
             if cur is None or position is None:
                 return None
             pool = [cur]
+        opens = lambda t: [s for s in getattr(t, "segments", []) if serves(s, "calm") and s.end - s.start >= CALM_MIN_S and opens_calm(t, s)]
+        runs = {t.path: [(calm_run(t, s), s) for s in opens(t)] for t in pool}
+        need = min(CALM_RUN_S, 0.8 * max([r for v in runs.values() for r, _ in v] or [0.0]))   # or close to the longest there is
+        long_ = lambda t: [s for r, s in runs.get(t.path, []) if r >= need]
+        pool = [t for t in pool if long_(t)] or [t for t in pool if opens(t)] or pool   # songs with a part that opens calm (and stays so)
         try:
             from .nn import conductor_net as CN
             meta, keys = CN._meta(), {t.path: _known_key(t) for t in pool}
@@ -331,7 +385,7 @@ class NetDirector:
         except Exception:
             pass                                           # the net's song data can't be read: any song
         t = self._pick_rng.choice(pool)
-        calm = [s for s in getattr(t, "segments", []) if serves(s, "calm")]
+        calm = long_(t) or opens(t) or [s for s in getattr(t, "segments", []) if serves(s, "calm")]
         if t is cur and not calm:
             return None                                    # the only song has no calm part: nothing to start
         calm = [s for s in calm if s.end - s.start >= CALM_MIN_S] or calm
@@ -374,13 +428,26 @@ class NetDirector:
         return np.array(out, object)
 
     # 2026-12-20 user: "always calm in the hub, play only calm songs" (the net was never trained on the hub)
-    HUB_CALM_SHARE = 0.75                                    # a calm song: at least this share of it is calm parts
+    HUB_CALM_SHARE = 0.5                                     # a calm song: at least this share of it is calm parts (2026-12-23 user: half is enough, those parts loop)
 
-    def _calm_song(self, t) -> bool:
+    @staticmethod
+    def _calm_s(t) -> float:
+        """The share of a song that is calm parts."""
         from .song_roles import serves
         segs = getattr(t, "segments", None) or []
         tot = sum(s.end - s.start for s in segs)
-        return tot > 0 and sum(s.end - s.start for s in segs if serves(s, "calm")) >= self.HUB_CALM_SHARE * tot
+        return sum(s.end - s.start for s in segs if serves(s, "calm")) / tot if tot > 0 else 0.0
+
+    def _calm_song(self, t) -> bool:
+        """A song for the hub. 2026-12-23 user: few calm songs = the same ones again; none = the one with the calmest parts."""
+        if self._calm_s(t) >= self.HUB_CALM_SHARE:
+            return True
+        dv = getattr(self, "downvotes", None)
+        lib = [x for x in getattr(getattr(self, "lib", None), "tracks", None) or [] if not (dv is not None and dv.has(x))]
+        if not lib or any(self._calm_s(x) >= self.HUB_CALM_SHARE for x in lib):
+            return False
+        best = max(lib, key=self._calm_s)
+        return self._calm_s(best) > 0 and best.path == t.path
 
     def _hub_calm(self, m) -> bool:
         """The hub with nobody near (nn/feedback.hub_calm: the same test the training uses)."""
@@ -726,13 +793,26 @@ class NetDirector:
             self._release()
         return None
 
+    card_only = False                                      # True in replays (snippet): a card failure stops them
+
     def _gpu_failed(self, where: str, exc: BaseException) -> bool:
         """The graphics card failed (card_error: driver / ROCm error, out of memory, a kernel it lacks): this session goes
         on on the processor, loaded in the background. True when it moved; False (the usual restart on the card): not a
         card error, already on the processor, or the processor is known to be too slow."""
         from .nn import gpu as GPU
+        if isinstance(exc, CardLost):
+            raise exc
         if GPU.device().type != "cuda" or not card_error(exc):
             return False
+        if self.card_only:
+            import torch
+            try:
+                free, total = (x // 2 ** 20 for x in torch.cuda.mem_get_info())
+                mem = (f"card {free} of {total} MB free, this process holds {torch.cuda.memory_reserved() // 2 ** 20} MB "
+                       f"(peak {torch.cuda.max_memory_reserved() // 2 ** 20})")
+            except Exception:
+                mem = "card memory unknown"
+            raise CardLost(f"{where}: {type(exc).__name__}: {str(exc)[:600]} | {mem}") from exc
         if self.cpu_ms is not None and self.cpu_ms > CPU_BUDGET_S * 1000:
             return False
         print(f"Conductor net {where} failed on the graphics card - the net goes on on the processor:\n"
@@ -858,6 +938,7 @@ class NetDirector:
         if m is None:
             return None
         m["since_move"] = now - self._last_move
+        m["stretch_s"] = float(self.rows[-1].get("stretch", 0.0)) if self.rows else 0.0
         m["hub"] = self._hub_calm(m)                       # 2026-12-20: the "in the hub" input (nets trained with HUB_TRAIN)
         if CN.TRACK_BLEND:                                 # is one of its blends still playing? (the "land now" move)
             m["blend"] = self._blend_now(m, now)
@@ -873,6 +954,9 @@ class NetDirector:
             if not [k for k in keys if k != m["key"]] and self._leave is not None:   # nothing else left to change to
                 print("♪ Conductor net: no other song left after downvotes - it plays on", flush=True)
                 self._leave = None
+        if m["hub"] and getattr(self, "_leave", None) is None:   # in the hub only its songs are drawn, also when none is
+            calm = [k for k in keys if self._calm_song(self._track(k))]     # calm enough and the calmest one stands in
+            keys = [k for k in keys if k == m["key"] or k in calm] if calm else keys
         if m["key"] not in self._recent[-1:]:                  # 2026-12-12 user: it went back to a song 2 songs later -
             self._starts = [x for x in getattr(self, "_starts", []) if now - x[0] < 3600] + [(now, m["key"])]
             self._recent = [k for k in self._recent if k != m["key"]] + [m["key"]]   # never one of the last 10
@@ -946,7 +1030,7 @@ class NetDirector:
         dev = past.device
         A = len(cands)
         with torch.no_grad():
-            P = G.render_batch([c[1] for c in cands], 30.5, chunk=32)
+            P = G.render_batch([c[1] for c in cands], 30.5, chunk=8)   # 8 at a time: the same numbers, a quarter of the card's memory (32 until 2026-12-23)
             H = G.features_batch(P, TMAX)
             del P
             H[..., :5] = H[..., :5] * cal[:, 0] + cal[:, 1]
@@ -1443,6 +1527,7 @@ def snippet(rec: str, mission: int = 0, t0: float = 0.0, minutes: float = 5.0, a
     pl.play = lambda cue: (pl.set_layer(cue.layer if cue.layer is not None else 1.0, 0.25) if cue.action == "layer"
                            else pl.set_loop(cue.loop) if cue.action == "loop" else pl._start(cue))
     d.gs, d.player = gs, pl
+    d.card_only = True                                     # 2026-12-22: 11 of 54 replays went on on the processor, unnoticed
     # 2026-12-15: the game's moments (reflex.Moments) and the net's layers / inserts, as app.py wires them. Without
     # this the render's net never saw a moment and could never play a hit, so hits were never checked here.
     rf, sight, hits = None, None, []

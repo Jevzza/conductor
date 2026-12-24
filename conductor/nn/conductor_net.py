@@ -173,7 +173,7 @@ def _meta():
         from .wave import WAV_DIR
         have = None if live else {p[:-4] for p in os.listdir(WAV_DIR) if p.endswith(".npy") and not p.endswith(".tmp.npy")}
         prof = _profiles()
-        for p in os.listdir(MEL_DIR):
+        for p in sorted(os.listdir(MEL_DIR)):                                        # (Linux lists in no order: other dice)
             if not p.endswith(".json") or p[:-5] in _META:
                 continue
             m = json.load(open(os.path.join(MEL_DIR, p), encoding="utf-8"))
@@ -380,7 +380,13 @@ def surge(m) -> bool:
 def song_due(m) -> float:
     """Seconds the current song has played (loops included) past its own length; negative = time left."""
     meta = _meta().get(m["key"])
-    return m.get("song_s", 0.0) - meta["len"] if meta is not None else -1e9
+    due = m.get("song_s", 0.0) - meta["len"] if meta is not None else -1e9
+    if AH.LP.STUCK and float(m.get("stretch_s", 0.0) or 0.0) > AH.LP.STRETCH_S:     # 2026-12-22: an intense stretch gone round twice
+        from . import gpu_routes as GR
+        st = GR.struct().get(m["key"])
+        if st is not None and GR.role_at(st, float(m["pdec"])) in AH.LP.UP_ROLES:
+            due = max(due, AH.LP.stuck_due(m["stretch_s"]))
+    return due
 
 
 def due_feat(m) -> float:
@@ -803,7 +809,8 @@ KEY_SKIP = ("FIT_CURVE", "CKPT", "DEDUP", "DRY", "W_", "OUT_", "DEADLINE", "PATI
             "MOVE_NOW", "CHECKS_", "SCOREBOARD", "ROUND", "DIRECTOR_", "NET_RECENT", "BACK_TEST", "AIRLOCK", "REST_NOCLIP",
             # 2026-12-20 pass 24: the ahead stake, the teacher check's limit, the hub share and the hub skip
             "AHEAD_WEIGHT", "AHEAD_TEACHER_MAX", "HUB_SHARE", "SKIP_HUB",
-            "HIT_WEIGHT")                                     # 2026-12-21: how often "just hit, and tempted again" is drawn
+            "HIT_WEIGHT",                                     # 2026-12-21: how often "just hit, and tempted again" is drawn
+            "KEEP_LAST")                                      # 2026-12-22: which weights are kept
 
 
 def _moves_key(k_songs: int, r: int) -> str:
@@ -895,6 +902,9 @@ def candidates_x(m, k_songs: int, rng, pool=None):
         if AH.HD.ON:                              # 2026-12-21 (CONDUCTOR_HEARD): any length, if it sounds like where it is
             out, fine = AH.HD.clean(m, out)
         out = AH.shorten(m, out, fine)
+        from . import gpu_routes as GR_
+        if GR_.FILL_JOIN:                         # 2026-12-23: intense to intense inside the song: one bar of drums
+            out = AH.fills(m, out)
         if SI.JUMP_BLEND:
             out = [c if "(~" in c[0] else SI.jump_blend(m, c, rng) for c in out]   # ("(~": straight on purpose)
         out = out + (AH.moves(m) if AH.ON else [])
@@ -1230,6 +1240,8 @@ def rollout_moments(miss, every_s: float = 2.0):
             out += [dict(m) for m in rec]
             continue
         ro = pickle.load(open(files[(name, k)], "rb"))
+        if ro.get("generated"):
+            raise RuntimeError(f"{files[(name, k)]} is a GENERATED extra replay; use CONDUCTOR_GENERATED, so its label is kept")
         al = RO.aligned(ro, rows, meta)
         rows2 = [dict(q, key=al["key"][j], pos=al["pos"][j], dir=al["dir"][j]) if al["ok"][j] else dict(q, key=None, pos=None)
                  for j, q in enumerate(rows)]
@@ -1279,7 +1291,7 @@ def rollout_cache() -> str:
 ROUNDS = os.environ.get("CONDUCTOR_ROUNDS", "0") == "1"
 ROUND_DIR = os.path.abspath(os.environ["CONDUCTOR_ROUND_DIR"]) if ROUNDS and os.environ.get("CONDUCTOR_ROUND_DIR") else ""
 ROUND_K = int(os.environ.get("CONDUCTOR_ROUND", "1") or 1) if ROUNDS else 0
-ROUND_BUDGET = 27000                                          # real moments in all (pass 20's proven RAM / VRAM footprint)
+ROUND_BUDGET = int(os.environ.get("CONDUCTOR_BUDGET", "27000") or 27000)                                          # real moments in all (pass 20's proven RAM / VRAM footprint)
 ROUND_INFO: dict = {}
 if ROUND_DIR:
     REPORT = os.path.join(ROUND_DIR, "report.json")
@@ -1325,7 +1337,7 @@ def half_weights(w, old):
 def thin_older(older: dict, room: int, pass_tag: str) -> list:
     """Older rounds' moments {k: [moments]} thinned to `room` in all, an equal share per round, deterministic."""
     out = []
-    ks = sorted(older, key=lambda k: (len(older[k]), k))      # smallest first: what a small round leaves goes to the rest
+    ks = sorted(older, key=lambda k: (len(older[k]), str(k)))      # smallest first: what a small round leaves goes to the rest
     for n_, k in enumerate(ks):
         share = max(0, (room - len(out)) // (len(ks) - n_))
         ms = list(older[k])
@@ -1334,6 +1346,41 @@ def thin_older(older: dict, room: int, pass_tag: str) -> list:
             ms.sort(key=lambda m: m.get("tg", 0.0))
         out += ms
     return out
+
+
+def older_passes(paths, miss, hold: set) -> tuple:
+    """2026-12-22 (CONDUCTOR_OLD_MOMENTS = moments.pkl files of earlier passes, split by os.pathsep; training only, off by
+    default): the decisions earlier nets took, as older rounds: {name: [moments]}. Mostly the same missions with other music
+    playing, so they add situations, not games. Only missions in today's training list, never a held-out recording; the game's
+    moments are read again by today's rules (a horde, a special that stands out, were defined otherwise then)."""
+    from . import tiers as TI
+    span, out, inf, tls = {}, {}, {}, {}
+    for name, rows in miss:
+        if rows and name not in hold:
+            span.setdefault(name, []).append((float(rows[0]["t"]), float(rows[-1]["t"])))
+    for p in paths:
+        p = os.path.abspath(p)
+        nm, keep, c = "/".join(os.path.normpath(p).split(os.sep)[-3:-1]), [], {"had": 0, "not a training mission": 0, "extra replay": 0}
+        for m in pickle.load(open(p, "rb")):
+            c["had"] += 1
+            rec, tg = m["src"].split("@")[0], m.get("tg")
+            if tg is None or not any(a - 1.0 <= float(tg) <= b + 1.0 for a, b in span.get(rec, ())):
+                c["not a training mission"] += 1
+                continue
+            if m.get("generated"):
+                c["extra replay"] += 1
+                continue
+            if TI.ON:
+                if rec not in tls:
+                    tls[rec] = TI.timeline(rec)
+                m["mo"] = TI.recent(tls[rec], float(tg))
+            m["round"], m["from pass"] = 0, nm
+            keep.append(m)
+        if not keep:
+            raise RuntimeError(f"CONDUCTOR_OLD_MOMENTS: nothing usable in {p} ({c})")
+        out[nm], inf[nm] = keep, dict(c, kept=len(keep))
+        print(f"rounds: older pass {nm}: {inf[nm]}", flush=True)
+    return out, inf
 
 
 def hub_starts(moms: list, n: int, seed: int) -> list:
@@ -1363,10 +1410,65 @@ def hub_starts(moms: list, n: int, seed: int) -> list:
         p = min(max(12.0, p), end)
         age = rs.uniform(12.0, max(13.0, min(p, 150.0)))
         out.append(dict(m, key=k, pre=[], cur={"key": k, "t0": 0.0, "at": p - DEC}, pdec=p, song_s=age, changes=0, since_move=age,
-                        since_accent=1e9, plays={k: 1}, blend_left=0.0, pending=False, busy=False, busy_left=0.0, lanes=None, runs=[],
+                        since_accent=1e9, stretch_s=0.0, plays={k: 1}, blend_left=0.0, pending=False, busy=False, busy_left=0.0, lanes=None, runs=[],
                         acc=[], levels=(1.0, 1.0, 1.0), hub_start=True))
         out[-1].pop("ahead_kept_x", None)
     return out
+
+
+def _generated_moments(miss, every_s: float, hold: set) -> tuple:
+    """2026-12-22 (CONDUCTOR_GENERATED = folders of extra replays, split by os.pathsep; training only, off by default): the
+    decisions of the extra replays (nn/more_replays.py) around a major / medium moment or within PILE_S s of the net's own last
+    move or hit. Each carries m["generated"] = the replay's label, so they can always be told from a round's own replays and
+    weighed or dropped. A file without the label is refused; held-out recordings never enter."""
+    from ..moments import PRE_S, POST_S, STEP
+    from . import feedback as FB, rollout as RO, tiers as TI
+    dirs = [os.path.abspath(p) for p in os.environ.get("CONDUCTOR_GENERATED", "").split(os.pathsep) if p.strip()]
+    out, inf = [], {}
+    a, b, meta = int(PRE_S / STEP), int(POST_S / STEP), _meta()
+    for d in dirs:
+        ix, c = RO.index(d), {"missions": 0, "missions without a replay": 0, "decisions": 0, "state differs": 0, "kept": 0}
+        if not ix:
+            raise RuntimeError(f"CONDUCTOR_GENERATED: no replays in {d}")
+        for name, rows in miss:
+            if name in hold or not rows:
+                continue
+            p = RO.find(ix, name, float(rows[0]["t"]), 1.0)
+            if p is None:
+                c["missions without a replay"] += 1
+                continue
+            ro = pickle.load(open(p, "rb"))
+            if not ro.get("generated"):
+                raise RuntimeError(f"CONDUCTOR_GENERATED: {p} is not labelled generated")
+            al = RO.aligned(ro, rows, meta)
+            rows2 = [dict(q, key=al["key"][j], pos=al["pos"][j], dir=al["dir"][j]) if al["ok"][j] else dict(q, key=None, pos=None)
+                     for j, q in enumerate(rows)]
+            good = lambda i: not (rows2[i]["key"] is None or rows2[i]["pos"] is None or rows2[i]["key"] not in meta)
+            snaps, _ = _snap_rows(ro["dec2"], al["t"], np.concatenate([[0], np.cumsum(~al["ok"])]), a, b, good)
+            idx = sorted(snaps)
+            mine = dense_moments([(name, rows2)], every_s, at={name: idx})
+            if len(mine) != len(idx):
+                raise RuntimeError(f"generated: {name}@{rows[0]['t']:.0f}: {len(mine)} moments for {len(idx)} decisions")
+            c["missions"] += 1
+            for i, m in zip(idx, mine):
+                s = snaps[i]
+                m = RO.state(m, ro, al, i, s)
+                c["decisions"] += 1
+                lv = s.get("live") or {}
+                if lv.get("key") is not None and (al["km"].get(lv["key"], lv["key"]) != m["key"]
+                                                  or abs(float(lv["pdec"]) - float(m["pdec"])) > 0.3):
+                    c["state differs"] += 1
+                    continue
+                mo = TI.now_moment(m.get("mo"))
+                if (mo is not None and mo[2] in ("major", "medium")) or min(m["since_move"], m["since_accent"]) < FB.PILE_S:
+                    m["round"], m["generated"] = ROUND_K, str(ro["generated"])
+                    out.append(m)
+                    c["kept"] += 1
+        if c["state differs"] > 0.03 * max(1, c["decisions"]):
+            raise RuntimeError(f"generated: training does not rebuild what the net heard ({d}: {c})")
+        inf[os.path.basename(d)] = c
+        print(f"rounds: GENERATED replays {os.path.basename(d)}: {c}", flush=True)
+    return out, inf
 
 
 def _round_moments(miss, every_s: float = 2.0):
@@ -1400,6 +1502,8 @@ def _round_moments(miss, every_s: float = 2.0):
                 missing.append(f"{name}@{rows[0]['t']:.0f}")
                 continue
             ro = pickle.load(open(p, "rb"))
+            if ro.get("generated"):
+                raise RuntimeError(f"rounds: {p} is a GENERATED extra replay; use CONDUCTOR_GENERATED, so its label is kept")
             if "dec2" not in ro:
                 raise RuntimeError(f"rounds: {p} has no decision snapshots (made without --strict / --out)")
             al = RO.aligned(ro, rows, meta)
@@ -1452,6 +1556,10 @@ def _round_moments(miss, every_s: float = 2.0):
         p = os.path.join(pdir, f"r{k}", "moments.pkl")
         if os.path.exists(p):
             older[k] = [m for m in pickle.load(open(p, "rb")) if m["src"].split("@")[0] not in hold]
+    old_files = [x.strip() for x in os.environ.get("CONDUCTOR_OLD_MOMENTS", "").split(os.pathsep) if x.strip()]
+    if old_files:
+        more_, info["decisions of earlier passes"] = older_passes(old_files, miss, hold)
+        older.update(more_)
     # 2026-12-20 pass 24: the hub is kept to a share of the net's own decisions (CONDUCTOR_HUB_TRAIN, CONDUCTOR_HUB_SHARE), and
     # when the budget thins, decisions where the song is about to run into (or ran into) a part that doesn't fit are kept
     # CONDUCTOR_AHEAD_WEIGHT times as readily (the total stays the budget). Both off: exactly as before.
@@ -1487,6 +1595,30 @@ def _round_moments(miss, every_s: float = 2.0):
         info["pass 25: hub decisions with a calm song put at any position (net's own, held-out)"] = [len(mine_), len(theirs_)]
         if not mine_:
             raise RuntimeError("CONDUCTOR_HUB_STARTS: no hub decision (or no calm song) to make them from")
+    if os.environ.get("CONDUCTOR_GENERATED"):                 # 2026-12-22: extra replays, at most this share of the net's own
+        gen, info["GENERATED extra replays (not from the round's own replays)"] = _generated_moments(miss, every_s, hold)
+        if FB_.HUB and gen:                                   # the hub's share limit counts for them too
+            FB_.set_future(miss)
+            FB_.set_hub(miss)
+            h_ = [m for m in gen if FB_.ahead_flags(m)[4] > 0.5]
+            ids_, cap_ = {id(m) for m in h_}, float(os.environ.get("CONDUCTOR_HUB_SHARE", "0.15") or 0.15)
+            n_h = min(len(h_), int(cap_ * (len(gen) - len(h_)) / max(1e-6, 1.0 - cap_)))
+            keep_h = {id(m) for m in random.Random(ROUND_K * 7919 + 7).sample(h_, n_h)}
+            gen = [m for m in gen if id(m) not in ids_ or id(m) in keep_h]
+            info["GENERATED hub decisions kept to the share (kept / had)"] = [n_h, len(h_)]
+        gs_ = min(0.9, max(0.0, float(os.environ.get("CONDUCTOR_GENERATED_SHARE", "0.4") or 0.4)))
+        n_gen = min(len(gen), int(len(new) * gs_ / (1.0 - gs_)))
+        gen = random.Random(ROUND_K * 7919 + 5).sample(gen, n_gen)
+        new = new + gen
+        if pref is not None:
+            pref = np.concatenate([pref, np.zeros(len(gen), bool)])
+    hb_ = int(os.environ.get("CONDUCTOR_BUDGET_HELD", "0") or 0)   # 2026-12-22: the held-out decisions on a budget of their own (they
+    n_held = len(held)                                        # are only ever a check); 0 = they share the round's, as before
+    if hb_:
+        if n_held > hb_:
+            held = random.Random(ROUND_K * 7919 + 9).sample(held, hb_)
+        info["held-out recorded, on their own budget (kept / had)"] = [len(held), n_held]
+        outside, held = held, []
     room = max(0, ROUND_BUDGET - len(new) - len(held))
     if len(new) + len(held) > ROUND_BUDGET:                   # 2026-12-20: pass 23 r1 had 18.8k + 12.1k and ran out of system RAM;
         keep_ = ROUND_BUDGET / (len(new) + len(held))         # hold the budget by thinning both alike (seeded, the same every run)
@@ -1510,10 +1642,16 @@ def _round_moments(miss, every_s: float = 2.0):
         held = [m for m in held if rs_k.random() < keep_]
         info["thinned to the round budget (net's own, held-out recorded: kept / had)"] = [[len(new), n0_], [len(held), h0_]]
         print(f"rounds: thinned to the {ROUND_BUDGET} budget: net's own {len(new)}/{n0_}, held-out recorded {len(held)}/{h0_}", flush=True)
+    if hb_:
+        held = outside
     old = thin_older(older, room, os.path.basename(pdir))
     out = [dict(m) for m in new] + [dict(m) for m in old] + held
     for i, m in enumerate(out):
         m["rid"] = i
+    n_gen = sum(1 for m in new if m.get("generated"))
+    if n_gen:
+        info["GENERATED decisions in training (of the net's own)"] = [n_gen, len(new)]
+        print(f"rounds: {n_gen} of the net's own {len(new)} decisions are GENERATED (extra replays)", flush=True)
     info.update({"newest round moments": len(new), "older rounds' moments (kept / had)": [len(old), sum(map(len, older.values()))],
                  "held-out recorded moments": len(held)})
     ROUND_INFO.update(info)
@@ -2543,6 +2681,8 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
         else:                                                     # what the user asked for, as wins and losses
             emp = np.array([[c[0].endswith("stays)") for c in cs] for cs in cands])
             Tb = E[..., NE_BASE:].cpu().numpy()
+            if FB.HELD2:                                      # the teachers alone also know when each move is first heard
+                Tb = np.concatenate([Tb, FB.heard_table(real, cands)], -1)
             want_go = tsw.GO or tsw.PREFLIGHT or teacher_only     # C1: the rule points are kept apart from the judge's side
             S0_ = S.copy() if want_go else None
             ms_ = rs_ = es_ = mc_ = None
@@ -2853,7 +2993,7 @@ def run(n_rec=None, k_songs=5, steps=4000, judge_seeds=5, w_level=1.0, w_seam=0.
     W_HIT = float(os.environ.get("CONDUCTOR_HIT_WEIGHT", "1") or 1)   # 2026-12-21: a moment is fresh and the last hit was < 8 s ago:
     if W_HIT != 1.0:                                          # its teachers say no almost always, the net hit again (half of all hits
         from . import tiers as TI_h                           # in three real missions): drawn W_HIT times as often
-        hm_ = np.array([float(m_.get("since_accent", 1e9)) < FB.PILE_S and TI_h.now_moment(m_.get("mo")) is not None for m_ in moms], bool)
+        hm_ = np.array([(FB.held(m_) if FB.ONE else float(m_.get("since_accent", 1e9)) < FB.PILE_S) and TI_h.now_moment(m_.get("mo")) is not None for m_ in moms], bool)
         hw_ = torch.tensor(np.where(hm_, W_HIT, 1.0), dtype=torch.float32, device="cuda")[tr_t]
         stake = hw_ if stake is None else stake * hw_
         rep["just hit, a moment fresh: decisions drawn more often"] = {"x": W_HIT, "training decisions": int((hw_ != 1).sum()), "of": int(len(tr_t))}
