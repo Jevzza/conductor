@@ -906,7 +906,7 @@ def candidates_x(m, k_songs: int, rng, pool=None):
         if GR_.FILL_JOIN:                         # 2026-12-23: intense to intense inside the song: one bar of drums
             out = AH.fills(m, out)
         if SI.JUMP_BLEND:
-            out = [c if "(~" in c[0] else SI.jump_blend(m, c, rng) for c in out]   # ("(~": straight on purpose)
+            out = [c if SI.on_purpose(c[0]) else SI.jump_blend(m, c, rng) for c in out]   # ("(~": straight on purpose)
         out = out + (AH.moves(m) if AH.ON else [])
         if SI.ON:
             out = SI.apply_state(m, out)

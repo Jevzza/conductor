@@ -1093,7 +1093,8 @@ class NetDirector:
             if sc.max() <= -1e8:
                 _tr(out="hold")
                 return None
-        if mask is None and "go" in m and _move_now():     # 2026-12-19 (CONDUCTOR_MOVE_NOW): its "move now?" output decides
+        # 2026-12-28: a mask that forces nothing (the hub, a calm song playing) leaves "move now?" to the net; it was skipped
+        if (mask is None or (self._hub_calm(m) and not must)) and "go" in m and _move_now():   # 2026-12-19 (CONDUCTOR_MOVE_NOW): its "move now?" output decides
             if not m["go"] > 0.0:                          # whether; the scores then only say which move (never "stay")
                 _tr(out="stems only" if stems_only else "hold", move_now="stay")
                 return None

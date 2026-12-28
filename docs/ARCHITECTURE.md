@@ -1,8 +1,8 @@
-# Architecture (v0.6)
+# Architecture (v0.7)
 
 Conductor is an app with **one neural network** in it, the **Conductor net**. It is the only thing that picks music, in missions and in the hub. Around it sits ordinary code: song processing, the player that renders the blends, and a mix layer for ducking and cutscenes.
 
-The net trains itself. It replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teacher networks that score them. The teachers are used in training only and never ship.
+The net trains itself in two stages. First it replays recorded missions, proposes moves, hears them rendered on the GPU, and learns from teacher networks that score them. Then it practises: it plays whole missions, and one score sheet says how each went. Teachers and score sheet are used in training only and never ship.
 
 What it should sound like, and how that is checked: [goals.md](goals.md).
 
@@ -60,7 +60,7 @@ Every 2 seconds, with only the past 10 seconds of the game to go on:
 
 ### Blends
 
-`conductor/routes.py` renders every change into audio ahead of the beat it starts on. A layered blend hands the drums, bass and melody over separately, locked to the beat. A vocal guard (`vocals.py`) keeps two singers from overlapping. When a blend can't be built in time, the player moves it to a later bar before it falls back to something simpler.
+`conductor/routes.py` renders every change into audio ahead of the beat it starts on. A layered blend hands the drums, bass and melody over separately, locked to the beat. Nets trained with the `CONDUCTOR_BLEND_CTL` switch (the v0.7 net is one) also set each song's low and high EQ over a blend, choose 6-bar blends, and let one part carry on through a short join. A vocal guard (`vocals.py`) keeps two singers from overlapping. When a blend can't be built in time, the player moves it to a later bar before it falls back to something simpler.
 
 ### The mix layer
 
@@ -128,6 +128,17 @@ One change per round, so a result can be traced to its cause. Rounds stop while 
         └──────── scoreboard on held-out missions: live-path renders, G1-G9 ticks ◀───────────┘
 ```
 
+### Practice: learning from its own plays
+
+The v0.7 net got a second stage on top of the rounds, with one score sheet instead of a lesson per goal:
+
+1. **Play.** The net plays recorded missions through the live path and sometimes tries a move other than its first choice.
+2. **Score.** What was then heard gets points from one sheet: does the music fit the fight, does an intense part start as the enemies arrive, was a change worth making, was a drop-out or a hit right for that moment.
+3. **Learn.** Choices that earned more than expected become likelier, the others less likely (PPO, in small steps). Only the last layers learn, so what the net knows about music stays as it was.
+4. **Check.** Every few rounds it plays missions it never practises on, without trying things. The best version is kept.
+
+The points come after the choice, and the choice only sees what the net has live, so nothing is learned from the future. The code (`nn/practice.py`, `nn/score_sheet.py`) is on the [`training`](https://github.com/Jevzza/conductor/tree/training) branch, with the rest of the training work in progress.
+
 ### The scoreboard and the tick list
 
 `nn/scoreboard.py` plays a net through the real live path (`net_director snippet`: the live director and the real player, no sound card) on three held-out missions, three times each with a different seed. It gives each measure (part fits the crowd, silence outside a lull, unjustified moves a minute, moments answered once, plain fades, on-beat, boss at full level) with a 95 % interval. `nn/goal_check.py` turns the measures into the ticks G1 to G9 of [goals.md](goals.md). A tick needs the whole interval on the right side of its line. G10, the maintainer's ear, is never assumed.
@@ -139,7 +150,7 @@ A new net is promoted only if it beats the live net on the held-out missions:
 1. **Scoreboard compare** (`scoreboard compare <live.pt> <new.pt>`): better on fit and on silence outside a lull, with intervals that do not overlap, and clearly worse on nothing.
 2. **G1 to G9** no worse than the live net on the live-path render.
 3. **Paired gate** (`nn/gate_compare.py`) as a guard: both nets answer held-out rated moments they never saw. It blocks only when it says the old net is clearly better.
-4. **Listening.** The maintainer's ear has the last word.
+4. **Listening.** The maintainer's ear has the last word: blind A/B clips of the same moment, with the same songs and the same loudness on both sides.
 
 ## Commands
 

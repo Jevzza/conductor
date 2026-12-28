@@ -79,7 +79,7 @@ def is_lead(style: str) -> bool:
     """A layered blend (recipe or generated plan): L bars over the old music, whatever join it stands in for."""
     if FILL_JOIN and style == "fill1":                    # the player builds it as the lead-in it is, in any slot
         return True
-    return style.startswith(("gen4_", "gen8_", "rhyfirst", "drumbridge", "basscarry", "gen1_", "gen2_"))   # gen1 / gen2: nn/loops.py
+    return style.startswith(("gen4_", "gen6_", "gen8_", "rhyfirst", "drumbridge", "basscarry", "gen1_", "gen2_"))   # gen1 / gen2: nn/loops.py
 
 
 def handover(rng, L: int) -> str:
@@ -90,7 +90,7 @@ def handover(rng, L: int) -> str:
     x = d + (rng.choice((1, 2)) if L == 8 else 1)                 # melodies cross here
     n = rng.choice((x + 1, L)) if L == 8 else L                   # the new beat
     s = routes.gen_name({"L": L, "a": [d, d, x], "b": [n, n, x], "fade": [1, 1, 1, 0, 0, 1], "hook": (0, 0), "loud": 0,
-                         "trail": 0, "ramp": 0})
+                         "trail": 0, "ramp": 0, "eq": routes.knob_sample(rng)})
     routes.register_gen(s)
     return s
 
@@ -348,6 +348,11 @@ def _lanes(plan, x0: float, m: float, tail: bool):
             continue
         pts = [(x0 + float(x) * m, float(v)) for x, v in p]
         g[stem] = [(-1e5, pts[0][1])] + pts + [(1e5, pts[-1][1] if tail else 0.0)]
+    for lane, knob in (("low", "eqlo"), ("high", "eqhi")):       # routes.EQS (CONDUCTOR_BLEND_CTL); full again after the landing
+        p = next((q["pts"] for q in plan if q["lane"].endswith(" " + lane)), None)
+        if p is not None:
+            pts = [(x0 + float(x) * m, float(v)) for x, v in p]
+            g[knob] = [(-1e5, 1.0), (x0 - 1e-3, 1.0)] + pts + [(1e5, 1.0 if tail else pts[-1][1])]
     return g
 
 
@@ -491,8 +496,9 @@ def join(cur: dict, ka: str, kb: str, t_in: float, tj: float, style: str, entry:
         from .. import routes
         routes.register_gen(style)
         L = routes.LEAD_STYLES.get(style, 4)
-        if L == 8 and 32 * _beat(sb, t_in) > 16.0:              # slow song: 8 bars would land past what the net hears
-            s4 = style.replace("8", "4", 1)
+        if L in (6, 8) and 4 * L * _beat(sb, t_in) > 16.0:      # slow song: 8 bars would land past what the net hears
+            s4 = style.replace(str(L), "4", 1)
+            routes.register_gen(s4)
             style, L = (s4, 4) if s4 in routes.LEAD_STYLES else ("rhyfirst4", 4)
         b0 = lead_start(sb, t_in, L)
         if b0 is None:
