@@ -127,6 +127,7 @@ Conductor stands on these open-source projects:
 | [Beat This](https://github.com/CPJKU/beat_this) | beat and downbeat tracking |
 | [All-In-One](https://github.com/mir-aidj/all-in-one) | song structure / sections |
 | [Demucs](https://github.com/facebookresearch/demucs) | splitting songs into drums, bass, vocals and the rest |
+| [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer), [bs-roformer-infer](https://github.com/openmirlab/bs-roformer-infer) and the [BS-RoFormer SW weights](https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed) | the cleaner drums and bass of the final split (downloaded on first use) |
 | [madmom](https://github.com/CPJKU/madmom) | audio feature extraction. Note that its bundled models are licensed CC BY-NC-SA, non-commercial only. |
 | [librosa](https://librosa.org) | analysis |
 | [PyTorch](https://pytorch.org) | model inference |

@@ -36,7 +36,7 @@ REQUIREMENTS
     or AMD Radeon RX 7000/9000 on Linux. Conductor's neural net chooses all the music
     and runs on it. On any other PC Conductor stays off and the game's own music plays.
     AMD on Windows is not supported.
-  - ~6 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
+  - ~7 GB free disk for the runtime, plus your music (~10 MB per song with its analysis)
   - Internet for the first start and for adding playlists
 
 LINUX (Steam + Proton)

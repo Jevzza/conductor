@@ -45,7 +45,7 @@ def _eta(sec: float) -> str:
     return f"~{sec / 60:.0f} min left" if sec >= 90 else f"~{max(5, sec):.0f} s left"
 
 
-SUBSTEP = {"Demixing": "splitting stems", "Extracting spectrograms": "spectrograms", "Analyzing": "finding sections"}
+SUBSTEP = {"Demixing": "splitting the songs", "Extracting spectrograms": "spectrograms", "Analyzing": "finding sections"}
 
 
 def _gpu_pass(module: str, folder: str, label: str, n_files: int, report) -> None:
@@ -70,6 +70,11 @@ def _gpu_pass(module: str, folder: str, label: str, n_files: int, report) -> Non
             done = int(m.group(1))
             n = int(m.group(2) or n_files) or 1
             report(done / n, f"{label} {done}/{n} - {_eta((time.time() - t0) / done * (n - done))}")
+            continue
+        if line.startswith("better splitter"):
+            print(line, flush=True)
+        if line.startswith("Downloading the better song splitter"):
+            report(done / (n_files or 1), f"{label}: {line[0].lower()}{line[1:]}")
             continue
         m = re.search(r"(Demixing|Extracting spectrograms|Analyzing)", line)
         if m:
@@ -110,7 +115,7 @@ def ingest(folder: str, spotify: str | None = None, name: str | None = None, pro
                 _log(r)
         for i, (step, mod) in enumerate((("2/4: beats + stems (GPU)", "conductor.ml_pass"), ("3/4: sections (GPU)", "conductor.allin1_pass"))):
             _log("step " + step)
-            lab = ("beats + stems (GPU)", "song sections (GPU)")[i]
+            lab = ("beats + splitting (GPU)", "song sections (GPU)")[i]
             _gpu_pass(mod, folder, lab, len(files), lambda f, text, i=i: prog("gpu", i + f, 3, text))
         _log("step 4/4: merge + loops/hits/jump points + sound fingerprints")
         for i, r in enumerate(jitcache.each(_analyze, files, procs), 1):
@@ -120,7 +125,7 @@ def ingest(folder: str, spotify: str | None = None, name: str | None = None, pro
         from .sound_pass import main as sound_main
         sound_main([folder])
         _log("stems + call-outs (GPU)")
-        _gpu_pass("conductor.stems_pass", folder, "call-outs (GPU)", len(files),
+        _gpu_pass("conductor.stems_pass", folder, "drums, bass and melody (GPU)", len(files),
                   lambda f, text: prog("merge", len(files) * (1 + f), 2 * len(files), text))
         from .stingers import work as sting_work
         for i, f in enumerate(files, 1):

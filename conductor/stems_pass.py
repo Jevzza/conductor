@@ -1,4 +1,5 @@
-"""Stems + call-outs (ML venv, GPU):  .venv-ml\\Scripts\\python -m conductor.stems_pass <folder>
+"""Stems + call-outs (ML venv, GPU). The call-outs are cut from the Demucs split; the two stems the player uses are then
+split again by the better splitter (splitter.py) where that can run:  .venv-ml\\Scripts\\python -m conductor.stems_pass <folder>
 
 For each song:
   cache/stems/<key>_rhythm.flac   drums + bass at 44.1 kHz stereo, sample-aligned with the decoded
@@ -145,7 +146,8 @@ def main(folder: str) -> None:
     from .library import scan
     os.makedirs(OUT, exist_ok=True)
     from .allin1_pass import demix_dir
-    model = None
+    from . import splitter
+    model = sp = None
     for i, path in enumerate(scan(folder), 1):
         key = cache_key(path)
         meta = os.path.join(OUT, key + "_callouts.json")
@@ -175,6 +177,19 @@ def main(folder: str) -> None:
         _flac(os.path.join(OUT, key + "_rhythm.flac"), rhythm)
         _flac(os.path.join(OUT, key + "_drums.flac"), stems["drums"])   # bass = rhythm - drums
         calls = find_callouts(stems, d.get("downbeats", []), d.get("beats", []), key)
+        wav = st = stems = None
+        try:                                    # no card, no room, no download: the split above stays
+            if sp is None:
+                sp = splitter.Splitter()
+            if sp and not splitter.better(sp, key, path, rhythm):
+                print(f"{d['title'][:40]}: kept the older split (thin bass)", flush=True)
+        except splitter.NoSplitter as e:
+            print(f"better splitter not used: {e}", flush=True)
+            if sp:
+                sp.close()
+            sp = False
+        except Exception as e:
+            print(f"better splitter: {d['title'][:40]}: {e!r}"[:200], flush=True)
         json.dump({"path": path, "title": d["title"], "callouts": calls}, open(meta, "w", encoding="utf-8"), indent=1)
         counts = {}
         for c in calls:
@@ -183,7 +198,6 @@ def main(folder: str) -> None:
         if os.path.isdir(dd) and os.path.basename(os.path.dirname(dd)) == "htdemucs":
             import shutil
             shutil.rmtree(dd, ignore_errors=True)        # the shared split has served all three passes
-        wav = st = None
         torch.cuda.empty_cache()
 
 

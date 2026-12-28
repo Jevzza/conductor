@@ -1018,6 +1018,7 @@ def run(args) -> None:
                         last_status = 0.0
                     level = (_taper(d.get("master", 100)) * _taper(d.get("music", 100))
                              * (d.get("level", 80) / 100))
+                    mix["redo"] = d.get("redo") is True
                     hud_now = bool(d.get("hud"))
                     if hud_now != mix["hud"]:
                         mix["hud"] = hud_now
@@ -1098,8 +1099,10 @@ def run(args) -> None:
                     print("visualiser failed:", e); viz_prev["err"] = True
             try:                                   # no background ingest while in a mission (fps)
                 from . import addlist as _al
-                _al.hold(state.states.get("music_game_state") in ("mission", "cinematic")
-                         and mix.get("level_name") != "hub_ship", now)
+                busy_ = state.states.get("music_game_state") in ("mission", "cinematic") and mix.get("level_name") != "hub_ship"
+                _al.redo_tick(bool(mix.get("redo")) and not _EVAL and not os.environ.get("CONDUCTOR_PLAYER_VIEW"), busy_,
+                              playing_list["name"], now)
+                _al.hold(busy_, now)
             except Exception as e:
                 print("ingest hold failed:", e)
             if obsrec is not None:

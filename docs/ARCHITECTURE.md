@@ -82,7 +82,10 @@ The live player logs every input it receives, stamped with the output sample it 
 2. Beats, downbeats and the split into drums, bass, vocals and other on the GPU (`ml_pass.py`)
 3. Sections (`allin1_pass.py`)
 4. Loops, hits, jump points, call-outs and one beat grid per song, fitted to its drums (`beatgrid.py`)
-5. What the net needs: spectrograms, timbre, structure and an event map of every bar (`nn/song_prep.py`)
+5. The drums and the drums + bass split again by BS-RoFormer SW (`splitter.py`), which is cleaner. The first split stays when the new one leaves the bass thin, or when there is no graphics card or room for it. `cache/stems/<key>_split.json` says which one a song has. This runs at the end of `stems_pass.py`, before the beat grid of step 4 is fitted.
+6. What the net needs: spectrograms, timbre, structure and an event map of every bar (`nn/song_prep.py`)
+
+Songs processed before v0.7 are split again only when the mod option for it is on (`addlist.redo_tick`): outside missions, one song at a time, then the net's data of that song is made again. A mission ends the job rather than suspending it, so it holds no graphics memory while you play.
 
 Without a supported graphics card the GPU steps run on the processor, more slowly. Worker processes go through `jitcache.py`: one process fills numba's compile cache and the others only read it, and a worker that dies can't hang the job.
 

@@ -1320,9 +1320,10 @@ local function send_volume(force)
 		playlist = mod:get("playlist"),
 		direction = mod:get("direction") or "conductor",
 		hud = mod:get("show_hud") == true,
+		redo = mod:get("redo_songs") == true,
 	}
-	local key = string.format("%s|%s|%s|%s|%s|%s|%s", v.master, v.music, v.level, tostring(v.enabled),
-		tostring(v.playlist), tostring(v.direction), tostring(v.hud))
+	local key = string.format("%s|%s|%s|%s|%s|%s|%s|%s", v.master, v.music, v.level, tostring(v.enabled),
+		tostring(v.playlist), tostring(v.direction), tostring(v.hud), tostring(v.redo))
 	if force or key ~= _last_volume then
 		_last_volume = key
 		emit("volume", v)
