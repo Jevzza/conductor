@@ -23,7 +23,8 @@ PINS = os.path.join(ROOT, MISSION, "pins.json")
 AB_ANSWERS = os.path.join(ROOT, "ab", "answers.json")
 MOM_ANSWERS = os.path.join(ROOT, "moments", "answers.json")
 HOOK_PICKS = os.path.join(ROOT, "hooks", "picks.json")
-FILES = {"/pins": PINS, "/ab_answers": AB_ANSWERS, "/moments_answers": MOM_ANSWERS, "/hook_picks": HOOK_PICKS}
+FILES = {"/pins": PINS, "/ab_answers": AB_ANSWERS, "/moments_answers": MOM_ANSWERS, "/hook_picks": HOOK_PICKS,
+         "/gate_answers": os.path.join(ROOT, "gate", "answers.json")}   # 2026-12-25: the listening gate
 
 
 LIVE = {"proc": None}

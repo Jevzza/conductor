@@ -440,7 +440,12 @@ def hopeless(key: str) -> bool:
     """This version already tried and found too few beats: not worth another go at every start."""
     try:
         g = json.load(open(path_of(key), encoding="utf-8"))
-        return bool(g.get("none")) and g.get("version") == VERSION
+        if not (g.get("none") and g.get("version") == VERSION):
+            return False
+        # tried before the song was fully processed (its drums or beats came later): worth another go
+        at = os.path.getmtime(path_of(key))
+        src = (os.path.join(HERE, "cache", "stems", key + "_drums.flac"), os.path.join(HERE, "cache", "ml", key + ".ml.json"))
+        return not any(os.path.exists(p) and os.path.getmtime(p) > at for p in src)
     except (OSError, ValueError):
         return False
 

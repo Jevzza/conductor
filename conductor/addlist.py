@@ -77,6 +77,7 @@ def _sync(url: str, youtube: bool):
     msg = (f"{name}: {len(tracks)} songs - {len(p['have'])} already here, {len(p['link'])} from your other "
            f"playlists, {len(p['download'])} to download")
     report(0.03, msg, name=name)
+    _sync.tracks = tracks
     return folder, p["download"], name, len(tracks)
 
 
@@ -245,6 +246,12 @@ def main(url: str) -> int:
                 text += f" ({info['failed']} not found)"
         stage("download", n, total or 1, text, name)
         time.sleep(2)
+    if s is not None:                                    # what spotDL missed (Spotify refuses after many lookups)
+        from . import playlist_sync as PS
+        try:
+            PS.fill(_sync.tracks, s[0], lambda k, n, t: stage("download", k, n, f"{s[2]}: finding what's missing {k + 1}/{n} - {t[:60]}", s[2]))
+        except Exception as e:
+            print("fill:", repr(e)[:200], flush=True)
     f = folder()
     if f is None and info["name"]:                       # nothing new: everything was already downloaded
         f = os.path.join(DATA, _safe(info["name"]))

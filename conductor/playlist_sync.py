@@ -113,6 +113,54 @@ def youtube_tracks(url: str):
     return (info.get("title") or "").replace("Album - ", ""), out
 
 
+def find_ytm(artists, title: str, yt=None) -> str | None:
+    """The song's video id on YouTube Music without asking Spotify; only when title and one artist are the same."""
+    if yt is None:
+        from ytmusicapi import YTMusic
+        yt = YTMusic()
+    want, who = set(norm(title).split()), {norm(a) for a in artists} - {""}
+    if not want or not who:                                   # (a title in another script leaves nothing to compare)
+        return None
+    for r in yt.search(f"{', '.join(artists)} - {title}", filter="songs", limit=5) or []:
+        them = {norm(a.get("name") or "") for a in r.get("artists") or []}
+        if r.get("videoId") and set(norm(r.get("title") or "").split()) == want and who & them:
+            return r["videoId"]
+    return None
+
+
+def fill(tracks, folder: str, progress=None) -> int:
+    """Fetch the tracks still missing from the folder straight from YouTube Music. 2026-12-26: Spotify refuses song lookups
+    after a burst of them, spotDL then gives up, and 37 of 40 songs came out as "not found". Returns how many it got."""
+    import yt_dlp
+    from ytmusicapi import YTMusic
+    todo, seen = [], set()
+    urls = set(plan(tracks, folder)["download"])
+    for a, t, u in tracks:
+        if u in urls and key(a, t) not in seen:
+            seen.add(key(a, t))
+            todo.append((a, t))
+    yt, got = YTMusic() if todo else None, 0
+    for i, (a, t) in enumerate(todo):
+        if progress:
+            progress(i, len(todo), f"{a[0] if a else ''} - {t}")
+        try:
+            vid = find_ytm(a, t, yt)
+            if vid is None:
+                print("not on YouTube Music:", ", ".join(a), "-", t, flush=True)
+                continue
+            name = re.sub(r'[<>:"/\\|?*]', "", f"{', '.join(a)} - {t}").strip(" .")[:180]
+            opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noprogress": True,
+                    "outtmpl": os.path.join(folder, name.replace("%", "%%") + ".%(ext)s"),
+                    "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"},
+                                       {"key": "FFmpegMetadata"}]}
+            with yt_dlp.YoutubeDL(opts) as y:
+                y.download([f"https://music.youtube.com/watch?v={vid}"])
+            got += os.path.exists(os.path.join(folder, name + ".mp3"))
+        except Exception as e:                                # one song must not stop the others
+            print("could not fetch", t, repr(e)[:160], flush=True)
+    return got
+
+
 def plan(tracks, folder: str) -> dict:
     """Split a track list into have-here / link-from-elsewhere / download."""
     here = {}
