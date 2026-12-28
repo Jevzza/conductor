@@ -100,6 +100,8 @@ loc.add_playlist_placeholder = { en = "https://open.spotify.com/playlist/..." }
 loc.add_youtube = { en = "Add playlist (YouTube Music link)" }
 loc.add_youtube_desc = { en = "Paste a YouTube Music (or YouTube) playlist link and press Enter. The Conductor app downloads it, gets every song ready (a progress bar shows on screen) and switches to it when it's done." }
 loc.add_youtube_placeholder = { en = "https://music.youtube.com/playlist?list=..." }
+loc.redo_songs = { en = "Redo older songs with the better splitter" }
+loc.redo_songs_desc = { en = "Songs you add now have their drums, bass and melody separated more cleanly than before v0.7. Turn this on to redo the songs you already had. It needs a graphics card and takes roughly half a minute per song, longer on older cards; the first time it downloads 700 MB. It runs in the menus and the Mourningstar, stops during missions and carries on afterwards. You hear the redone songs from the next game start." }
 loc.direction = { en = "Gameplay music direction" }
 loc.direction_desc = { en = "Who decides when the music changes during missions. Conductor: anticipates fights, follows enemy numbers and changes songs as fights escalate. Native game: follows Darktide's own music states exactly, just with your music. Menus, hub, loadout and loading screens work the same either way." }
 loc.direction_conductor = { en = "Conductor" }

@@ -162,8 +162,65 @@ def process_folder(f: str, missing: int = 0) -> int:
     return 0
 
 
+def _app_alive() -> bool:
+    """Is the app that started this job still running? (True when it isn't known)"""
+    pid = os.environ.get("CONDUCTOR_APP_PID")
+    try:
+        import psutil
+        return not pid or psutil.pid_exists(int(pid))
+    except (ImportError, ValueError):
+        return True
+
+
+def redo_songs(first: str) -> int:
+    """Split the songs processed before again with the better splitter (mod option; off by default): the playlist playing
+    now first, then the others. A mission stops it (hold) and it carries on afterwards: every song is finished on its own."""
+    from . import ingest, splitter
+    from .playlists import all_playlists
+    lists_ = all_playlists()
+    folders = [lists_[n] for n in sorted(lists_, key=lambda n: n != first)]
+    todo = splitter.pending(folders)
+    if not todo:
+        return 0
+    report(0.0, f"Splitting {len(todo)} songs again - it stops while you're in a mission")
+    p = subprocess.Popen([ingest.VENV_PY, "-W", "ignore", "-m", "conductor.splitter", *folders], cwd=HERE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         creationflags=NOWIN, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    t0, res = time.time(), None
+    for line in p.stdout:
+        line = line.rstrip()
+        m = re.match(r"\[(\d+)/(\d+)\]", line)
+        if m:
+            k, n = int(m.group(1)), int(m.group(2))
+            report(k / n, f"Splitting songs again {k}/{n} - {ingest._eta((time.time() - t0) / k * (n - k))}")
+        elif line.startswith("DONE "):
+            res = json.loads(line[5:])
+        elif line.startswith("Downloading"):
+            report(0.0, line)
+        if line:
+            print(line, flush=True)
+        if not _app_alive():                                # the game was closed: no work behind the player's back
+            p.kill()
+            report(1.0, "Splitting songs again: stopped for now", "done")
+            return 0
+    p.wait()
+    if res is None:
+        report(1.0, "Splitting songs again stopped with an error - see cache/addlist.log", "error")
+        return 1
+    if res["why"]:
+        report(1.0, f"Songs not split again: {res['why']}. {res['left']} left - it tries again at the next game start", "error")
+        return 1
+    kept = f", {res['thin']} kept as they were (their bass came out thin)" if res["thin"] else ""
+    bad = f", {res['failed']} failed" if res["failed"] else ""
+    heard = ". You hear them from the next game start" if res["better"] else ""
+    report(1.0, f"{res['better']} songs split again{kept}{bad}{heard}", "done")
+    return 0
+
+
 def main(url: str) -> int:
     url = url.strip()
+    if url.startswith("redo:"):
+        return redo_songs(url[5:])
     if url.startswith("local:"):
         return process_folder(url[6:])
     if is_youtube(url):
@@ -290,21 +347,96 @@ def start(url: str) -> bool:
     second: 2026-12-12 a second Enter during the download started a twin that then reported its playlist "ready"."""
     lock = os.path.join(HERE, "cache", "ingest.lock")
     job = os.path.join(HERE, "cache", "addlist.pid")
+    if _redo["job"] and not url.startswith("redo:") and _stop_redo():      # a new playlist goes first; the redo carries on after it
+        _redo.update(job=None, tried=False)
     if _job_alive(lock) or (os.path.exists(job) and _job_alive(job)):
         return False                                        # the caller says so; the running job's progress stays
-    report(0.0, "Starting")
+    if not url.startswith("redo:"):                         # (a redo speaks up once it has found songs to do)
+        report(0.0, "Starting")
     log = open(os.path.join(HERE, "cache", "addlist.log"), "a", encoding="utf-8")
     # python.exe (not the app's pythonw): a console process with CREATE_NO_WINDOW gets a hidden console that
     # spotDL's ffmpeg children share; under pythonw every ffmpeg opened its own window and tabbed you out
     exe = sys.executable.replace("pythonw.exe", "python.exe").replace("pythonw3", "python3")
     p = subprocess.Popen([exe, "-m", "conductor.addlist", url], cwd=HERE, stdout=log, stderr=log,
-                         creationflags=NOWIN, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                         creationflags=NOWIN, env={**os.environ, "PYTHONIOENCODING": "utf-8", "CONDUCTOR_APP_PID": str(os.getpid())})
     try:
         with open(job, "w", encoding="utf-8") as f:
             f.write(str(p.pid))
     except OSError:
         pass
     return True
+
+
+_redo = {"t": -1e9, "job": None, "tried": False, "busy": False, "n": None}
+
+
+def _stop_redo() -> bool:
+    """End a running redo (it would keep its graphics memory while suspended). Only that job, never a playlist import."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    hit = []
+    for p in psutil.process_iter(["cmdline"]):
+        try:
+            a = p.info["cmdline"] or []
+            if "conductor.addlist" in a and a[-1].startswith("redo:"):
+                hit += p.children(recursive=True) + [p]
+        except (psutil.Error, OSError):
+            pass
+    for p in hit:
+        try:
+            p.kill()
+        except (psutil.Error, OSError):
+            pass
+    if hit:
+        report(1.0, "Splitting songs again: stopped for now", "done")
+    return bool(hit)
+
+
+def redo_tick(on: bool, in_mission: bool, playlist: str, now: float) -> None:
+    """From the app loop: the mod's "Redo older songs" option. Starts the redo outside missions when songs are left, stops
+    it for a mission or when the option goes off. One that ended on its own isn't started again until the option is
+    switched off and on, or the next game start."""
+    r = _redo
+    if not on:
+        r.update(tried=False, n=None)
+        if r["job"]:
+            _stop_redo()
+            r["job"] = None
+        return
+    if in_mission:
+        if r["job"]:
+            if _stop_redo():
+                r["tried"] = False
+            r["job"] = None
+        return
+    if now - r["t"] < 5.0:
+        return
+    r["t"] = now
+    if r["job"] or r["tried"] or r["busy"]:
+        if r["job"] and not _job_alive(os.path.join(HERE, "cache", "addlist.pid")):
+            r["job"] = None                                 # ended on its own
+        return
+    if r["n"] is None:                                      # count off the main loop: it reads every playlist folder
+        r["busy"] = True
+
+        def count():
+            try:
+                from . import splitter
+                from .playlists import all_playlists
+                r["n"] = len(splitter.pending(all_playlists().values()))
+            except Exception as e:
+                print("songs to split again:", repr(e)[:200], flush=True)
+                r["n"] = 0
+            finally:
+                r["busy"] = False
+        threading.Thread(target=count, daemon=True).start()
+        return
+    if r["n"] == 0:
+        r["tried"] = True
+    elif start("redo:" + playlist):                         # (False: a playlist is being added - after it)
+        r.update(job=True, tried=True, n=None)
 
 
 _hold = {"t": 0.0, "pids": set(), "on": False}

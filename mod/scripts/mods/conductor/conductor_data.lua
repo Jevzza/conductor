@@ -132,6 +132,12 @@ local data = {
 				max_length       = 400,
 			},
 			{
+				setting_id    = "redo_songs",
+				tooltip       = "redo_songs_desc",
+				type          = "checkbox",
+				default_value = false,
+			},
+			{
 				setting_id    = "direction",
 				tooltip       = "direction_desc",
 				type          = "dropdown",

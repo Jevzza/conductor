@@ -292,6 +292,23 @@ def prep(folder: str) -> dict:
     return {"songs": made, "failed": failed}
 
 
+def renew(key: str) -> None:
+    """A song was split again (splitter.redo): its spectrograms, profile and event map from the new split. A running app
+    keeps what it has read of the song until its next start (the length and the beats are the same)."""
+    from . import conductor_net as CN, gpu_routes as GR, seam, song_events as SE
+    if not _has_mel(key):                                   # the net doesn't know this song: nothing to renew
+        return
+    with open(os.path.join(MEL_DIR, key + ".json"), encoding="utf-8") as fh:
+        added = json.load(fh).get("added")
+    m, info, pf = _mel_and_profile(key, seam._melspec(), True)
+    if not added:
+        info.pop("added", None)
+    seam.save_mel(key, m, info)
+    merge(CN.PROFILES, {key: pf})
+    if key in GR.struct():
+        merge(SE.OUT, SE.run([key]))
+
+
 # ── every song's structure from the grids there are now ────────────────────────
 def all_structs(known, progress=lambda k, n, s, title: None) -> dict:
     """{key: structure} for the known songs of every registered playlist (the first playlist with the song counts:

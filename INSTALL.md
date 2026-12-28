@@ -15,7 +15,7 @@ It comes in two forms, from the same folder:
 - **A graphics card with 8 GB of memory or more:** NVIDIA (GeForce GTX 16 series, RTX 20 series or newer), or AMD on Linux (Radeon RX 7000 / 9000; tested on an RX 9070-class card). Conductor's neural net chooses all the music and needs it. See [The neural net](#the-neural-net).
   - **No such card:** Conductor stays off and the game's own music plays. It tells you once in the game chat.
   - **AMD on Windows:** not supported.
-- About 6 GB of free disk space, plus about 10 MB per song.
+- About 7 GB of free disk space, plus about 10 MB per song.
 - An internet connection for the first start and for adding playlists.
 - **In-game only:** the Darktide Mod Framework (DMF) and the Darktide Mod Loader, the same as any other Darktide mod.
 
@@ -60,6 +60,8 @@ You don't need many calm songs, because Conductor can loop the calm parts. More 
 
 Every new song gets **processed** once: Conductor finds its beats, sections and instruments. This is the slow part. Expect it to take a while for a big playlist, even with a fast graphics card. A progress bar shows how far along it is, and Conductor switches to the playlist by itself when it's done. Adding the same link again later only fetches the new songs.
 
+The drums, bass and melody are separated by a splitter that needs the graphics card (about 2 GB of its free memory). It's downloaded with the first songs you add (700 MB). Where it can't run, a simpler splitter does the job.
+
 The last step, "getting the neural net ready", gets what the neural net needs to know about your songs. It needs the graphics card.
 
 A folder of your own files shows up in the playlist list marked **"not processed - pick to process"**. Pick it and processing starts.
@@ -71,6 +73,7 @@ A folder of your own files shows up in the playlist list marked **"not processed
 Open **Options → Mods → Conductor**. The main settings:
 
 - **Add playlist (Spotify link)** / **Add playlist (YouTube Music link)**: paste a link and press Enter.
+- **Redo older songs with the better splitter** (off by default): redoes the songs you processed before v0.7, roughly half a minute each, longer on older cards. It runs in the menus and the Mourningstar, stops during missions and carries on afterwards. You hear the redone songs from the next game start.
 - **Playlist**: which playlist to play. New playlists appear here after a game restart.
 - **Next playlist** (key): switch playlists on the fly.
 - **Replace game music**: silences Darktide's own score while Conductor plays. Your in-game Music volume slider then controls Conductor.
