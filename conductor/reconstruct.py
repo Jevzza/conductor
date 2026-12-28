@@ -49,10 +49,15 @@ def track(path: str):
     if path in _TRACKS:
         return _TRACKS[path]
     from .library import Library
-    lib = Library.build(os.path.dirname(path), os.path.join(HERE, "cache"), progress=lambda m: None,
+    import ntpath
+    from . import pathmap
+    folder = pathmap.local((ntpath if "\\" in path else os.path).dirname(path))         # a log made on another computer too
+    lib = Library.build(folder, os.path.join(HERE, "cache"), progress=lambda m: None,
                         backfill=False, cached_only=True)
     for t in lib.tracks:
         _TRACKS[t.path] = t
+        if ntpath.basename(t.path) == ntpath.basename(path):      # (two folders there may be one here)
+            _TRACKS.setdefault(path, t)
     if path not in _TRACKS:
         raise KeyError(f"no analysed track for {path}")
     return _TRACKS[path]

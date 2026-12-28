@@ -35,6 +35,9 @@ The self-training rounds (nn/rounds.py, 2026-12-19) add options; without them no
                    seed and this length (by name alone a retrained net silently got its old rollouts)
   --worker NAME    two processes can share one folder (their own recent-song and index files)
   --seed N         the director's dice for this rollout (net_director.snippet(seed=N))
+  --generated TEXT 2026-12-22: an extra replay made only to have more training data. The text is written into every file and
+                   its index row; training marks each decision from it `generated` and counts them apart (the game events are
+                   the recording's, the music and what the net did over it never happened in a real match)
 Richer trace (--out or --strict):
   dec2         one entry per decision, taken BEFORE the net decides (the step columns are read after the tick, so at
                a step where it just moved they already hold that move): {t, running, ok (a moment could be built),
@@ -246,20 +249,21 @@ def _write_json(path: str, obj) -> None:
 
 def reusable(old: dict, sha: str, env: dict, seed, minutes) -> bool:
     """--strict: a finished rollout file counts only for the very same net file, switches, dice and length."""
-    return bool(old.get("v") == VERSION and old.get("model_sha") == sha and (old.get("env") or {}) == (env or {})
+    bare = lambda e: {k: v for k, v in (e or {}).items() if k != "CONDUCTOR_MODEL"}   # (its path differs between PCs; the sha is the net)
+    return bool(old.get("v") == VERSION and old.get("model_sha") == sha and bare(old.get("env")) == bare(env)
                 and old.get("seed") == seed and "dec2" in old
                 and (old.get("complete") if not minutes else old.get("minutes") == minutes))
 
 
 def rollout(model: str, recordings=None, minutes: float | None = None, mission: int | None = None, redo: bool = False,
             env: dict | None = None, out_dir: str | None = None, missions_at=None, strict: bool = False, worker: str = "",
-            seed: int | None = None) -> dict:
+            seed: int | None = None, generated: str = "") -> dict:
     """Every mission of the recordings through this net on the live path -> cache/nn/rollouts/<model name>/.
     The rounds' options (module text): out_dir, missions_at = [(recording, mission index, t0, t1)], strict, worker, seed."""
     from .. import net_director as ND
     tag = tag_of(model)
-    if out_dir is not None or missions_at is not None or strict or worker or seed is not None:
-        return _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, strict, worker, seed)
+    if out_dir is not None or missions_at is not None or strict or worker or seed is not None or generated:
+        return _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, strict, worker, seed, generated)
     od = os.path.join(ROOT, tag)
     os.makedirs(od, exist_ok=True)
     ND._NET_RECENT = os.path.join(od, "_net_recent.json")     # the game's own recent-song memory stays untouched
@@ -304,12 +308,56 @@ def rollout(model: str, recordings=None, minutes: float | None = None, mission: 
     return rep
 
 
-def _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, strict, worker, seed) -> dict:
+def rich_ok(d: dict) -> bool:
+    return all(k in d for k in ("dec2", "model_sha", "t0", "t1", "secs"))
+
+
+def _row(d: dict, out: str, list_end: float) -> dict:
+    """The index row of one finished rollout file."""
+    return {"file": os.path.basename(out), "recording": d["recording"], "mission": d["mission"], "t0": d["t0"], "t1": d["t1"],
+            "complete": d["complete"], "model_sha": d["model_sha"], "seed": d.get("seed"), "minutes": d.get("minutes"),
+            "mission min": round(float((d["t"][-1] - d["t"][0]) / 60.0), 1), "secs": d["secs"], "decisions": len(d["dec2"]),
+            "no state": sum(1 for s_ in d["dec2"] if s_.get("state") is None),
+            "moves": dict(collections.Counter(m[1] for m in d["moves"])), "layers / hits": len(d["accents"]),
+            "songs": len(d["keys"]), "errors": d["errors"], "list end": list_end,
+            **({"generated": d["generated"]} if d.get("generated") else {})}
+
+
+def _cap_card() -> None:
+    """REPLAYS_CARD_MB (more_replays): the most this worker's tensors and cache may hold on the card. 2026-12-22: a decision
+    needs 0.8 GB, but the cache grew to 2.3 GB a worker and six of them ran a 12 GB card out of memory. At the cap the
+    cache is reused instead; the results do not depend on it."""
+    mb = int(os.environ.get("REPLAYS_CARD_MB") or 0)
+    if mb:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.set_per_process_memory_fraction(min(1.0, mb * 2 ** 20 / torch.cuda.get_device_properties(0).total_memory))
+
+
+def _end_with_parent() -> None:
+    """2026-12-22: a player started by more_replays ends when that is gone (a hard kill on Windows leaves its children running)."""
+    pid = int(os.environ.get("REPLAYS_PARENT_PID", "0") or 0)
+    if not pid:
+        return
+    import threading
+    import psutil
+
+    def watch():
+        while psutil.pid_exists(pid):
+            time.sleep(5)
+        print("the driver is gone: this player ends", file=sys.stderr, flush=True)
+        os._exit(4)
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, strict, worker, seed, generated="") -> dict:
     """The rounds' rollout: explicit missions (numbered as net_director.snippet numbers them, checked by start time),
     its own folder, the state before every decision, strict reuse, an index file after every mission."""
     from .. import net_director as ND
     tag = tag_of(model)
     path = model if os.path.isabs(model) else os.path.join(HERE, model)
+    _end_with_parent()
+    _cap_card()
     sha = sha1_of(path)
     od = os.path.abspath(out_dir) if out_dir is not None else os.path.join(ROOT, tag)
     os.makedirs(od, exist_ok=True)
@@ -333,6 +381,9 @@ def _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, stri
             if reusable(old, sha, env, seed, minutes) if strict else (old.get("v") == VERSION and old.get("complete")):
                 session, fresh = {"starts": old["starts"], "recent": old["recent"]}, False
                 rep["skipped"] += 1
+                if rich_ok(old):                              # stopped between the file and its index row: the row is written now
+                    idx[os.path.basename(out)] = _row(old, out, float(t1))
+                    _write_json(ipath, idx)
                 continue
         first = os.path.join(od, f"_first_songs_{name}.json")
         if fresh and os.path.exists(first):                   # no earlier mission of this recording is kept: the opening
@@ -351,18 +402,14 @@ def _rollout_x(model, minutes, redo, env, out_dir, missions_at, recordings, stri
         # complete = it ran to the end of the mission as this net's switches cut it (never with a length limit)
         d.update(v=VERSION, model=tag, model_sha=sha, seed=seed, minutes=minutes or None, recording=name, mission=k,
                  env=env or {}, errors=r["errors"], missed_joins=r["missed joins"], t0=float(d["t"][0]), t1=float(d["t"][-1]),
-                 complete=bool(not minutes and d["t"][-1] >= float(r["span"][1]) - 0.25), secs=round(time.time() - w0, 1))
+                 complete=bool(not minutes and d["t"][-1] >= float(r["span"][1]) - 0.25), secs=round(time.time() - w0, 1),
+                 **({"generated": generated} if generated else {}))
         with open(out + ".tmp", "wb") as fh:
             pickle.dump(d, fh, protocol=4)
         os.replace(out + ".tmp", out)
         session = {"starts": d["starts"], "recent": d["recent"]}
+        row = _row(d, out, float(t1))
         mins = (d["t"][-1] - d["t"][0]) / 60.0
-        row = {"file": os.path.basename(out), "recording": name, "mission": k, "t0": d["t0"], "t1": d["t1"],
-               "complete": d["complete"], "model_sha": sha, "seed": seed, "minutes": minutes or None,
-               "mission min": round(float(mins), 1), "secs": d["secs"], "decisions": len(d["dec2"]),
-               "no state": sum(1 for s_ in d["dec2"] if s_.get("state") is None),
-               "moves": dict(collections.Counter(m[1] for m in d["moves"])), "layers / hits": len(d["accents"]),
-               "songs": len(d["keys"]), "errors": d["errors"], "list end": float(t1)}
         idx[row["file"]] = row
         _write_json(ipath, idx)
         rep["missions"].append(row)
@@ -455,9 +502,10 @@ def aligned(ro: dict, rows: list, meta: dict | None = None) -> dict:
     ok = np.abs(ro["t"][j] - ts) < 0.06
     kid, pos = ro["key"][j], ro["pos"][j]
     has = ok & (kid >= 0) & np.isfinite(pos)
-    return {"t": ts, "ok": ok,
-            "km": km, "key": [names[int(kid[i])] if has[i] else None for i in range(len(rows))],
-            "pos": [float(pos[i]) if has[i] else None for i in range(len(rows))],
+    from .loops import stretches
+    key_ = [names[int(kid[i])] if has[i] else None for i in range(len(rows))]
+    pos_ = [float(pos[i]) if has[i] else None for i in range(len(rows))]
+    return {"t": ts, "ok": ok, "km": km, "key": key_, "pos": pos_, "stretch": stretches(ts, key_, pos_),
             "dir": [ro["dirs"][int(x)] for x in ro["dir"][j]],
             **{c: ro[c][j] for c in ("pending", "busy_left", "net", "song_t", "last_move", "last_accent")}}
 
@@ -469,13 +517,15 @@ def history(m: dict, ro: dict, al: dict, i: int) -> dict:
         m["song_s"] = max(0.0, t - float(al["song_t"][i]))
     m["since_move"] = t - float(al["last_move"][i])
     m["since_accent"] = t - float(al["last_accent"][i])
+    m["stretch_s"] = float(al["stretch"][i])
     m["plays"] = dict(collections.Counter(al["km"].get(k, k) for ts, k in ro["starts"] if t - 3600.0 < ts <= t))
     m["blend_left"], m["pending"], m["ro"] = float(al["busy_left"][i]), bool(al["pending"][i]), True
     return m
 
 
 def main(a: list) -> dict:
-    opt = {"--minutes": None, "--mission": None, "--out": None, "--missions": None, "--worker": None, "--seed": None}
+    opt = {"--minutes": None, "--mission": None, "--out": None, "--missions": None, "--worker": None, "--seed": None,
+           "--generated": None}
     redo, strict, rest, i = False, False, [], 0
     while i < len(a):
         if a[i] in opt:
@@ -491,13 +541,13 @@ def main(a: list) -> dict:
     if not rest:
         raise SystemExit(__doc__)
     env = apply_env(rest[0])
-    if strict or any(opt[k] is not None for k in ("--out", "--missions", "--worker", "--seed")):
+    if strict or any(opt[k] is not None for k in ("--out", "--missions", "--worker", "--seed", "--generated")):
         at = None
         if opt["--missions"] is not None:
             at = [tuple(x) for x in json.load(open(opt["--missions"], encoding="utf-8"))]
         return rollout(rest[0], rest[1:] or None, float(opt["--minutes"]) if opt["--minutes"] else None, None, redo, env,
                        out_dir=opt["--out"], missions_at=at, strict=strict, worker=opt["--worker"] or "",
-                       seed=int(opt["--seed"]) if opt["--seed"] is not None else None)
+                       seed=int(opt["--seed"]) if opt["--seed"] is not None else None, generated=opt["--generated"] or "")
     return rollout(rest[0], rest[1:] or None, float(opt["--minutes"]) if opt["--minutes"] else None,
                    int(opt["--mission"]) if opt["--mission"] is not None else None, redo, env)
 

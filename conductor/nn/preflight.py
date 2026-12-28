@@ -43,7 +43,15 @@ LIVE_FLAGS = SIDECAR_BASE + tuple(P + n for n in (
     "HEARD",                                                     # 2026-12-21: nn/heard.py, blends judged by what is heard on the way, four inputs
     "HUB_MOVES",                                                 # 2026-12-21 pass 25: the hub's list: calm songs, calm landings
     "HORDE_COUNT",                                               # 2026-12-21: reflex.py, hordes from the enemy counts; swings are no moment
-    "KILL_STANDOUT"))                                            # 2026-12-21: reflex.py, only a special that stands out is a moment
+    "KILL_STANDOUT",                                             # 2026-12-21: reflex.py, only a special that stands out is a moment
+    "STUCK_DUE",                                                 # 2026-12-22: nn/loops.py, an intense stretch gone round twice = due
+    "LEAD_TIMES",                                                # 2026-12-22: tiers.moves names the bar the player really lands on
+    "FILL_JOIN",                                                 # 2026-12-23: nn/ahead.py, one bar of drums between intense parts
+    "SONG_INTRO",                                                # 2026-12-23: nn/gpu_routes.py, 4 bars or more into another song
+    "REAL_FIGHT", "NET_EAR",                                     # 2026-12-25: nn/fight.py (three inputs), nn/net_ear.py (it hears its joins)
+    "CLASH",                                                     # 2026-12-26: nn/clash.py, the "last blow" input is who is together
+    "MORE_BLENDS",                                               # 2026-12-25: nn/more_blends.py, more ways to join, one input
+    "BLEND_CTL"))                                                # 2026-12-24: routes.py, levels and low / high knobs in the blends
 # 2026-12-20 pass 24: its switches come as a set. Any one on -> all must be on, the oversampling > 1, the hub kept in training.
 # (`check --need-pass24` asks for them whether or not one is set: the chain script uses it.)
 PASS24 = tuple(P + n for n in ("FB_AHEAD", "AHEAD_MOVES", "FB_CROWD_NOJUMP", "HUB_TRAIN"))
@@ -72,6 +80,22 @@ NEEDS = {
     P + "TGT_PREFLIGHT": (P + "FB_REST_SPAN",),                  # the teacher check asks for silence scored over its length
     P + "FB_AHEAD": (P + "FREE",),                               # 2026-12-20 pass 24: points on feedback.table
     P + "FB_CROWD_NOJUMP": (P + "FREE",),
+    P + "FB_ONE_ANSWER": (P + "FB_LOOP",),                       # 2026-12-22: laid over the points only with pass 24 / 25's on
+    P + "FB_HELD2": (P + "FB_ONE_ANSWER", P + "FB_REST_SPAN", P + "TIERS"),   # 2026-12-22: its rule, and when enemies are back
+    P + "LEAD_TIMES": (P + "TIERS",),
+    P + "STUCK_DUE": (P + "STATE_IN",),
+    P + "FILL_JOIN": (P + "SHORT_LOOPS", P + "RISERS"),
+    P + "SONG_INTRO": (P + "SEAMLESS",),
+    P + "BLEND_CTL": (P + "SEAMLESS", P + "SHORT_LOOPS", P + "JUMP_BLEND"),
+    P + "MORE_BLENDS": (P + "BLEND_CTL", P + "HEARD", P + "STATE_IN", P + "FILL_JOIN"),
+    P + "REAL_FIGHT": (P + "FREE", P + "TIERS", P + "FB_LOOP", P + "FB_HELD2", P + "MORE_BLENDS"),   # its points need when a move is heard
+    P + "CLASH": (P + "REAL_FIGHT",),
+    P + "KNOWN": (P + "FREE", P + "FORESEE", P + "REAL_FIGHT", P + "CLASH"),   # 2026-12-27: teachers without hindsight
+    P + "NET_EAR": (P + "FREE", P + "JOIN_EAR"),
+    P + "FB_FILL": (P + "FB_HELD2", P + "FB_LOOP", P + "FILL_JOIN"),
+    P + "FB_INTRO": (P + "FB_AHEAD", P + "SONG_INTRO"),
+    P + "END_STAY": (P + "MISSION_END",),
+    P + "FB_BEGUN": (P + "FB_LOOP",),
     P + "HUB_TRAIN": (P + "FREE",),
     P + "AHEAD_MOVES": (P + "SEAMLESS",),                        # its "[lead style]" names play as that AI blend only with it
     P + "SHORT_LOOPS": (P + "AHEAD_MOVES", P + "SEAMLESS", P + "FREE"),   # 2026-12-21 pass 25: the loop moves are the ahead slots
@@ -85,7 +109,9 @@ NEEDS = {
 # training switches of this fix that are 0 / 1 (a value like "true" would silently be off)
 BOOLS = tuple(P + n for n in ("FB_REST_SPAN", "FB_ROUGH_PLACES", "FB_MARK_SILENCE", "GOALS_1219", "MARKS", "MARKS_ROUGH", "TGT_GO",
                               "TGT_PREFLIGHT", "MARK_COMEBACK", "MARK_OVERRIDE_ALL", "SKIP_HUB",
-                              "FB_AHEAD", "AHEAD_MOVES", "FB_CROWD_NOJUMP", "HUB_TRAIN", "SHORT_LOOPS", "HEARD", "WAY_OUT", "HUB_MOVES", "FB_LOOP", "KILL_STANDOUT", "FB_HITS", "HORDE_COUNT"))
+                              "FB_AHEAD", "AHEAD_MOVES", "FB_CROWD_NOJUMP", "HUB_TRAIN", "SHORT_LOOPS", "HEARD", "WAY_OUT", "HUB_MOVES", "FB_LOOP", "KILL_STANDOUT", "FB_HITS", "FB_ONE_ANSWER",
+                              "HORDE_COUNT", "FB_HELD2", "LEAD_TIMES", "STUCK_DUE", "KEEP_LAST",
+                              "FILL_JOIN", "SONG_INTRO", "FB_FILL", "FB_INTRO", "END_STAY", "FB_BEGUN", "BLEND_CTL", "MORE_BLENDS", "COHERE", "JOIN_EAR", "REAL_FIGHT", "NET_EAR", "CLASH", "KNOWN"))
 
 
 def _on(d: dict, k: str) -> bool:
@@ -139,7 +165,7 @@ def check(sidecar: dict, env: dict, allow=()) -> list:
             on = _on(d, k) if k != P + "ROUNDS" else _norm(d.get(k)) not in ("0",)
             if on:
                 for n in need:
-                    if not _on(d, n):
+                    if not _on(d, n) and (d is env or n in LIVE_FLAGS):   # (a teachers' switch is never in the game's file)
                         bad.append(f"{where}: {k} is on but {n} is not (it needs it)")
         for k in LIVE_FLAGS:
             if k not in NUMBERS and k in d and d[k] not in ("0", "1"):
@@ -150,6 +176,8 @@ def check(sidecar: dict, env: dict, allow=()) -> list:
     for k in TEST_ONLY:
         if _norm(env.get(k)) != "0":
             bad.append(f"training: {k} is a test switch and must not be set in a run")
+    if _on(env, P + "CLASH") and not _on(env, P + "KNOWN"):         # 2026-12-27 user: no lesson from what it could not know
+        bad.append("training: CONDUCTOR_CLASH without CONDUCTOR_KNOWN (the clash lesson would read the recording's own future)")
     if _on(env, P + "TGT_GO") and _on(env, P + "GOALS_1219") and _on(env, P + "MARK_OVERRIDE_ALL"):
         bad.append("training: CONDUCTOR_TGT_GO with CONDUCTOR_MARK_OVERRIDE_ALL=1 (a mark would replace every other teacher, "
                    "the 'move now' target included)")
@@ -214,7 +242,9 @@ def hits(env: dict, need: bool = False) -> list:
         return []
     bad = [f"fewer hits: {k} is not on (it is {env.get(k, 'unset')!r})" for k in HITS if not _on(env, k)]
     try:
-        if not float(env.get(HIT_WEIGHT, "1") or 1) > 1.0:
+        if _on(env, P + "FB_HELD2"):                             # 2026-12-22 audit: "answered already" is right now; drawing those
+            float(env.get(HIT_WEIGHT, "1") or 1)                 # more often again and again is what the net memorised
+        elif not float(env.get(HIT_WEIGHT, "1") or 1) > 1.0:
             bad.append(f"fewer hits: {HIT_WEIGHT} must be more than 1 (it is {env.get(HIT_WEIGHT, 'unset')!r})")
     except ValueError:
         bad.append(f"fewer hits: {HIT_WEIGHT}={env.get(HIT_WEIGHT)!r} is not a number")
@@ -245,7 +275,8 @@ def check_ckpt(model: str, sidecar: dict) -> list:
     pairs = (("end", "MISSION_END", "the mission-end inputs"), ("nst", "STATE_IN", "its own state as inputs"),
              ("air", "AIRLOCK", "the airlock inputs"), ("go", "MOVE_NOW", "the trained 'move now' output"),
              ("tiers", "TIERS", "its own layers / inserts"), ("free", "FREE", "playing without rules on top"),
-             ("fore", "FORESEE", "the forecast inputs"), ("ev", "EV", "the song event map"))
+             ("fore", "FORESEE", "the forecast inputs"), ("ev", "EV", "the song event map"),
+             ("ear", "NET_EAR", "hearing its own joins"))
     for key, flag, what in pairs:
         has, on = bool(ck.get(key)), _on(side, P + flag)
         if has and not on:

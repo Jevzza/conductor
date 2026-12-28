@@ -189,7 +189,7 @@ def beat_swap(rng, sa, pa: float, rate: float, sb, b0: float, L: int):
     n = rng.choice(good)
     w = 2 if n >= 3 and rng.random() < 0.6 else 1                # the old melody's way out, bars; it is gone at n
     s = routes.gen_name({"L": L, "a": [n, n, n - w], "b": [n, n, n], "fade": [0, 0, w, 0, 0, rng.choice((1, 2))], "hook": (0, 0),
-                         "loud": 0, "trail": 0, "ramp": 0})
+                         "loud": 0, "trail": 0, "ramp": 0, "eq": routes.knob_sample(rng)})
     routes.register_gen(s)
     return s
 

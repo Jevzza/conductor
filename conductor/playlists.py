@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 
+from . import pathmap
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 INDEX_PATH = os.path.join(HERE, "playlists.txt")
@@ -28,12 +30,17 @@ def _save(cfg: dict) -> None:
     os.replace(tmp, CONFIG_PATH)
 
 
-def all_playlists(cfg: dict | None = None) -> dict[str, str]:
-    cfg = cfg or _load()
+def _raw(cfg: dict) -> dict[str, str]:
+    """{name: folder} as config.json spells the folders."""
     pl = dict(cfg.get("playlists") or {})
     if not pl and cfg.get("music"):
         pl[os.path.basename(os.path.normpath(cfg["music"]))] = cfg["music"]
     return pl
+
+
+def all_playlists(cfg: dict | None = None) -> dict[str, str]:
+    """{name: folder}, the folders as they are called on this computer (pathmap.py)."""
+    return {n: pathmap.local(f) for n, f in _raw(cfg or _load()).items()}
 
 
 def train_music() -> str:
@@ -41,7 +48,7 @@ def train_music() -> str:
     current playlist, else the first one ("" when there are none)."""
     cfg = _load()
     if cfg.get("train_music"):
-        return cfg["train_music"]
+        return pathmap.local(cfg["train_music"])
     pl = all_playlists(cfg)
     return pl.get(cfg.get("playlist")) or next(iter(pl.values()), "")
 
@@ -50,7 +57,7 @@ def train_folders() -> list[str]:
     """config "train_folders" if set, else train_music() first, then every other registered playlist folder."""
     cfg = _load()
     if cfg.get("train_folders"):
-        return list(cfg["train_folders"])
+        return [pathmap.local(f) for f in cfg["train_folders"]]
     tm = train_music()
     rest = [f for f in all_playlists().values() if os.path.isdir(f)]
     return list(dict.fromkeys(([tm] if tm else []) + rest))
@@ -58,7 +65,7 @@ def train_folders() -> list[str]:
 
 def register(name: str, folder: str) -> None:
     cfg = _load()
-    pl = all_playlists(cfg)
+    pl = _raw(cfg)
     pl[name] = folder
     cfg["playlists"] = pl
     if cfg.get("removed_playlists"):                          # added again: no longer a removed one
@@ -122,7 +129,7 @@ def counts(folder: str) -> tuple[int, int]:
 
 
 # where downloads go and pasted-in folders are found: config "playlists_dir", else playlists/ next to config.json
-DATA = _load().get("playlists_dir") or os.path.join(HERE, "playlists")
+DATA = pathmap.local(_load().get("playlists_dir")) or os.path.join(HERE, "playlists")
 
 
 def discover() -> list[str]:

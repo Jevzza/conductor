@@ -62,6 +62,7 @@ B_CROWD_POINT = "no silence into a crowd"                # feedback._NEW_REST (C
 # a limit of 0.10 on it would refuse every run for ever. The other two rows can always be kept (staying keeps them): for
 # them KEPT is the plain "wrong". The plain number stays in every row beside it.
 KEPT = "wrong where it could be kept"
+LIKELY = "right where it is likely"                         # (feedback.LIKELY)
 PASS_MARKS = (("no flurry of moves", KEPT, "<=", 0.15),
               ("leaves the music alone without a reason", KEPT, "<=", 0.10),
               ("a fight doesn't run into the song's calm part", KEPT, "<=", 0.10),
@@ -69,6 +70,24 @@ PASS_MARKS = (("no flurry of moves", KEPT, "<=", 0.15),
               ("a major moment gets a real move", "right when it could", ">=", 0.80),
               (ROW_SILENCE, "share", "<=", 0.02),
               (ROW_GO_MAJOR, "share", ">=", 0.90))
+if os.environ.get("CONDUCTOR_FB_ONE_ANSWER", "0") == "1" and os.environ.get("CONDUCTOR_FB_HELD2", "0") == "1":
+    # 2026-12-22 (audit): with the deadline in the points (feedback.HELD2) these rows say "heard by the moment's bar line", "not
+    # again within 8 s" and "no part it has to leave at once" - nothing asked the teachers any of it before
+    PASS_MARKS = PASS_MARKS + (("a medium moment gets a quick insert or layer", "right when it could", ">=", 0.80),
+                               ("no layer on top of the last one", KEPT, "<=", 0.05),
+                               ("a calm or build part gets the time to play", KEPT, "<=", 0.15))
+FIGHT_MARKS = (("a drop-out shows what holds the player", "right when it could", ">=", 0.70),   # 2026-12-26: the user's answers of the
+               ("enemies near and no fight yet: medium", "right when it could", ">=", 0.60),      # listening rounds: nothing asked the teachers
+               ("the first blow gets the drop", "right when it could", ">=", 0.75))               # for them (28 / 21 / 63 % for pass 31's net)
+if os.environ.get("CONDUCTOR_REAL_FIGHT", "0") == "1" and os.environ.get("CONDUCTOR_CLASH", "0") == "1":
+    FIGHT_MARKS = FIGHT_MARKS[:2] + (("the drop lands on the clash", "right when it could", ">=", 0.70),)     # 2026-12-26 (nn/clash.py); the line is a first guess
+if os.environ.get("CONDUCTOR_REAL_FIGHT", "0") == "1":
+    PASS_MARKS = PASS_MARKS + FIGHT_MARKS
+if os.environ.get("CONDUCTOR_KNOWN", "0") == "1":            # 2026-12-27 (nn/known.py): these two ask what really came afterwards,
+    PASS_MARKS = tuple(x for x in PASS_MARKS if x[0] not in (ROW_CROWD, ROW_SILENCE))   # and no forecast is always right: printed, not judged
+    # and a clash is asked for only where it is likely: over all of them a third of the row was clashes in 1 or 2 of the 6 futures,
+    # so the way to pass it was to gamble (4th review: the tuned weight was the heaviest of all, and needless moves went up by half)
+    PASS_MARKS = tuple((x[0], LIKELY, *x[2:]) if x[0] == "the drop lands on the clash" else x for x in PASS_MARKS)
 REASONS = ("a major / medium moment", "a mark in reach", "a guess mark in reach", "a mission-end mark in reach",
            "the part does not fit the crowd", "the song runs into the wrong part", "the song is near its length or ending",
            "the music is out and the lull is over",
@@ -286,6 +305,15 @@ def silent_now(moms, dec: float = 10.0) -> np.ndarray:
     return out
 
 
+def justified_over(FK, Tb, rids, extra=None):
+    """justified(), by the likely futures (nn/known.py): a reason counts when it is there in at least half of them."""
+    got = [justified(F, Tb, rids, extra) for F in FK]
+    if len(got) == 1:
+        return got[0]
+    half = lambda xs: np.mean([np.asarray(x, np.float32) for x in xs], 0) >= 0.5
+    return half([J for J, _ in got]), {k: half([p[k] for _, p in got]) for k in got[0][1]}
+
+
 def justified(FLG, Tb, rids, extra=None, chunk: int = 8192):
     """Is there anything at each decision that can justify a move? (numpy; wraps feedback._V)
     FLG (N, flags): feedback.flags of every training moment; Tb (R, A, cols): feedback.table of every real moment;
@@ -310,7 +338,15 @@ def justified(FLG, Tb, rids, extra=None, chunk: int = 8192):
         ans = c(v.answer_ok)
         parts[REASONS[0]][sl] = (c(v.m_major) | c(v.m_medium) | c(v.crowd8) | mb[sl]) & ans
         parts["_major"][sl] = c(v.m_major) & ans
+        if FB.HELD2:                                           # 2026-12-22: only while a move on offer is still heard by its bar line
+            parts["_major"][sl] &= c(((v.music | v.drop_move) & v.on_time).any(1, keepdims=True))
         parts[REASONS[4]][sl] = c(v.wrong) | (c(v.calm_now) & (c(v.now) >= FB.SKIRMISH))
+        if FB.FT.ON:                                           # 2026-12-25: held is a reason for as long as it lasts; a horde part with nobody
+            parts[REASONS[0]][sl] |= c(v.held_now) & c((v.dropout & (v.end_s <= v.release_s + FB.FT.LAND_S)).any(1, keepdims=True))   # fighting yet,
+            parts[REASONS[4]][sl] |= ~c(v.held_now) & ~c(v.hub) & (c(v.wait) & (c(v.now) >= FB.HORDE) | c(v.contact) & (c(v.now) < FB.HORDE))   # or a first blow without one, is a misfit
+            parts["_major"][sl] &= ~c(v.fits_now)              # (the music fits already: leaving it alone is the answer)
+        if FB.CL.ON:                                           # 2026-12-26: a clash is near and a move on offer drops on it better than staying does
+            parts[REASONS[4]][sl] |= c(v.clash_on) & c((v.music & v.times_it & (v.on_clash > v.on_clash[:, :1])).any(1, keepdims=True))
         parts[REASONS[5]][sl] = (c(v.fight_on) & (c(v.calm_in) <= RUN_INTO_S)) | (c(v.quiet) & (c(v.hot_in) <= RUN_INTO_S))
         parts[REASONS[6]][sl] = (c(v.due) >= -SONG_LEEWAY) | c(v.ending)
         out = sil[sl] | c(v.resting)
@@ -476,6 +512,8 @@ def points_t(F, T, empty, device=None, dtype=None, chunk: int = 8192) -> dict:
                 for pre_, mul_ in fx:
                     if nm.startswith(pre_.strip()):
                         w[i], l[i] = w[i] * float(mul_), l[i] * float(mul_)
+                if FB.HITS and nm == "no layer on top of the last one":     # (as feedback.score; missing here until 2026-12-22)
+                    l[i] *= FB.HITS_X
         nn_ = len(F[k0:k0 + chunk])
         full = lambda a: np.broadcast_to(np.asarray(a, np.float32), (nn_, A))
         w0, ws, ls = [], [], []
@@ -711,9 +749,14 @@ def teacher_exam(F, T, empty, pick, *, ygo=None, major=None, sil=None, excl=None
     import torch
     dev = _dev(device)
     pick_n = _np(pick).astype(np.int64)
-    P = P or points_t(F, T, empty, dev)
+    FK = F if isinstance(F, list) else [F]                    # 2026-12-27 (nn/known.py): one flag table per likely future
+    P = P or points_t(FK[0], T, empty, dev)
     pk = torch.as_tensor(pick_n, device=dev)
-    pts = exam_t(P["when0"], P["ws"], P["ls"], pk, P["empty"], P["names"])
+    if len(FK) > 1:
+        from . import feedback as FB
+        pts = FB.exam_over(FK, T, _np(empty).astype(bool), pick_n)
+    else:
+        pts = exam_t(P["when0"], P["ws"], P["ls"], pk, P["empty"], P["names"])
     n = len(pick_n)
     rows = {ROW_KEEP: {"moments": n, "share": round(float((pick_n == 0).mean()), 4) if n else None}}
     if B_CROWD_POINT in pts:
@@ -743,6 +786,10 @@ def _row(exam: dict, name: str):
 
 def _judged_on(r: dict, field: str) -> int:
     """How many moments a pass mark's number stands on (KEPT: the moments where the rule can be kept)."""
+    if field == LIKELY:
+        return int(r.get("likely") or 0)
+    if field == "right when it could" and os.environ.get("CONDUCTOR_KNOWN", "0") == "1":   # (its moments can be nearly every decision)
+        return int(r.get("could") or 0)
     return int((r.get("could be kept") if field == KEPT else r.get("moments")) or 0)
 
 
@@ -801,7 +848,7 @@ def net_within(exam_net: dict, exam_teacher: dict, points: float = WITHIN):
 
 def net_vs_teacher(F, T, empty, pick_net, pick_teacher, points: float = WITHIN, device=None, **kw) -> dict:
     """C3b: both columns on the same decisions, and whether the net is within `points` of its teachers on every row."""
-    P = points_t(F, T, empty, _dev(device))
+    P = points_t(F[0] if isinstance(F, list) else F, T, empty, _dev(device))
     en = teacher_exam(F, T, empty, pick_net, device=device, P=P, **kw)
     et = teacher_exam(F, T, empty, pick_teacher, device=device, P=P, **kw)
     ok, bad = net_within(en, et, points)
@@ -1125,10 +1172,75 @@ def preflight_exam(FLG, Tb, emp, rids, idx, moms, cands, pick, *, ygo=None, majo
         excl = lull_cells(grid, near_of, dev) | torch.as_tensor(grid.mask(spans or {}), device=dev)
         ends = sil["ends_run"]
     sub = lambda a: None if a is None else np.asarray(_np(a))[idx]
-    ex = teacher_exam(FLG[idx], Tb[q], emp[q], np.asarray(_np(pick))[idx], ygo=sub(ygo), major=sub(major), sil=sil, excl=excl,
+    ex = teacher_exam([x[idx] for x in FLG] if isinstance(FLG, list) else FLG[idx], Tb[q], emp[q], np.asarray(_np(pick))[idx], ygo=sub(ygo), major=sub(major), sil=sil, excl=excl,
                       excl_literal=excl_l, ends_run=ends, device=dev)
     ok, bad = teacher_passes(ex)
     return {"exam": ex, "passes": bool(ok), "failed": bad, "lines": pass_table(ex), "decisions": int(len(idx))}
+
+
+def known_rows(FK, T, empty, chunk: int = 2048) -> list:
+    """The pass marks that are rule points, and the pass 25 limits, over the likely futures: what `tune` counts per move, so
+    that a pick's row is (sum of M at the pick - sum of low) / sum of den, as feedback.exam_over has it.
+    -> [{"row", "op", "lim", "M" (n, A), "low" (n,), "den" (n,), "on" (n,): moments it is judged on}]"""
+    import torch
+    from . import feedback as FB
+    empty, K = np.asarray(empty, bool), len(FK)
+    lim25 = float(os.environ.get("CONDUCTOR_FB_LOOP_TEACHER_MAX", "0") or 0) if FB.LOOP else 0.0
+    want = [(n_, n_, f_, o_, l_, None) for n_, f_, o_, l_ in PASS_MARKS]
+    if lim25 > 0:
+        for where in ("missions", "hub"):
+            for n_ in FB.AHEAD_POINTS + FB.LOOP_NEW + (("the hub is always calm",) if where == "hub" else ()):
+                want.append((f"pass 25, {where}: {n_}", n_, "lost", "<=", lim25, where))
+    acc = {}
+    for k0 in range(0, len(empty), chunk):
+        E = empty[k0:k0 + chunk]
+        part = {}
+        for F in FK:
+            v = FB._V(F[k0:k0 + chunk], T[k0:k0 + chunk])
+            hub = np.asarray(v.hub)[:, 0].astype(bool)
+            fns = {p_[0]: p_[2] for p_ in FB.active_points(v)}
+            full = lambda x: np.broadcast_to(np.asarray(x), E.shape)
+            for row, nm, field, _, _, where in want:
+                if nm not in fns:
+                    continue
+                when, win, lose = fns[nm](v)
+                w = np.asarray(when)[:, 0].astype(bool)
+                if where:
+                    w = w & (hub if where == "hub" else ~hub)
+                win, lose = (full(win) >= 0.5) & ~E, (full(lose) >= 0.5) & ~E
+                can, kept = w & win.any(1), w & (~lose & ~E).any(1)
+                x = part.setdefault(row, {"win": np.zeros(E.shape, np.float32), "lost": np.zeros(E.shape, np.float32), "kept": np.zeros(E.shape, np.float32),
+                                          "all": np.zeros(E.shape, np.float32), "n": np.zeros((4, len(E)), np.float32)})
+                x["win"] += win & can[:, None]
+                x["lost"] += lose & can[:, None]
+                x["kept"] += lose & kept[:, None]
+                x["all"] += lose & w[:, None]
+                x["n"] += np.stack([w, can, kept, w])
+        for row, x in part.items():
+            acc.setdefault(row, []).append(dict(x, low={k_: np.where(E, 1e9, x[k_]).min(1) for k_ in ("lost", "kept")}, top=np.where(E, 0, x["win"]).max(1)))
+    out = []
+    for row, nm, field, op, lim, where in want:
+        if row not in acc:
+            continue
+        c = lambda f_: np.concatenate([f_(x) for x in acc[row]], -1 if f_(acc[row][0]).ndim == 1 else 0)
+        n_all, n_can, n_kept = (np.concatenate([x["n"][j] for x in acc[row]]) for j in (0, 1, 2))
+        if field == "right when it could":
+            M, low, den, on = c(lambda x: x["win"]), np.zeros(len(empty), np.float32), c(lambda x: x["top"]), n_can
+        elif field == LIKELY:
+            top = c(lambda x: x["top"])
+            lik = (top * 2 >= K).astype(np.float32)
+            M, low, den, on = c(lambda x: x["win"]) * lik[:, None], np.zeros(len(empty), np.float32), top * lik, lik * K
+        elif field == KEPT:
+            M, low, den, on = c(lambda x: x["kept"]), c(lambda x: x["low"]["kept"]), n_kept, n_kept
+        elif field == "lost" and n_can.sum() > 0:
+            M, low, den, on = c(lambda x: x["lost"]), c(lambda x: x["low"]["lost"]), n_can, n_all
+        elif field == "lost":                                 # a point that only forbids
+            M, low, den, on = c(lambda x: x["all"]), np.zeros(len(empty), np.float32), n_all, n_all
+        else:
+            continue
+        t = lambda a: torch.as_tensor(np.asarray(a, np.float32))
+        out.append({"row": row, "op": op, "lim": float(lim), "M": t(M), "low": t(np.where(low > 1e8, 0, low)), "den": t(den), "on": t(on / K)})
+    return out
 
 
 def tuner_parts(FLG, Tb, emp, rids, idx, moms, terms: dict, S0, Pr, rule_x, J, leave, major, weights: dict, *, go: bool,
@@ -1144,7 +1256,16 @@ def tuner_parts(FLG, Tb, emp, rids, idx, moms, terms: dict, S0, Pr, rule_x, J, l
     idx = np.asarray(idx, np.int64)
     q = np.asarray(rids)[idx]
     e = np.asarray(emp, bool)[q]
-    P = points_t(FLG[idx], Tb[q], e, dev)
+    FK = [np.asarray(x)[idx] for x in FLG] if isinstance(FLG, list) else [np.asarray(FLG)[idx]]
+    P = points_t(FK[0], Tb[q], e, dev)
+    if len(FK) > 1:                                          # 2026-12-27 (nn/known.py): the points over all the likely futures, as score_over
+        for F_ in FK[1:]:
+            P_ = points_t(F_, Tb[q], e, dev)
+            for k_ in ("ws", "ls", "pen"):
+                P[k_] += P_[k_]
+            del P_
+        for k_ in ("ws", "ls", "pen"):
+            P[k_] /= len(FK)
     rx = np.asarray(rule_x, np.float32)[idx]
     rules1 = rules_t(P, 1.0).cpu().numpy()                    # the rule points at W_FB 1
     f32 = lambda a: np.asarray(a, np.float32)[idx]
@@ -1163,6 +1284,8 @@ def tuner_parts(FLG, Tb, emp, rids, idx, moms, terms: dict, S0, Pr, rule_x, J, l
            "J": T(np.asarray(J, bool)[idx]), "leave": T(np.asarray(leave, bool)[idx]), "major": T(np.asarray(major, bool)[idx]),
            "mission": T(np.array([names.index(moms[i]["src"].split("@")[0]) for i in idx], np.int64)), "missions": names,
            "sil": None, "excl": None, "excl_literal": None}
+    if len(FK) > 1:
+        out["known"] = known_rows(FK, Tb[q], e)
     if miss is not None and cands is not None and len(idx):
         grid, near_of = grid_of(miss)
         sil = silence_inputs(grid, [moms[i] for i in idx], [cands[r] for r in q], Tb[q], e, dec, every_s, dev)
@@ -1176,6 +1299,8 @@ def tuner_parts(FLG, Tb, emp, rids, idx, moms, terms: dict, S0, Pr, rule_x, J, l
 TUNE_POINTS = ("no flurry of moves", "leaves the music alone without a reason", "a fight doesn't run into the song's calm part",
                "a major moment gets a real move", "a long calm stretch with nobody near may rest",
                "the music comes back when enemies arrive")
+if os.environ.get("CONDUCTOR_REAL_FIGHT", "0") == "1":
+    TUNE_POINTS = tuple(TUNE_POINTS) + tuple(m_[0] for m_ in FIGHT_MARKS)
 TUNE_ENV = {"W_FB": "CONDUCTOR_W_FB", "W_JUDGE": "CONDUCTOR_W_JUDGE", "W_LEVEL": "CONDUCTOR_W_LEVEL", "W_SEAM": "CONDUCTOR_W_SEAM",
             "W_REACT": "CONDUCTOR_W_REACT", "GO_MARGIN": "CONDUCTOR_TGT_GO_MARGIN"}
 
@@ -1210,8 +1335,11 @@ def _marks_of(D: dict, pick, ygo) -> dict:
     """The pass-mark rows of K picks: {row: (value (K,), moments)}."""
     out = {}
     K, n = pick.shape
+    for x in D.get("known") or []:                            # over the likely futures (known_rows)
+        got = x["M"][None].expand(K, n, -1).gather(2, pick[:, :, None])[..., 0].sum(1)
+        out[x["row"]] = ((got - x["low"].sum()) / x["den"].sum().clamp_min(1), int(x["on"].sum()))
     for name, field, _, _ in PASS_MARKS:
-        if name in D["row"]:
+        if name in D["row"] and not D.get("known"):
             p = D["row"][name]
             w0 = D["when0"][p]
             idx = pick[:, :, None]
@@ -1243,11 +1371,11 @@ def _marks_of(D: dict, pick, ygo) -> dict:
     return out
 
 
-def _violation(rows: dict, K: int, device):
+def _violation(rows: dict, K: int, device, marks=None):
     """Sum over the pass marks of how far each is missed (in points; a count: per 100 decisions it is about)."""
     import torch
     tot = torch.zeros(K, device=device)
-    for name, _, op, lim in PASS_MARKS:
+    for name, _, op, lim in (marks or PASS_MARKS):
         if name not in rows or rows[name][1] < MIN_ROWS:
             continue
         v = rows[name][0]
@@ -1271,6 +1399,8 @@ def _half(parts: dict, sel, dev) -> dict:
     D["moves"] = D["ok_b"].clone()
     D["moves"][:, 0] = False
     D["row"] = {nm: i for i, nm in enumerate(names)}
+    if parts.get("known"):
+        D["known"] = [dict(x, **{k: x[k][sel].to(dev) for k in ("M", "low", "den", "on")}) for x in parts["known"]]
     if parts.get("sil") is not None:
         s = parts["sil"]
         D["sil"] = {"total": int(s["total"]), **{k: s[k][sel].to(dev) for k in ("dec_a", "dec_b", "rest_a", "rest_b", "is_rest", "placed")}}
@@ -1310,7 +1440,12 @@ def tune(parts: dict, rounds: int = 10, pop: int = 128, elite: int = 16, chunk: 
     ids = torch.unique(mis)
     halfA = torch.isin(mis, ids[0::2])
     names = list(parts["names"])
-    tuned_p = [i for i, nm in enumerate(names) if nm in TUNE_POINTS]
+    marks_ = list(PASS_MARKS)
+    tune_pts = set(TUNE_POINTS)
+    if parts.get("known"):                                   # every point a pass mark or a pass 25 limit asks about
+        marks_ += [(x["row"], "share", x["op"], x["lim"]) for x in parts["known"] if x["row"] not in {m_[0] for m_ in PASS_MARKS}]
+        tune_pts |= {x["row"].split(": ", 1)[1] if x["row"].startswith("pass 25, ") else x["row"] for x in parts["known"]}
+    tuned_p = [i for i, nm in enumerate(names) if nm in tune_pts]
     dims = ["W_FB", "W_LEVEL", "W_SEAM", "W_REACT"] + (["W_JUDGE"] if parts.get("shrink") else []) + \
         (["GO_MARGIN"] if parts.get("go") else []) + [f"x:{names[i]}" for i in tuned_p]
     wide = {"GO_MARGIN": 3.0}                                # the margin starts at 1e-4: it must be able to grow a long way
@@ -1324,7 +1459,7 @@ def tune(parts: dict, rounds: int = 10, pop: int = 128, elite: int = 16, chunk: 
             th = theta(Z[k0:k0 + chunk])
             pick, ygo = _teach(D, th)
             rows = _marks_of(D, pick, ygo)
-            out.append(_violation(rows, len(pick), dev))
+            out.append(_violation(rows, len(pick), dev, marks_))
             rows_all.append(rows)
         return torch.cat(out), rows_all
 
@@ -1334,7 +1469,7 @@ def tune(parts: dict, rounds: int = 10, pop: int = 128, elite: int = 16, chunk: 
         rows = _marks_of(D, pick, ygo)
         t = {nm: {"value": round(float(v[0]), 4), "moments": n} for nm, (v, n) in rows.items()}
         t[ROW_KEEP] = {"value": round(float((pick[0] == 0).float().mean()), 4), "moments": int(pick.shape[1])}
-        t["missed by (sum of points)"] = round(float(_violation(rows, 1, dev)[0]), 4)
+        t["missed by (sum of points)"] = round(float(_violation(rows, 1, dev, marks_)[0]), 4)
         return t
 
     DA, DB = half(halfA), half(~halfA)
@@ -1355,7 +1490,7 @@ def tune(parts: dict, rounds: int = 10, pop: int = 128, elite: int = 16, chunk: 
             hist.append(round(float(obj[order[0]]), 4))
         zero = torch.zeros(len(dims), device=dev)
         res = {"dims": dims, "objective by round (tuning half)": hist,
-               "pass marks": [f"{n_} {f_} {o_} {l_:g}" for n_, f_, o_, l_ in PASS_MARKS],
+               "pass marks": [f"{n_} {f_} {o_} {l_:g}" for n_, f_, o_, l_ in marks_],
                "today, tuning half": table(DA, zero), "tuned, tuning half": table(DA, best_z),
                "today, other half": table(DB, zero), "tuned, other half": table(DB, best_z),
                "decisions (tuning half, other half)": [int(halfA.sum()), int((~halfA).sum())]}

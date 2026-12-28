@@ -33,7 +33,7 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
   A moment less than half a second before a bar line may be answered on the one after it (2026-12-22 user).
 - **Remix = short.** Any of drums / bass / melody may go down as an answer, for up to 2 bars, then the whole song is back.
   A remix that short is never "calm" (G7) and never "not whole" (G1).
-- **First horde after calm:** build, then drop - start the build as the horde is foreseen so the drop lands as it hits.
+- **First horde after calm:** build, then drop - start the build as the horde is foreseen so the drop lands as it hits (2026-12-26: "hits" = the player and the horde meet, not the first blow the player takes).
   If it wasn't seen coming: straight to an intense part on the next bar.
 - **What counts as an important kill (2026-12-21 user, approved; after three real missions with 4-8 "special killed" moments a
   minute):** a special killed within 15 m counts only when it stands out: no other special died there in the 15 s before, and
@@ -84,6 +84,10 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
     drum ... hitting the toms, to bridge into a section really quickly". A needed jump between intense parts goes through one bar
     at most: the song's own drum fill, or its drums on their own, landing on the first beat of the new part. Also when the two
     parts sound alike: the tone at the two ends still differs. That bar is not a change of intensity.
+  - **Sound first, then variety (2026-12-25 user, after a net played that drum bar for half of its switches):** "I would always want
+    to favor a more seamless blend that sounds cooler over just straight up variety", and the net should have as many good options
+    as possible. So the drum bar is one good way among many. Every landing is offered with many blends; the net picks the one that
+    sounds best; having just used the same blend only settles near-ties. No quota: the scoreboard shows the mix as information.
   - **How a jump is judged:** needed = what the game's intensity asks for against what the song has coming up in the next
     couple of bars. They don't match: the jump was valid. They match: it was needless, a miss.
   - **No limit on how often**, and no "too soon after the last move", when the loop is needed - until the song is stuck:
@@ -101,19 +105,37 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 
 ## What it should sound like (checked on every render)
 
+**Listening round 1 (2026-12-25 user, 12 blind clips + interview). Newer than, and wins over, G2, G7 and "Deep in a horde" where they differ:**
+
+- **A drop-out needs a reason the player can feel.** The music going down for a bar (drums out, melody only, a breakdown put in) belongs to
+  something happening to the player: grabbed, thrown, down. It starts with it and comes back exactly when it ends (landed, freed, revived).
+  It may do more than that; the user's complaint is how it is done now ("not optimal"): down or back up with nothing happening is a miss.
+  Down: muffled, "like you're under water", then surfacing with a drop if the horde is still there.
+- **A big moment while the music is already intense enough: keep playing.** That is a right answer, not a miss.
+- **Enemies near, but no real fight yet: medium music, held back; the drop comes on contact.** The number of enemies near is not enough.
+- **Being hit does not set the intensity** (2026-12-26 user: "The enemy hitting you shouldn't be dictating the intensity"). A fight is the
+  player and enemies being together: kills among enemies close by, or a group close by. Attacks on the player, health and toughness never count.
+- **The drop lands on the clash** (2026-12-26 user: "that's the whole reason that we have this anticipation system ... so that the AI can learn
+  when the most likely time is that we're going to clash with the enemies, so that we can time the drop for that"). The clash is the moment the
+  player and a group really meet after a stretch without a fight. Best: a build that starts ahead and drops on it, within about half a bar.
+  A few seconds late is worth less, but better than nothing. Intense well before anyone meets is wrong. No clash near: medium holds.
+- **After the last enemy of a fight: calm soon,** and nothing intense comes back until something happens.
+- **Promotion also needs the ear:** in blind clips of the same moments, more "what I'd expect here" than the net in the game, and no more "bad".
+- The one-bar drum bridge is fine ("seamless").
+
 | # | Goal | Machine check (goal_check.py) |
 |---|------|-------------------------------|
 | G1 | **The song whole between moments** (2026-12-19: a remix of up to 2 bars answering any listed moment, a horde or crowd included, is the song whole; only longer or unanswered turn-downs count) (2026-12-15 user: the constant riding of drums, bass and melody levels sounds like "filtering"; 2026-12-16 user: "we don't want the remix to destroy the song ... react to meaningful events which are sparse enough" and deep in a horde "sometimes it's not even moves it's just remix"). A short, bar-locked remix of the song's own drums, bass and melody is a wanted answer to a genuine major / medium moment; between moments the song plays as it was mixed. Calm vs intense comes from the song's own parts. **Any ducking in answer to the game starts and ends on a bar line and lasts at least one whole bar** (speech is the exception). | ≤ 1 unjustified audible move a minute (*proposed line, not yet confirmed by the user*), **and** drums, bass or melody turned down between moments (no major / medium moment in the 10 s before) ≤ 10 % of the time. A move is justified by a major / medium moment just before it, by the playing part not fitting the crowd (now or 12 s on), by the song being near its length, or by the music going out in a real lull |
 | G2 | **Answers game moments by their weight** (2026-12-14 user; 2026-12-19: G2b merged in; 2026-12-21: hordes as defined above, swings of 12 no longer count, every answer by the next bar line, pile-ups answer the biggest and let smaller ones go for ~8 s). Major (first horde after a calm stretch, horde cleared back to calm, a boss): a real move - a new song, a long blend, anything - heard within 4 s. Medium (grabbed / mutant charge, thrown by a burster or ogryn, down, elites, a new kind of special, a crowd mid-fight): a short insert (the song ducks into the bar, another part of it for 1-2 bars, back) or a layer of the song's own hits / fills / risers / hooks within 2 s. Minor (a special seen, a kill burst, a crowd on its way, freed, stepping away and back): no hit or layer of its own (drums, bass and melody levels may ride), never a song change. No count limit (2026-12-15 user: "not sure we need the limit with our new tier system ... it shouldn't happen every moment but just moments big enough"): a hit / layer / insert only answers a major or medium moment. One answer per moment (2026-12-15 user: "hits way too often"; pass 17 hit the same moment again 2 s later). | ≥ 70 % of major / medium moments answered by the next bar (4 s for a first horde's build-drop), exactly once: no second answer within 8 s unless it belongs to a bigger moment (moments inside the 8 s after an answer to a bigger or equal one don't count) |
 | G2b | *Merged into G2 (2026-12-19).* Replaced 2026-12-21 by the horde rule above; a boss arriving is major. | shown for reference only, not a tick |
 | G3 | *Merged into G6 (2026-12-19): G3 was about song changes, which G6 covers. In-song remixing has no count goal; it comes from moments (G2).* | not a tick |
-| G4 | **DJ mixing and AI blends everywhere.** Song changes and in-song moves that change the intensity use the learned blends (2026-12-21 user: loops that stay at the same intensity may use them too, of any length that keeps the intensity, or a straight bar-line join, and are not counted here) (AI blend, DJ swap, beat-mixed, Darktide-style, …). A quick fade is allowed, but only some of the time, never as the default. No 16th-note stutter, no tape-stop. | (a quick hop out of a blend whose landing no longer fits, onto a part that does, is not counted: 2026-12-21 user) ≤ 20 % of switches are plain quick fades / cuts (fade ≤ 0.5 s, no learned route) |
+| G4 | **DJ mixing and AI blends everywhere.** Song changes and in-song moves that change the intensity use the learned blends (2026-12-21 user: loops that stay at the same intensity may use them too, of any length that keeps the intensity, or a straight bar-line join when it sounds as whole as the song itself (2026-12-23), and are not counted here) (AI blend, DJ swap, beat-mixed, Darktide-style, …). A quick fade is allowed, but only some of the time, never as the default. No 16th-note stutter, no tape-stop. | (a quick hop out of a blend whose landing no longer fits, onto a part that does, is not counted: 2026-12-21 user) ≤ 20 % of switches are plain quick fades / cuts (fade ≤ 0.5 s, no learned route) |
 | G5 | **Beat-matched.** Every switch lands on the beat, both songs in phase. | ≥ 90 % of switches within 30 ms of phase |
 | G6 | **Song changes when the song is due.** Near or past its length, at a lull, a part end or a surge, never cutting a song short for no reason, never overstaying it. A part of the same song that fits the moment always comes before another song; another song only if this one has nothing that fits, or is near / past its length (2026-12-14 user). A song with nothing that fits the fight or the calm may be left any time (2026-12-19). A downvoted song is left at once (owner 2026-12-19), by a blend landing within about 10 s. | no change before 80 % of the song's length unless the song has no part that fits; nothing plays > 30 s past its length |
 | G7 | **The part fits the crowd** (2026-12-19; was "never calm in a crowd"). With a crowd (8+ near over 4 s) or a boss, a horde / peak part plays: skirmish parts are for skirmishes, and a song that has nothing bigger is left early (2026-12-13 user). In a real lull (3 or fewer near for 10 s, no boss) a calm part, a bridge or a build-up plays. In between, any part. Never go calm with 15+ enemies near; 12+ near is never "cleared". | Fit ≥ 85 % of the time on the held-out missions (*proposed line, not yet confirmed by the user*). Silence in a real lull counts neither for nor against |
 | G7b | **Music out only in a real lull** (2026-12-19, the silence rule above). | all music out outside a real lull ≤ 2 % of the time **and** with a crowd or boss ≤ 0.5 % (*proposed lines, not yet confirmed by the user*) |
 | G8 | **Boss = the whole song at full volume.** Drums, bass and melody all up, nothing turned down, for as long as the boss is alive. | drums, bass and melody all at ≥ 90 % volume (drums included, 2026-12-19) for ≥ 90 % of the time a boss is alive, not counting turn-downs of 2 bars or less that are part of a build / drop blend (2026-12-19) |
-| G9 | **Seamless.** No clunky joins; no two vocals at once (routes._VoxGuard on every blend path). | joins missed live = 0; vocals: by code review |
+| G9 | **Seamless.** No clunky joins; a jump inside a song is fine, but it must sound as whole as the song's own changes of part (2026-12-23 user: "those jumps are fine, but they need to sound good"): never the same bar twice within a few bars, never off the beat, never like a record skipping; no two vocals at once (routes._VoxGuard on every blend path). | joins missed live = 0; vocals: by code review |
 | G10 | **The user's ear.** The render was listened to and the user agreed it's getting there. | manual: ask, never assume |
 
 ## How we build it (checked on every training run)
@@ -125,6 +147,7 @@ A number on its own is not a tick. If a goal can't be measured yet, it says so a
 | P3 | Promotion (2026-12-19, silence part changed 2026-12-21, moments part 2026-12-22): a net goes live only if the scoreboard says it is better - Fit **or** moments answered exactly once (G2) clearly better than the live net's (paired test on the same missions, both nets played by the same code, p < 0.01), silence outside a lull within its 2 % line (or better than the live net's with intervals that do not overlap), and no other guarded measure clearly worse by the same test - **and** the gate does not block it. The gate (held-out rated moments the net never saw) is a guard, not a measure of progress: it only blocks when the old net is clearly better. Then the user's ear (G10). | `scoreboard compare <live.pt> <new.pt>` **and** `gate_compare guard <live.pt> <new.pt>` |
 | P4 | GPU, not CPU: batched torch on CUDA; no time lost to CPU loops; models released after each job. | timing breakdown in the run report |
 | P5 | Portable: works on any playlist and genre; song-agnostic; tested on songs it never saw; results reported per genre. | per-playlist breakdown |
+| P6 | **Sees enemies coming** (2026-12-23 user: "that should be a metric that we track"). How many new crowds it warns of 2-10 s ahead, and how many of its warnings come true, on held-out missions the foresight never learned from; every retrain reports it against the one before. | `python -m conductor.nn.foresee_check --hold` (history: cache/nn/foresee_history.jsonl) |
 
 ## Move size by situation (2026-12-16 user)
 - **Larger changes get a long blend:** a song change, or going from a high-intensity situation to slow. Going up into a

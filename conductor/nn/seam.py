@@ -64,10 +64,12 @@ def _melspec(device=None):
 def song_mel(key: str, mel):
     """One stem-split song's (3, 80, T) fp16 magnitudes and its json (title, bar grid). ValueError: not usable."""
     import torch
+    from .. import pathmap
     d = json.load(open(os.path.join(CACHE, key + ".json"), encoding="utf-8"))
-    if len(d.get("downbeats") or []) < 16 or not os.path.exists(d["path"]):
-        raise ValueError("no steady beat" if os.path.exists(d["path"]) else "the song file is gone")
-    mix = _decode(d["path"])
+    song = pathmap.local(d["path"])
+    if len(d.get("downbeats") or []) < 16 or not os.path.exists(song):
+        raise ValueError("no steady beat" if os.path.exists(song) else "the song file is gone")
+    mix = _decode(song)
     dr = _decode(os.path.join(CACHE, "stems", key + "_drums.flac"))
     rh = _decode(os.path.join(CACHE, "stems", key + "_rhythm.flac"))
     L = min(len(mix), len(dr), len(rh))

@@ -219,6 +219,15 @@ def is_back(c) -> bool:
     return c[0] == BACK_NAME
 
 
+def on_purpose(name: str) -> bool:
+    """A join that nn/ahead.py made straight on purpose: "(~" and words. 2026-12-24: the song's own jump points carry "(~0.85)" and
+    were taken for these too, so since pass 25 every one of them stayed a 0.15-0.3 s fade. Put right only with CONDUCTOR_BLEND_CTL
+    (a net plays the moves it was trained with)."""
+    import re
+    from .. import routes
+    return re.search(r"\(~(?!\d|free)", name) is not None if routes.BLEND_CTL else "(~" in name
+
+
 def plain_jump(c) -> bool:
     """A jump point that plays as a plain quick fade (not built by the blend builder, not an empty slot)."""
     return c[6] == "jump point" and "[" not in c[0] and not c[0].endswith("stays)")
@@ -347,6 +356,22 @@ def jump_blend(m: dict, c, rng):
     a0, b0 = segs[npre], segs[npre + 1]
     tc, to = float(a0["t1"]), float(b0["at"])
     frm = float(a0["at"]) + (tc - float(a0["t0"])) * float(a0.get("rate", 1.0))
+    from .. import routes
+    if routes.BLEND_CTL:                                      # 2026-12-24: part by part over 1-2 bars, one part may carry on
+        import random
+        import zlib
+        r = random.Random(zlib.crc32(f"{m.get('src', key)}|{float(m['pdec']):.2f}|jump|{to:.2f}".encode()))
+        n, plain = r.choice((1, 1, 2)), r.random() < 0.25      # one in four as it was, so the net can compare
+        db = [float(d) for d in st["db"] if d > to + 0.3]
+        if plain or tc - DEC < CN.AH.LP.LEAD_S or len(db) < n:   # (the player can't build a blend that soon)
+            return c
+        pre = [dict(s) for s in m["pre"]]
+        q = GR.join(m["cur"], key, key, db[n - 1], tc, routes.short_sample(r, n), "lead", r)
+        if q is None or not GR.is_lead(q[2]):
+            return c
+        w = c[0].split(" ", 2)
+        return (f"{w[0]} {w[1]} [{q[2]}] {w[2]}" if len(w) == 3 else f"{c[0]} [{q[2]}]", pre + q[0],
+                dict(CN._route_of(q[2], "lead", tc, q[1]), steps=[]), [0.0, q[1]], q[1], key, "jump point")
     pa, pb = GR.part_at(st, frm - 0.1), GR.part_at(st, to)
     if pa is not None and pb is not None and pa[0] == pb[0]:
         return c                                              # a loop of the part playing: the quick fade stays

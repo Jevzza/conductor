@@ -17,13 +17,15 @@ import os
 
 import numpy as np
 
+from . import pathmap
+
 HOP = 256
 SR = 22050
 
 
 def _compute(path: str, main_bpm: float, downbeats: list[float]) -> dict:
     import librosa
-    y, sr = librosa.load(path, sr=SR, mono=True)
+    y, sr = librosa.load(pathmap.local(path), sr=SR, mono=True)
     env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
     bpm = float(main_bpm) if main_bpm and main_bpm > 0 else 120.0
     while bpm > 180:
@@ -71,7 +73,7 @@ def _compute(path: str, main_bpm: float, downbeats: list[float]) -> dict:
 
 def _onset_env(path: str):
     import librosa
-    y, sr = librosa.load(path, sr=SR, mono=True)
+    y, sr = librosa.load(pathmap.local(path), sr=SR, mono=True)
     return librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
 
 

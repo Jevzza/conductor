@@ -40,7 +40,7 @@ def _titles() -> dict:
         return _KEYS
     if t != _READ["mtime"]:
         _READ["mtime"], late = t, []
-        for p in os.listdir(MEL_DIR):
+        for p in sorted(os.listdir(MEL_DIR)):              # (Linux lists in no order; of two songs with one title the last counts)
             if p.endswith(".json") and p not in _READ["files"]:
                 with open(os.path.join(MEL_DIR, p), encoding="utf-8") as fh:
                     m = json.load(fh)
@@ -145,6 +145,7 @@ def hold_gain(E, fps: float, spans):
 
 
 STEMS = ("drums", "bass", "top")
+KNOBS = ("eqlo", "eqhi")             # a segment's low / high knob, lines in "gains" like the parts (routes.EQ_HZ: 200 | 2000 Hz)
 
 
 def _interp(t, xs, ys):
@@ -187,6 +188,8 @@ def render_batch(cands: list[list[dict]], dur: float, chunk: int = 128):
         band = np.zeros((B, S, 2), np.float32)             # 2026-12-09: kept frequencies (lo, hi Hz); 0 = all
         eqp = np.zeros((B, S, 1), np.float32)              # 1 = equal-power (sin/cos) fades, as routes._join
         valid = np.zeros((B, S), bool)
+        kx = np.broadcast_to(np.linspace(-1e5, 1e5, K, dtype=np.float32), (B, S, 2, K)).copy()
+        ky, knobs = np.ones((B, S, 2, K), np.float32), False
         xs = np.broadcast_to(np.linspace(-1e5, 1e5, K, dtype=np.float32), (B, S, 3, K)).copy()
         ys = np.ones((B, S, 3, K), np.float32)
         for b, c in enumerate(part):
@@ -204,6 +207,13 @@ def render_batch(cands: list[list[dict]], dur: float, chunk: int = 128):
                         xs[b, si, k] = [p[0] for p in pts]
                         xs[b, si, k] += np.arange(K) * 1e-5             # strictly increasing for searchsorted
                         ys[b, si, k] = [p[1] for p in pts]
+                for k, nm in enumerate(KNOBS):
+                    pts = (s.get("gains") or {}).get(nm)
+                    if pts:
+                        knobs, pts = True, sorted(pts)
+                        pts = pts + [pts[-1]] * (K - len(pts))
+                        kx[b, si, k] = np.array([p[0] for p in pts]) + np.arange(K) * 1e-5
+                        ky[b, si, k] = [p[1] for p in pts]
         n = torch.from_numpy(num).to(dev)
         off, T, at, t0, t1, rate, fi, fo = [n[..., i:i + 1] for i in range(8)]           # (B, S, 1)
         pos = (at + (t - t0) * rate) * FPS                                               # (B, S, F)
@@ -218,6 +228,11 @@ def render_batch(cands: list[list[dict]], dur: float, chunk: int = 128):
         w2 = (env[:, :, None] * g) ** 2                                                   # (B, S, 3, F)
         gi = (off + idx.clamp_min(0).minimum((T - 1).clamp_min(0))).long()   # padded segments have T=0                              # (B, S, F)
         mag = bank.index_select(0, gi.reshape(-1)).view(B, S, F, 3, N_MELS).float()      # (B, S, F, 3, 80)
+        if knobs:
+            q = _interp(t, torch.from_numpy(kx).to(dev), torch.from_numpy(ky).to(dev))    # (B, S, 2, F)
+            c = _centres()
+            mag *= torch.where(c < 200, q[:, :, 0, :, None], torch.where(c >= 2000, q[:, :, 1, :, None], 1.0))[:, :, :, None]
+            del q
         if band.any():                                                                   # frequency splits
             bd = torch.from_numpy(band).to(dev)
             c = _centres()

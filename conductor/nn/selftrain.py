@@ -172,7 +172,8 @@ def crowd_curve(m) -> np.ndarray:
     if c is not None:
         return c
     g = m["game"]
-    foe = g[:, 10] * 30.0
+    from . import fight as FT                                # CONDUCTOR_REAL_FIGHT: near and no fight yet is no crowd
+    foe = FT.near(m)
     has = g[:, :10].sum(1) > 0
     n = int(CROWD_PEAK_S / TICK)
     pk = np.array([max(CROWD_MIN_PEAK, float(foe[max(0, k - n):k + 1].max())) for k in range(len(foe))])
@@ -181,6 +182,8 @@ def crowd_curve(m) -> np.ndarray:
     for k, t in enumerate(tgt):
         v = max(t, v - FOLLOW_DOWN * TICK) if t < v else min(t, v + FOLLOW_UP * TICK)
         out[k] = 3.0 * v
+    if FT.ON:
+        out = np.where(FT._strip(m)["eng"], out, np.minimum(out, np.float32(FT.WAIT_LEVEL)))
     boss = (g[:, 3] > 0.5) | (g[:, 8] > 0.5)                 # game or director says boss
     out[boss] = 4.0
     out[~has] = 0.0

@@ -64,7 +64,11 @@ def legacy(row: np.ndarray) -> np.ndarray:
 YES = ("horde 5s", "horde 10s", "boss 10s", "crowd 4s", "crowd 8s", "clears 5s", "special 5s", "special 10s", "caught 5s", "caught 10s",
        "arrival 5s", "arrival 10s")                              # a NEW crowd: nobody much around for 4 s before it
 HOW = ("crowd +2s", "crowd +5s", "crowd +10s", "attacked +3s", "attacked +8s", "kills +5s", "enemies +10s")
-NOUT = len(YES) + len(HOW)
+# 2026-12-26 user: it should learn "when the most likely time is that we're going to clash with the enemies". CONDUCTOR_FORE_CLASH=1
+# (build / train only): two more chances, behind the others, so a net with the old foresight reads as before (its own width).
+SOON = ("clash 5s", "clash 10s") if os.environ.get("CONDUCTOR_FORE_CLASH", "0") == "1" else ()
+OLD_OUT = len(YES) + len(HOW)
+NOUT = OLD_OUT + len(SOON)
 CROWD = 7                                                           # reflex.Moments.here: this many within 20 m = it is here
 
 
@@ -181,8 +185,8 @@ class Feed:
         return out
 
 
-def net(d: int = 96, drop: float = 0.3, nf: int = None):
-    nf = nf or NF
+def net(d: int = 96, drop: float = 0.3, nf: int = None, nout: int = None):
+    nf, nout = nf or NF, nout or NOUT
     import torch
     import torch.nn as nn
 
@@ -191,7 +195,7 @@ def net(d: int = 96, drop: float = 0.3, nf: int = None):
             super().__init__()
             self.inp = nn.Sequential(nn.Linear(2 * nf, d), nn.GELU(), nn.Dropout(drop))
             self.rnn = nn.GRU(d, d, 2, batch_first=True, dropout=drop)
-            self.out = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(drop), nn.Linear(d, NOUT))
+            self.out = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(drop), nn.Linear(d, nout))
 
         def forward(self, x):
             """(b, rows, NF) -> (b, rows, NOUT) raw: yes/no logits, then amounts. A row only sees itself and earlier ones."""
@@ -203,7 +207,8 @@ def net(d: int = 96, drop: float = 0.3, nf: int = None):
         @staticmethod
         def view(o):
             """As the rest of the net reads it: chances 0..1 and amounts."""
-            return torch.cat([torch.sigmoid(o[..., :len(YES)]), o[..., len(YES):].clamp(0, 2)], -1)
+            z = [torch.sigmoid(o[..., :len(YES)]), o[..., len(YES):OLD_OUT].clamp(0, 2)]
+            return torch.cat(z + [torch.sigmoid(o[..., OLD_OUT:])] * (o.shape[-1] > OLD_OUT), -1)
     return Foresight()
 
 
@@ -249,7 +254,7 @@ def build() -> list:
             ts.append(now)
             now += TICK
         x, fl, raw = np.stack(rows), np.array(fl, bool), np.array(raw, np.float32)
-        y, ok = _targets(fl, raw)
+        y, ok = _targets(fl, raw, together(ts, [e for e in ev if e[1] == "param"]) if SOON else None)
         recs.append({"name": os.path.basename(f), "t": np.array(ts), "x": torch.from_numpy(x), "y": torch.from_numpy(y),
                      "ok": torch.from_numpy(ok), "raw": raw, "live": ~fl[:, 3]})
         print(f"{os.path.basename(f)}: {(~fl[:, 3]).sum() * TICK / 60:.0f} min in missions, "
@@ -258,7 +263,20 @@ def build() -> list:
     return recs
 
 
-def _targets(fl, raw):
+def together(ts, ev) -> np.ndarray:
+    """Is the player together with enemies at each row (nn/clash.py: a kill with 3+ within 10 m, or 5+ there for a while)"""
+    from . import clash as CL
+    ts, v = np.asarray(ts, np.float64), {"foe_10": [(-1e9, 0.0)], "kills_5s": [(-1e9, 0.0)]}
+    for t, _, d in ev:
+        if d.get("name") in v:
+            v[d["name"]].append((t, float(d.get("value") or 0)))
+    fine = np.arange(ts[0], ts[-1] + TICK, CL.STEP)
+    s = [x[np.searchsorted(x[:, 0], fine, side="right") - 1, 1] for x in map(np.array, v.values())]
+    met = CL.meets(fine, *s)
+    return np.stack([CL.since(ts, met) < TICK, np.isin(np.arange(len(ts)), np.searchsorted(ts, CL.clashes(met)))], 1)
+
+
+def _targets(fl, raw, met=None):
     n = len(fl)
     s = lambda sec: int(round(sec / TICK))
 
@@ -282,6 +300,11 @@ def _targets(fl, raw):
     t = ~hub & ~at(hub, 10) & (np.arange(n) < n - s(10))
     ok = np.stack([t & ~horde, t & ~horde, t & ~boss, t & foe & ~here, t & foe & ~here, t & foe & here, t & foe, t & foe, t & ~caught,
                    t & ~caught, t & foe & (f20 < CROWD), t & foe & (f20 < CROWD), t & foe, t & foe, t & foe, t, t, t & mid, t], 1)
+    if SOON:                                                         # the next clash; asked while no fight is on
+        q, c = met.T if met is not None else np.zeros((2, n), bool)
+        busy = np.array([q[max(0, i - s(4)):i + 1].any() for i in range(n)])
+        y = np.concatenate([y, np.stack([soon(c, 5), soon(c, 10)], 1).astype(np.float32)], 1)
+        ok = np.concatenate([ok, np.repeat((t & foe & ~busy & (met is not None))[:, None], 2, 1)], 1)
     return y, ok
 
 
@@ -306,6 +329,8 @@ def _loss(o, y, ok, w):
     k = len(YES)
     a = F.binary_cross_entropy_with_logits(o[..., :k], y[..., :k], reduction="none")
     b = F.smooth_l1_loss(o[..., k:], y[..., k:], reduction="none", beta=0.1) * 4
+    if o.shape[-1] > OLD_OUT:
+        b = torch.cat([b[..., :OLD_OUT - k], F.binary_cross_entropy_with_logits(o[..., OLD_OUT:], y[..., OLD_OUT:], reduction="none")], -1)
     l = torch.cat([a, b], -1) * ok
     return ((l.sum((0, 1)) / ok.sum((0, 1)).clamp_min(1.0)) * w).sum() / w.sum()
 
@@ -320,6 +345,7 @@ def _fit(tr, va, steps=2400, bs=256, seed=0, log=""):
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, 1e-3, total_steps=steps, pct_start=0.1)
     w = torch.ones(NOUT, device="cuda")
     w[[YES.index("arrival 5s"), YES.index("arrival 10s")]] = 3.0
+    w[OLD_OUT:] = 3.0
     w[[len(YES) + HOW.index("attacked +3s"), len(YES) + HOW.index("attacked +8s")]] = 0.2     # mostly noise
     ar = torch.arange(WIN, device="cuda")
     vs = V[3][torch.linspace(0, len(V[3]) - 1, 1500).long().cuda()] if V else None
@@ -368,7 +394,7 @@ def read(m, x):
     """Forecast for every row of one recording (windows overlap, so each row has at least a window's history, as live)."""
     import torch
     n = len(x)
-    out = torch.zeros(n, NOUT)
+    out = torch.zeros(n, m.out[-1].out_features)
     with torch.no_grad():
         hop = WIN // 2
         s0 = list(range(0, max(1, n - WIN + hop), hop))
@@ -434,6 +460,8 @@ def train(folds: int = 4):
     if not os.path.exists(ROWS):
         build()
     recs = torch.load(ROWS, weights_only=False)
+    if recs[0]["y"].shape[1] != NOUT:                              # rows made with / without the clash
+        recs = build()
     recs.sort(key=lambda r: -int(r["live"].sum()))
     with job("foresee", need_mb=2000):
         t0 = time.time()
@@ -447,10 +475,10 @@ def train(folds: int = 4):
             release(m)
         res = {}
         Y, K, P = (np.concatenate([np.asarray(a) for a in q]) for q in ([r["y"] for r in recs], [r["ok"] for r in recs], oof))
-        for j, n in enumerate(YES + HOW):
+        for j, n in enumerate(YES + HOW + SOON):
             k = K[:, j]
             y, p = Y[k, j], P[k, j]
-            if j < len(YES):
+            if j < len(YES) or j >= OLD_OUT:
                 res[n] = {"auc": round(_auc(y > 0.5, p), 3), "share": round(float(y.mean()), 3)}
             else:
                 res[n] = {"r2": round(1 - float(((y - p) ** 2).sum() / ((y - y.mean()) ** 2).sum()), 3)}
@@ -469,7 +497,11 @@ def train(folds: int = 4):
         pick = max(okay, key=lambda r: r[2]) if okay else (None,)     # not better: the hand rule keeps the warnings
         print("live threshold", pick, flush=True)
         n = int(np.mean(at) * 1.1)
-        m, _ = _fit(recs, None, steps=max(300, n), seed=1)
+        from .scoreboard import HELD12                            # 2026-12-23: never the held-out missions, so foresee_check and the
+        hold = set(json.load(open(os.path.join(HERE, "cache", "nn", "holdout.json"), encoding="utf-8"))["hold"])      # scoreboard stay fair
+        keep = [r for r in recs if r["name"] not in hold and not any(r["name"].startswith(h[0]) for h in HELD12)]
+        print(f"final: {len(keep)} of {len(recs)} recordings (the others are held out)", flush=True)
+        m, _ = _fit(keep, None, steps=max(300, n), seed=1)
         torch.save({"state": {k: v.cpu() for k, v in m.state_dict().items()}, "nf": NF, "nout": NOUT, "test": res, "rule": rule, "table": tab, "at": pick[0],
                     "oof": {recs[i]["name"]: (recs[i]["t"], oof[i].half()) for i in range(len(recs))}}, OUT)
         print(f"saved, {time.time() - t0:.0f} s", flush=True)
@@ -486,13 +518,14 @@ def for_moments(ck, miss, moms, every_s: float, t_of=None) -> np.ndarray:
     for name, rows in miss:
         for i in range(a + 1, len(rows) - b - 1, hop):
             when[f"{name}@{rows[i]['t']:.0f}"] = rows[i]["t"]                 # the label is rounded to a second
-    out = np.zeros((len(moms), TMAX, NOUT), np.float16)
+    nout = int(ck.get("nout") or NOUT)
+    out = np.zeros((len(moms), TMAX, nout), np.float16)
     dec = int(PRE_S / TICK)
     rng = np.random.default_rng(1)                                            # the same draws as augment(real, copies, seed=1)
     cur = None
     for k, m in enumerate(moms):
         if not m.get("aug"):
-            cur = np.zeros((TMAX, NOUT), np.float16)
+            cur = np.zeros((TMAX, nout), np.float16)
             name, t = m["src"].split("@")[0], (t_of(m) if t_of is not None else when.get(m["src"]))
             if name in ck["oof"] and t is not None:
                 ts, f = ck["oof"][name]
@@ -512,7 +545,8 @@ class Sight:
 
     def __init__(self, ck: dict):
         nf = int(ck["foresee"]["inp.0.weight"].shape[1]) // 2      # a net from before the pacing block reads the old row
-        self.m = net(d=int(ck["foresee"]["inp.0.weight"].shape[0]), nf=nf)
+        self.nout = int(ck["foresee"]["out.3.weight"].shape[0])   # (a net from before the clash forecast: fewer)
+        self.m = net(d=int(ck["foresee"]["inp.0.weight"].shape[0]), nf=nf, nout=self.nout)
         self.m.load_state_dict(ck["foresee"])
         self.old = nf == NF_OLD
         self.m.eval()
@@ -576,7 +610,7 @@ class Sight:
 
     def strip(self, now, dec: int, n: int) -> np.ndarray:
         """(n, NOUT) as training saw it: the decision at tick dec, the forecasts before it, zeros after."""
-        x = np.zeros((n, NOUT), np.float32)
+        x = np.zeros((n, self.nout), np.float32)
         if self.out:
             ts = np.array([t for t, _ in self.out])
             at = np.searchsorted(ts, now + (np.arange(dec + 1) - dec) * TICK + 1e-3, side="right") - 1

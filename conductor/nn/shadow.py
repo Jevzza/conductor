@@ -44,6 +44,8 @@ def _load_net(device="cuda"):
     net.state_ = int(ck.get("nst") or 0)                    # 2026-12-19: sees its own state (nn/state_in.py), after the mission end
     net.air_ = int(ck.get("air") or 0)                      # 2026-12-19: sees airlocks / the start zone (nn/airlock.py), the very last
     net.ne_, net.has_stems = ck.get("ne", 5), bool(ck.get("stems"))
+    from . import net_ear as NH
+    net.ear_ = NH.load(device, ck)                          # 2026-12-25: its own hearing of the joins, inside its own file (None: it has none)
     return net, ck["mu"].to(device), ck["sd"].to(device), float(ck["theta"]), float(ck.get("cooldown", CN.COOLDOWN))
 
 
@@ -210,6 +212,7 @@ def run(which=None, k_songs: int = 5, every_s: float = 2.0) -> dict:
             A = len(cands)
             P = G.render_batch([c[1] for c in cands], 30.5)
             H = G.features_batch(P, TMAX)
+            zh = None if net.ear_ is None else CN.NH.hear(net.ear_, P, cands)
             del P
             H[..., :5] = H[..., :5] * cal[:, 0] + cal[:, 1]
             live = (torch.arange(TMAX, device="cuda") < m["T"])
@@ -219,7 +222,7 @@ def run(which=None, k_songs: int = 5, every_s: float = 2.0) -> dict:
             game = torch.tensor(m["game"]).cuda()[None].expand(A, -1, -1)
             x = torch.cat([game, act, H], -1)
             mk = live[None].expand(A, -1)
-            e = torch.tensor(CN.e_rows(m, cands, net.ne_)).cuda()
+            e = CN.with_ear(torch.tensor(CN.e_rows(m, cands, net.ne_)).cuda(), zh, net.ne_)
             with torch.no_grad():
                 if net.has_stems:
                     sc, ml, sg = net(((x - mu) / sd) * mk[..., None] * past, mk, e, stems=True)

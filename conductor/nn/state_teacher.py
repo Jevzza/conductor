@@ -35,6 +35,11 @@ SONGS = os.path.join(HERE, "cache", "nn", "state_songs.pt")
 
 
 def _wr():
+    need = [os.path.join(MR, "music_bnk", n) for n in ("music.bnk.txt", "state_rules.json")] + [os.path.join(MR, "music_wav")]
+    gone = [p for p in need if not os.path.exists(p)]
+    if gone:                                                 # (build only: training reads models/state_teacher.pt, made from it)
+        raise SystemExit("state_teacher build: the decoded game score is not here: " + ", ".join(gone)
+                         + " (DARKTIDE_MODDING_RESOURCES = the folder that holds music_bnk and music_wav)")
     os.environ.setdefault("DARKTIDE_MODDING_RESOURCES", MR)
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import importlib

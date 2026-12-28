@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import pathmap
 from .analysis import load_or_analyze
 
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus"}
@@ -173,7 +174,7 @@ def scan(folder: str) -> list[str]:
         import json as _json
         links = _json.load(open(os.path.join(folder, ".conductor_links.json"), encoding="utf-8"))
         seen = {os.path.normcase(os.path.abspath(p)) for p in out}
-        for p in links:
+        for p in map(pathmap.local, links):
             if isinstance(p, str) and os.path.exists(p) and os.path.normcase(os.path.abspath(p)) not in seen:
                 out.append(p)
                 seen.add(os.path.normcase(os.path.abspath(p)))

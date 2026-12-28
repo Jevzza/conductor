@@ -12,6 +12,8 @@ import os
 
 import numpy as np
 
+from . import pathmap
+
 FPS = 10
 SR = 22050
 _CURVES: dict = {}
@@ -27,7 +29,7 @@ def curves(track, cache_dir: str = os.path.join(os.path.dirname(os.path.dirname(
         d = dict(np.load(p))
     else:
         import librosa
-        y, sr = librosa.load(track.path, sr=SR, mono=True)
+        y, sr = librosa.load(pathmap.local(track.path), sr=SR, mono=True)
         hop = SR // FPS
         S = np.abs(librosa.stft(y, n_fft=2048, hop_length=hop)) ** 2
         f = librosa.fft_frequencies(sr=sr, n_fft=2048)

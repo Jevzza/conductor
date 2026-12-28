@@ -137,8 +137,8 @@ def pieces(key: str) -> dict:
             cs = cj["callouts"]
         except (OSError, ValueError, KeyError):
             cj, cs = {}, []
-        from .. import accents as AC
-        if AC.crash_on() and cj.get("path") and os.path.exists(cj["path"]):     # 2026-12-17: hits are crashes of the song
+        from .. import accents as AC, pathmap
+        if AC.crash_on() and cj.get("path") and os.path.exists(pathmap.local(cj["path"])):     # 2026-12-17: hits are crashes of the song
             try:
                 cr = AC.crashes(cj["path"])
             except Exception:

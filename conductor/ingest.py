@@ -22,7 +22,8 @@ import time
 from . import jitcache              # worker processes (spawned: fork hung on Linux)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VENV_PY = os.path.join(HERE, ".venv-ml", "Scripts", "python.exe")
+# (Linux: one environment holds everything, 2026-12-22; Windows keeps the ML packages apart)
+VENV_PY = os.path.join(HERE, ".venv-ml", "Scripts", "python.exe") if os.name == "nt" else sys.executable
 LOCK = os.path.join(HERE, "cache", "ingest.lock")
 CACHE = os.path.join(HERE, "cache")
 

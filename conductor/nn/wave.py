@@ -37,7 +37,8 @@ def _prep_one(key):
     if os.path.exists(out):
         return 0
     d = json.load(open(os.path.join(HERE, "cache", key + ".json"), encoding="utf-8"))
-    mix = _decode(d["path"])
+    from .. import pathmap
+    mix = _decode(pathmap.local(d["path"]))
     dr = _decode(os.path.join(HERE, "cache", "stems", key + "_drums.flac"))
     rh = _decode(os.path.join(HERE, "cache", "stems", key + "_rhythm.flac"))
     L = min(len(mix), len(dr), len(rh))
@@ -89,7 +90,7 @@ def render_batch(cands, dur: float, chunk: int = 16):
     """(B, N) 24 kHz mono waveforms of timelines (segment spec as gpu_render.render_batch)."""
     import torch
     import torch.nn.functional as Fn
-    from .gpu_render import _interp, STEMS
+    from .gpu_render import _interp, STEMS, KNOBS
     keys = sorted({s["key"] for c in cands for s in c})
     bank = torch.cat([song(k) for k in keys], -1)                                   # (3, Nsum) fp16
     lens = [song(k).shape[-1] for k in keys]
@@ -109,6 +110,8 @@ def render_batch(cands, dur: float, chunk: int = 16):
         band = np.zeros((B, S, 2), np.float32)            # 2026-12-09: kept frequencies (lo, hi Hz); 0 = all
         eqp = np.zeros((B, S, 1), np.float32)             # equal-power fades
         valid = np.zeros((B, S), bool)
+        kx = np.broadcast_to(np.linspace(-1e5, 1e5, K, dtype=np.float32), (B, S, 2, K)).copy()
+        ky, turned = np.ones((B, S, 2, K), np.float32), np.zeros((B, S), bool)
         xs = np.broadcast_to(np.linspace(-1e5, 1e5, K, dtype=np.float32), (B, S, 3, K)).copy()
         ys = np.ones((B, S, 3, K), np.float32)
         for b, c in enumerate(part):
@@ -125,6 +128,14 @@ def render_batch(cands, dur: float, chunk: int = 16):
                         pts = pts + [pts[-1]] * (K - len(pts))
                         xs[b, si, k] = np.array([p[0] for p in pts]) + np.arange(K) * 1e-5
                         ys[b, si, k] = [p[1] for p in pts]
+                for k, nm in enumerate(KNOBS):                    # low / high knobs, as gpu_render
+                    pts = (s.get("gains") or {}).get(nm)
+                    if pts:
+                        pts = sorted(pts)
+                        pts = pts + [pts[-1]] * (K - len(pts))
+                        turned[b, si] = True
+                        kx[b, si, k] = np.array([p[0] for p in pts]) + np.arange(K) * 1e-5
+                        ky[b, si, k] = [p[1] for p in pts]
         n = torch.from_numpy(num).cuda()
         off, T, at, t0, t1, rate, fi, fo = [n[..., i:i + 1] for i in range(8)]
         # control-rate envelope x stem gains, then linear upsample to audio rate
@@ -150,6 +161,14 @@ def render_batch(cands, dur: float, chunk: int = 16):
             c = bank[k][gi].float() * ok * g[:, :, k]                                 # (B, S, N)
             if has.any():                                                             # band splits in the frequency domain
                 c[has] = torch.fft.irfft(torch.fft.rfft(c[has]) * keep, n=N)
+            if turned.any():
+                w = torch.from_numpy(turned).cuda()
+                q = _interp(tc, torch.from_numpy(kx).cuda()[w], torch.from_numpy(ky).cuda()[w])                 # (n, 2, C)
+                q = Fn.interpolate(q, size=N, mode="linear", align_corners=False)
+                f_ = torch.fft.rfftfreq(N, 1 / SR).to("cuda")
+                Z = torch.fft.rfft(c[w])
+                c[w] += (q[:, 0] - 1) * torch.fft.irfft(Z * (f_ < 200), n=N) + (q[:, 1] - 1) * torch.fft.irfft(Z * (f_ >= 2000), n=N)
+                del Z, q
             y += c.sum(1)
             del c
         spans = [next((s_["hold"] for s_ in c_ if s_.get("hold")), None) for c_ in part]

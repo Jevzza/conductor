@@ -25,6 +25,7 @@ ANSWER_S = 2.0
 # 2 bars answering a moment is the song whole; crowd +/-8 is a medium moment; pile-ups answer the biggest, smaller ones are
 # let go for ~8 s; first horde after calm = build then drop (up to 4 s).
 BAR_TOL = 0.3            # s: an answer scheduled on the bar line, heard up to this late, is on it
+LATE_BAR_S = 0.5         # 2026-12-22 user: a moment with its next bar line closer than this may be answered on the one after it
 DEFAULT_BAR = 2.0        # s: a bar when the song's beat grid is unknown (120 bpm, 4/4)
 REMIX_BARS = 2.0         # a turn-down this many bars or shorter, answering a moment, is a remix
 PILE_S = 8.0             # after an answer, smaller / equal moments are let go this long
@@ -129,6 +130,47 @@ class Bars:
             if nb > pos - 1e-3 + 1e-9:
                 return T + max(0.0, nb - pos)
         return T + self.bar(T)
+
+    def due(self, T) -> float:
+        """The last bar line an answer to a moment at T may land on: the next one, or, when that is less than LATE_BAR_S
+        away (nothing can land on it any more), the one after it."""
+        b = self.next(T)
+        return self.next(b + 0.05) if b - T < LATE_BAR_S else b
+
+
+def went_round(r: dict, step: float = 0.5) -> tuple:
+    """(times, songs, positions in the song, seconds without a break within one stretch of it: loops.stretches), every `step` s
+    of a render, from its cues: what is heard from when, from where. Song None = nothing known to play."""
+    from .loops import stretches
+    tl = r.get("timeline") or []
+    if not tl:
+        return np.zeros(0), [], np.zeros(0), np.zeros(0)
+    cs = sorted([(float(c["t"]) + _wait(c), c) for c in r.get("cues") or [] if c.get("action", "play") == "play"], key=lambda x: x[0])
+    ts = np.arange(0.0, float(tl[-1][0]) + 1e-6, step)
+    at = np.searchsorted([h for h, _ in cs], ts, side="right") - 1
+    keys = [None if i < 0 or cs[i][1].get("start") is None else cs[i][1].get("key") or _title(cs[i][1]) for i in at]
+    pos = np.array([np.nan if k is None else float(cs[i][1]["start"]) + a - cs[i][0] for i, k, a in zip(at, keys, ts)], float)
+    return ts, keys, pos, np.asarray(stretches(ts, keys, pos), float)
+
+
+def stuck_test(r: dict):
+    """f(cue): was this song change made with the song stuck - STUCK_S or longer inside one stretch of itself (nn/loops.py),
+    an intense part playing? 2026-12-22 user: "blend into another song at that intensity", so it is wanted however
+    much of the song is left. False for every cue of a render that does not log the part."""
+    from .loops import STUCK_S, UP_ROLES
+    from .feedback import ROLES
+    c = columns(r)
+    if c["part"] is None or not len(c["part"]):
+        return lambda q: False
+    ts, _, _, s = went_round(r)
+    up = [i for i, x in enumerate(ROLES) if x in UP_ROLES]
+    last = lambda a, T: a[max(0, int(np.searchsorted(a, T)) - 1)]                                  # (just before: a cue can be heard at once)
+
+    def stuck(q) -> bool:
+        T = float(q["t"])
+        return bool(not q.get("same_song") and s[ts == last(ts, T)][0] >= STUCK_S
+                    and int(c["part"][c["t"] == last(c["t"], T)][0]) in up)
+    return stuck
 
 
 def _crowd8(t, foe, listed):
@@ -321,9 +363,9 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
     def window(x):
         """(earliest, latest) an answer to moment x may be heard: by the next bar line; a first horde after calm with a
         build-drop may build up to BUILD_S early and land up to BUILD_S late."""
-        lo, hi = x[0], bars.next(x[0]) + BAR_TOL
+        lo, hi = x[0], bars.due(x[0]) + BAR_TOL
         if first_horde(x) and any(x[0] - BUILD_S <= b0 <= x[0] + BUILD_S for b0, _ in builds):
-            lo, hi = x[0] - BUILD_S, max(hi, x[0] + BUILD_S + BAR_TOL)
+            lo, hi = x[0] - BUILD_S, max(bars.next(x[0]) + BAR_TOL, x[0] + BUILD_S + BAR_TOL)
         return lo, hi
     # remixes: starts of a turn-down (drums, bass or melody below 0.95)
     down_ = (top < 0.95) | (lay < 0.95)
@@ -344,7 +386,7 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
     n_t = {tr: sum(1 for x, _ in counted if x[2] == tr) for tr in ("major", "medium")}
     got_t = {tr: sum(1 for x, h in counted if x[2] == tr and h) for tr in ("major", "medium")}
     n_minor = sum(x[2] == "minor" for x in tiered)
-    min2 = sum(1 for x in tiered if x[2] == "minor" and any(x[0] <= a <= bars.next(x[0]) + BAR_TOL for a in ans))
+    min2 = sum(1 for x in tiered if x[2] == "minor" and any(x[0] <= a <= bars.due(x[0]) + BAR_TOL for a in ans))
     acc_rate = len(acc_t) / mins
     # hits / layers / inserts / remixes: each lands by the next bar after a major / medium moment; one answer per moment -
     # a second within 8 s only if its moment is bigger
@@ -446,8 +488,9 @@ def check(path: str | None = None, tracks: dict | None = None, write: bool = Tru
             return any(s.role == "explore" and s.user_role not in ("horde", "peak", "skirmish") for s in segs)
         return True
     sc = [c for c in switch if not c.get("same_song")]
+    stuck = stuck_test(r)                                 # 2026-12-22 user: a stuck song is left for another one, however early
     early_all = [c for c in sc if c.get("song_len") and c["song_s"] < 0.8 * c["song_len"]
-                 and not any(abs(c["t"] - e[0]) <= ANSWER_S for e in ev)]
+                 and not any(abs(c["t"] - e[0]) <= ANSWER_S for e in ev) and not stuck(c)]
     unfit = [c for c in early_all if (lambda tr, s: tr is not None and s is not None and not fits(tr, s))(outgoing(c), situation(c["t"]))]
     early = [c for c in early_all if c not in unfit]
     over = [c for c in sc if c.get("song_len") and c["song_s"] > c["song_len"] + 30]
@@ -560,7 +603,7 @@ def tiered_of(mo) -> list:
 
 def song_changes(r: dict, tracks: dict | None = None) -> dict:
     """G6's counts on one render, counted exactly as check() counts them: song changes; cut short (before 80 % of the
-    song's length, no game change within 2 s, and the song had a part that fits); left early because it had none
+    song's length, no game change within 2 s, the song had a part that fits and was not stuck: stuck_test); left early because it had none
     (allowed); overstayed (> 30 s past its length); how far past its length the last song is at the end."""
     tracks = _tracks() if tracks is None else tracks
     tl = np.array([row[:3] for row in r["timeline"]], float)
@@ -592,8 +635,9 @@ def song_changes(r: dict, tracks: dict | None = None) -> dict:
             return any(s.role == "explore" and s.user_role not in ("horde", "peak", "skirmish") for s in segs)
         return True
     sc = [c for c in switch if not c.get("same_song")]
+    stuck = stuck_test(r)                                 # 2026-12-22 user: a stuck song is left for another one, however early
     early_all = [c for c in sc if c.get("song_len") and c["song_s"] < 0.8 * c["song_len"]
-                 and not any(abs(c["t"] - e[0]) <= ANSWER_S for e in ev)]
+                 and not any(abs(c["t"] - e[0]) <= ANSWER_S for e in ev) and not stuck(c)]
     unfit = [c for c in early_all if (lambda tr, s: tr is not None and s is not None and not fits(tr, s))(outgoing(c), situation(c["t"]))]
     early = [c for c in early_all if c not in unfit]
     over = [c for c in sc if c.get("song_len") and c["song_s"] > c["song_len"] + 30]
@@ -899,7 +943,7 @@ def _need_ahead(t, foe, boss, x: float):
         return "?"
     w = lambda a, b: slice(int(np.searchsorted(t, x + a)), max(int(np.searchsorted(t, x + a)) + 1, int(np.searchsorted(t, x + b))))
     b_ = boss if boss is not None else np.zeros(len(t))
-    after, before, soon = w(0.0, FB.CROWD_S), w(-FB.LULL_S, 0.0), w(0.0, FB.FORESEE_S)
+    after, before, soon = w(0.0, FB.CROWD_S), w(-10.0, 0.0), w(0.0, FB.FORESEE_S)
     if (b_[after] > 0).any() or float(foe[after].mean()) >= FB.HOT_NEAR:
         return "hot"
     if float(foe[before].max()) <= FB.LULL_NEAR and not (b_[before] > 0).any():

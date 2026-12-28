@@ -18,6 +18,8 @@ import os
 
 import numpy as np
 
+from . import pathmap
+
 ANALYSIS_VERSION = 2
 SR = 22050
 HOP = 512
@@ -28,8 +30,8 @@ _KEYS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def cache_key(path: str) -> str:
-    st = os.stat(path)
-    raw = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{ANALYSIS_VERSION}"
+    st = os.stat(pathmap.local(path))                     # 2026-12-22: the same key on another computer (pathmap.py)
+    raw = f"{pathmap.orig(path)}|{st.st_size}|{int(st.st_mtime)}|{ANALYSIS_VERSION}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
@@ -70,7 +72,7 @@ def _pulse_curve(onset_env: np.ndarray, sr: int, n_sec: int) -> list[float]:
 def add_pulse(data: dict) -> dict:
     """Backfill the pulse curve into an older cached analysis (cheaper than a full re-analysis)."""
     import librosa
-    y, sr = librosa.load(data["path"], sr=SR, mono=True)
+    y, sr = librosa.load(pathmap.local(data["path"]), sr=SR, mono=True)
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
     data["curve"]["pulse"] = _pulse_curve(onset_env, sr, len(data["curve"]["rms_db"]))
     return data
@@ -81,7 +83,7 @@ def add_loops(data: dict, y: np.ndarray | None = None) -> dict:
     import librosa
     from .loops import find_loops
     if y is None:
-        y, _ = librosa.load(data["path"], sr=SR, mono=True)
+        y, _ = librosa.load(pathmap.local(data["path"]), sr=SR, mono=True)
     data["loops"] = find_loops(y, data["tempo"], data["beats"], data["segments"])
     return data
 
@@ -91,7 +93,7 @@ def add_hits(data: dict, y: np.ndarray | None = None) -> dict:
     import librosa
     from .hits import find_hits
     if y is None:
-        y, _ = librosa.load(data["path"], sr=SR, mono=True)
+        y, _ = librosa.load(pathmap.local(data["path"]), sr=SR, mono=True)
     data.update(find_hits(y, data["beats"]))
     return data
 
@@ -146,7 +148,7 @@ def analyze(path: str) -> dict:
 
     return {
         "version": ANALYSIS_VERSION,
-        "path": os.path.abspath(path),
+        "path": pathmap.orig(path),
         "title": os.path.splitext(os.path.basename(path))[0],
         "duration": round(duration, 3),
         "tempo": round(tempo, 2),
@@ -169,7 +171,7 @@ def add_jumps(data: dict, y: np.ndarray | None = None) -> dict:
     import librosa
     from .jumps import find_jumps
     if y is None:
-        y, _ = librosa.load(data["path"], sr=SR, mono=True)
+        y, _ = librosa.load(pathmap.local(data["path"]), sr=SR, mono=True)
     data["jumps"] = find_jumps(y, data["beats"], data.get("downbeats"))
     return data
 
@@ -197,7 +199,7 @@ def load_or_analyze(path: str, cache_dir: str, force: bool = False, backfill: bo
             if ml is not None:            # GPU pass is available: redo everything that depends on beats
                 import librosa
                 data = ml_apply.apply(data, ml)
-                y, _ = librosa.load(data["path"], sr=SR, mono=True)
+                y, _ = librosa.load(pathmap.local(data["path"]), sr=SR, mono=True)
                 data = add_jumps(add_hits(add_loops(data, y), y), y)
                 with open(cpath, "w", encoding="utf-8") as f:
                     json.dump(data, f)

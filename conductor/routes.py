@@ -16,6 +16,8 @@ import subprocess
 
 import numpy as np
 
+from . import pathmap
+
 SR = 44100
 PRE, POST = 4.0, 6.0   # 2026-11-19: 4 s lead-in (was 6) - more picks per minute
 
@@ -269,7 +271,6 @@ _STEM: dict = {}
 
 
 import threading as _threading
-from .pcm import pack
 _CACHE_LOCK = _threading.RLock()       # 2026-11-29: the player, the planner and the warm-up thread share these
 KEEP = 4                               # songs (and their stems) kept decoded: playing + the latest ones (~0.3 GB a song; 8 until 2026-12-22)
 
@@ -325,7 +326,7 @@ def _stem(track, kind: str = "rhythm") -> np.ndarray | None:
             y = np.atleast_2d(librosa.load(p, sr=SR, mono=False)[0])
             y = np.vstack([y, y]) if y.shape[0] == 1 else y[:2]
             _audio(track)
-            y = pack(np.ascontiguousarray(y.T, dtype=np.float32) * _GAIN.get(track.path, 1.0))
+            y = np.ascontiguousarray(y.T, dtype=np.float32) * _GAIN.get(track.path, 1.0)
         with _CACHE_LOCK:
             _STEM[(track.path, kind)] = y
             while len(_STEM) > 2 * KEEP:
@@ -347,7 +348,7 @@ def _callout(track, kind: str, max_s: float) -> np.ndarray | None:
     for c in sorted(cs, key=lambda c: -c.get("score", 0)):
         try:
             import soundfile as sf
-            y, sr = sf.read(c["file"], dtype="float32", always_2d=True)
+            y, sr = sf.read(pathmap.local(c["file"]), dtype="float32", always_2d=True)
         except Exception:
             continue
         if sr != SR:
@@ -424,7 +425,18 @@ RECIPES = {
 # A lanes switch OFF at bar a (1..L), B lanes ON at bar b (0..L; L = at the landing); fades 0 = 1 beat,
 # 1 = 1 bar, 2 = 2 bars; hook bar 0 = no B hook, else it enters at bar (k-1) for n bars.
 import re as _re
-_GEN = _re.compile(r"gen(\d)_([0-8]{3})([0-8]{3})([0-2]{6})h(\d)(\d)(\d?)t(\d)(?:r(\d))?$")   # 3rd hook digit: 1 = loud tease
+_GEN = _re.compile(r"gen(\d)_([0-8]{3})([0-8]{3})([0-2]{6})h(\d)(\d)(\d?)t(\d)(?:r(\d))?(?:c([0-3]{6})([0-3])([0-3]))?$")   # 3rd hook digit: 1 = loud tease
+
+
+# 2026-12-24 user: "maybe we need to hand over more of the audio engine's controls to the AI". ...c{A levels}{B levels}{A eq}{B eq}:
+# how loud each part (drums, bass, melody) is while both songs sound (LEVELS), and a DJ's low / high knobs for each song over the
+# blend (EQS: (low, high) from the switch to the landing). A blend with controls plays exactly as written, like the short ones.
+# CONDUCTOR_BLEND_CTL=1 (live too: in the switch file) puts them into the blends the net chooses from.
+BLEND_CTL = __import__("os").environ.get("CONDUCTOR_BLEND_CTL", "0") == "1"
+LEVELS = (1.0, 0.75, 0.5, 0.25)
+EQ_HZ = (200.0, 2000.0)                                     # low | middle | high
+EQS = {"A": (None, ((1, 0), (1, 1)), ((1, 1), (1, 0.1)), ((1, 0), (1, 0.3))),       # nothing / lows leave / highs close / thins out
+       "B": (None, ((0, 0), (1, 1)), ((1, 1), (0.1, 1)), ((0, 0), (0.3, 1)))}       # nothing / no lows before the landing / opens / both
 
 
 def gen_parse(style: str):
@@ -434,13 +446,60 @@ def gen_parse(style: str):
     L = int(m.group(1))
     return {"L": L, "a": [int(c) for c in m.group(2)], "b": [int(c) for c in m.group(3)],
             "fade": [int(c) for c in m.group(4)], "hook": (int(m.group(5)), int(m.group(6))),
-            "loud": int(m.group(7) or 0), "trail": int(m.group(8)), "ramp": int(m.group(9) or 0)}
+            "loud": int(m.group(7) or 0), "trail": int(m.group(8)), "ramp": int(m.group(9) or 0),
+            "level": [int(c) for c in m.group(10) or "000000"], "eq": (int(m.group(11) or 0), int(m.group(12) or 0))}
 
 
 def gen_name(p: dict) -> str:
     return (f"gen{p['L']}_{''.join(map(str, p['a']))}{''.join(map(str, p['b']))}{''.join(map(str, p['fade']))}"
             f"h{p['hook'][0]}{p['hook'][1]}{p.get('loud', 0) or ''}t{p['trail']}"
-            + (f"r{p['ramp']}" if p.get("ramp") else ""))
+            + (f"r{p['ramp']}" if p.get("ramp") else "")
+            + (f"c{''.join(map(str, p.get('level') or [0] * 6))}{p['eq'][0]}{p['eq'][1]}" if has_ctl(p) else ""))
+
+
+def has_ctl(p) -> bool:
+    """This blend uses the levels or the knobs (a parsed style or its name)."""
+    p = gen_parse(p) if isinstance(p, str) else p
+    return bool(p and (any(p.get("level") or ()) or any(p.get("eq") or ())))
+
+
+def knob_sample(rng) -> tuple:
+    """The knobs of a blend whose beats can't lock (no levels: its two songs hardly sound together). Off: draws nothing."""
+    if not BLEND_CTL or rng.random() < 0.3:
+        return (0, 0)
+    return (rng.choice((0, 1, 2, 3)), rng.choice((0, 1, 2, 3)))
+
+
+def _times(pts: list, q: list) -> list:
+    """Two gain lines multiplied."""
+    xs = sorted({x for x, _ in pts} | {x for x, _ in q})
+    f = lambda z: np.interp(xs, [a for a, _ in z], [b for _, b in z])
+    return [(float(x), float(a * b)) for x, a, b in zip(xs, f(pts), f(q))]
+
+
+def _ctl_lanes(lanes: list, p: dict, L: int) -> list:
+    """The levels into the part lanes, the knobs as lanes of their own ("A low", "A high", "B low", "B high")."""
+    beat = 1 / (4 * L)
+    both = min(1.0, min(p["b"]) / L)                          # the new song is heard from here
+    for k, ln in enumerate(("A drums", "A bass", "A melody", "B drums", "B bass", "B melody")):
+        v = LEVELS[p["level"][k]]
+        if v < 1:
+            q = next(z for z in lanes if z["lane"] == ln)
+            if ln[0] == "A" and both < 1:
+                q["pts"] = _times(q["pts"], [(0, 1.0), (both, 1.0), (min(1.0, both + beat), v), (1, v)])
+            elif ln[0] == "B" and p["b"][k - 3] < L:
+                q["pts"] = _times(q["pts"], [(0, v), (1 - beat, v), (1, 1)])
+    for side, n in zip("AB", p["eq"]):
+        e = EQS[side][n]
+        if e is None:
+            continue
+        for name, (v0, v1) in zip(("low", "high"), e):
+            if (v0, v1) == (1, 1):
+                continue
+            w = 0.5 * beat                                    # B's lows come back right on the landing
+            pts = [(0.0, v0), (1 - w, v0), (1.0, 1.0)] if side == "B" and v0 == v1 == 0 else [(0.0, float(v0)), (1.0, float(v1))]
+            lanes.append({"lane": f"{side} {name}", "pts": pts})
+    return lanes
 
 
 def register_gen(style: str) -> bool:
@@ -485,7 +544,17 @@ def gen_plan(style: str, drop: bool = True) -> list[dict]:
         lanes.append({"lane": "A hook", "pts": [(0, 0), (0.72, 0), (0.78, 0.45), (1, 0)]})
     if p.get("ramp"):
         lanes = _ramp_lanes(lanes, p, L)
-    return lanes
+    return _ctl_lanes(lanes, p, L) if has_ctl(p) else lanes
+
+
+def _knobs(y, eq: dict, side: str, m: int):
+    """One part of one song through that song's low / high knobs."""
+    if y is None or not any(f"{side} {n}" in eq for n in ("low", "high")):
+        return y
+    lo, rest = _split(y, EQ_HZ[0])
+    mid, hi = _split(rest, EQ_HZ[1])
+    g = lambda n: _env(eq[f"{side} {n}"], m) if f"{side} {n}" in eq else 1.0
+    return lo * g("low") + mid + hi * g("high")
 
 
 def _ramp_lanes(lanes: list, p: dict, L: int) -> list:
@@ -1147,7 +1216,12 @@ SHORT_PLANS = {1: (((1, 1, 1), (0, 0, 0)), ((0, 0, 1), (0, 0, 0)), ((1, 1, 0), (
 def short_sample(rng, bars: int) -> str:
     """One 1- or 2-bar blend, as a generated style name (gen1_... / gen2_...: names no older net or list ever makes)."""
     at, fade = rng.choice(SHORT_PLANS[int(bars)])
-    s = gen_name({"L": int(bars), "a": at, "b": at, "fade": fade + fade, "hook": (0, 0), "loud": 0, "trail": 0, "ramp": 0})
+    eq = (0, 0)
+    if BLEND_CTL and rng.random() < 0.7:                              # each part changes hands on its own bar line: one can carry on
+        at = tuple(rng.randint(0, int(bars)) for _ in range(3))
+        fade = tuple(rng.choice((0, 0, 1)) if bars > 1 else 0 for _ in range(3))
+        eq = rng.choice(((0, 0), (0, 0), (1, 0), (2, 0), (0, 1), (0, 2), (1, 2), (2, 2)))
+    s = gen_name({"L": int(bars), "a": at, "b": at, "fade": fade + fade, "hook": (0, 0), "loud": 0, "trail": 0, "ramp": 0, "eq": eq})
     register_gen(s)
     return s
 
@@ -1263,13 +1337,12 @@ def decoded(path: str) -> np.ndarray:
     if True:
         import librosa
         from .players import _level_gain
-        y, _ = librosa.load(path, sr=SR, mono=False)
+        y, _ = librosa.load(pathmap.local(path), sr=SR, mono=False)
         y = np.atleast_2d(y)
         y = np.vstack([y, y]) if y.shape[0] == 1 else y[:2]
         y = np.ascontiguousarray(y.T, dtype=np.float32)
         g = _level_gain(path, y, SR)
         y *= g
-        y = pack(y)
         with _CACHE_LOCK:
             _GAIN[path] = g
             _AUDIO[path] = y
@@ -1677,6 +1750,10 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
         b_dr, b_bs, b_ml = _layers(nb, _take(sb, t_new, n=m) if sb is not None else None,
                                    _take(db_, t_new, n=m) if sb is not None and db_ is not None else None)
         L = LEAD_STYLES[style]
+        eq_ = {q["lane"]: q["pts"] for q in layer_plan(style) if q["lane"].endswith((" low", " high"))} if has_ctl(style) else {}
+        if eq_:
+            a_dr, a_bs, a_ml = (_knobs(v, eq_, "A", m) for v in (a_dr, a_bs, a_ml))
+            b_dr, b_bs, b_ml = (_knobs(v, eq_, "B", m) for v in (b_dr, b_bs, b_ml))
         layers = {"A drums": a_dr, "A bass": a_bs, "A melody": a_ml, "B drums": b_dr, "B bass": b_bs, "B melody": b_ml}
         global _STEM_RAW
         _STEM_RAW = None
@@ -1690,12 +1767,13 @@ def _join(out: list, seams: list, old, t_old: float, new, t_new: float, dur: flo
         hand = bool(_gp and min(_gp["b"][:2]) > max(_gp["a"][:2]) and _gp["a"][2] == _gp["b"][2] and not _gp["hook"][0]
                     and not _gp["trail"] and not _gp.get("ramp"))
         hand = hand or src is None and is_beat_swap(_gp)
-        short = is_short(style)                                      # 1-2 bars: played exactly as planned (as the net trained on it)
+        short = is_short(style) or has_ctl(style)                                      # 1-2 bars: played exactly as planned (as the net trained on it)
         plan, gap_at = (layer_plan(style, lands_on_drop(B, t_new + m / SR)), None) if short else \
             _adapt_plan(layer_plan(style, lands_on_drop(B, t_new + m / SR)), layers, ref_db, L, m,
                                    keep_beat=src is not None and not style.startswith("breakdown") and not hand)   # 2026-11-26: unlocked = never refill A's beat over B
         if hand:
             gap_at = None
+        plan = [q for q in plan if q["lane"] not in eq_]                 # the knobs are in the sound already
         plan0 = {p["lane"]: p["pts"] for p in plan}                      # as planned, before your tweak
         if TWEAKS:
             plan = _tw_plan(plan, L)
@@ -2102,6 +2180,8 @@ def gen_sample(rng, tm: bool, bars: int | None = None) -> str:
     """One random blend plan (routes.gen_name). tm = the two beats can run together; if not, B's drums and
     bass only come in once A's are gone."""
     L = bars or rng.choice((4, 8))
+    if BLEND_CTL and L == 8 and rng.random() < 0.25:
+        L = 6
     a = [rng.randint(1, L) for _ in range(3)]
     b = [rng.randint(0, L) for _ in range(3)]
     # user 2026-11-25: the new song always FADED in - B's early layers snap in on the bar more often
@@ -2122,5 +2202,9 @@ def gen_sample(rng, tm: bool, bars: int | None = None) -> str:
     # 2026-12-12 user: "micro ducking ... muting the channels and unmuting them for like a quarter of a bar ... doesn't
     # follow our bar rule": that was the 1-2 beat teasers (ramp 2 / 3). No new blend uses them.
     ramp = rng.choices((0, 1), (0.4, 0.6))[0]
-    return gen_name({"L": L, "a": a, "b": b, "fade": fade, "hook": hook, "loud": loud,
-                    "trail": int(rng.random() < 0.4), "ramp": ramp})
+    ctl = {}
+    if BLEND_CTL and rng.random() < 0.7:                                # 3 in 10 as before, so the net can compare
+        ctl = {"level": [rng.choices((0, 1, 2, 3), (0.5, 0.2, 0.2, 0.1))[0] for _ in range(6)] if ramp == 0 else [0] * 6,
+               "eq": (rng.choices((0, 1, 2, 3), (0.4, 0.3, 0.2, 0.1))[0], rng.choices((0, 1, 2, 3), (0.4, 0.3, 0.2, 0.1))[0])}
+    return gen_name(dict({"L": L, "a": a, "b": b, "fade": fade, "hook": hook, "loud": loud,
+                          "trail": int(rng.random() < 0.4), "ramp": ramp}, **ctl))

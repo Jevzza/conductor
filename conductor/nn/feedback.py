@@ -57,6 +57,15 @@ if LP.ON:
 from . import heard as HD
 if HD.ON:
     COLS = COLS + list(HD.COLS)
+# 2026-12-25 (CONDUCTOR_MORE_BLENDS, nn/more_blends.py): one net input, the last: this very blend was used a moment ago
+from . import more_blends as MB
+if MB.ON:
+    COLS = COLS + [MB.COL]
+# 2026-12-25 (CONDUCTOR_REAL_FIGHT, nn/fight.py): the last blow, what holds the player; and the points / flags that go with them
+from . import fight as FT
+from . import clash as CL                        # 2026-12-26 (CONDUCTOR_CLASH): who is together, and when they clash; off: fight.py's own
+if FT.ON:
+    COLS = COLS + list(FT.COLS)
 LOOP = LP.TEACH and AHEAD
 N = len(COLS)
 C = {c: i for i, c in enumerate(COLS)}
@@ -143,6 +152,8 @@ def table(m: dict, cands: list) -> np.ndarray:
     out[:, TB:TE] = TI.moment_cols(m)
     out[:, C["intense part in"]] = _hot_in(st, p, float(m["cur"].get("rate", 1.0)))
     out[:, C["calm part in"]] = _calm_in(st, p, float(m["cur"].get("rate", 1.0)))
+    if FT.ON:
+        out[:, C[FT.COLS[0]]:C[FT.COLS[0]] + len(FT.COLS)] = FT.cols(m)
     if HUB:
         out[:, C["in the hub"]] = float(bool(m.get("hub")))
     if LP.ON:
@@ -193,6 +204,8 @@ def table(m: dict, cands: list) -> np.ndarray:
         b, rate = _song(key, sb), float(land.get("rate", 1.0))
         t = float(land["at"]) + (ct - float(land["t0"])) * rate
         r[C["song change" if c[6] in CN.SONG_CHANGE else "in-song"]] = 1
+        if MB.ON:
+            r[C[MB.COL]] = MB.worn(m, MB.style_of(c))
         if c[6] in CN.SONG_CHANGE:
             r[C["song played lately"]] = min(3, plays(m, key)) / 3.0
         t_sw = segs[npre]["t1"] if segs[npre].get("t1", 1e4) < 1e3 else ct
@@ -261,11 +274,14 @@ if ONE:
 # from an intense part to an intense one goes through one bar of drums. CONDUCTOR_FB_INTRO=1: another song gets 4 bars or more.
 FILL = HELD2 and os.environ.get("CONDUCTOR_FB_FILL", "0") == "1"
 INTRO = os.environ.get("CONDUCTOR_FB_INTRO", "0") == "1"
+N_EXTRA = 1 + FILL + (len(CL.KIND) if FT.ON else 0)      # heard_table's columns
 # 2026-12-23 (training only): CONDUCTOR_FB_BEGUN=1 (needs FB_LOOP): a song under a minute old loops, it is not left for another one.
 BEGUN = os.environ.get("CONDUCTOR_FB_BEGUN", "0") == "1"
 BEGUN_S = 60.0
 if HELD2:
     FLAGS = FLAGS + ("due_in", "due_build")          # s until the open moment's bar line (a build: 4 s)
+if FT.ON:
+    FLAGS = FLAGS + CL.FLAGS                             # (behind "held" / the open moment)
 FLAGS_X = ("bar_s", "crowd8", "bigger", "foreseen")
 HORDE_COUNT = os.environ.get("CONDUCTOR_HORDE_COUNT", "0") == "1"   # 2026-12-21 user: a horde is the moment (reflex.py), not every swing of 12
 CROWD_JUMP = 1e9 if HORDE_COUNT else 12.0                # 2026-12-19 user: a crowd change of 12+ near within 4 s is a moment (8 fired ~5.5/min)
@@ -357,9 +373,13 @@ def heard_table(moms: list, cands: list) -> np.ndarray:
     """(moments, moves, 1): s from the decision until each move is first heard - a blend from its start, not from where it lands
     (`lands after`). For the teachers only: laid behind the table's own columns, which are the net's inputs too."""
     from . import conductor_net as CN
-    out = np.zeros((len(moms), max(map(len, cands)), 1 + FILL), np.float32)       # (FILL: + is it the one-bar drum fill)
+    out = np.zeros((len(moms), max(map(len, cands)), N_EXTRA), np.float32)       # (FILL: + is it the one-bar drum fill)
     for i, (m, cs) in enumerate(zip(moms, cands)):
         n = len(m["pre"])
+        if CL.ON:                                            # where the song's own drop, or the one a move brings, is heard
+            out[i, :, 2 + FILL:4 + FILL] = CL.moves(m, None)
+            for j, c in enumerate(cs):
+                out[i, j, 2 + FILL:4 + FILL] = CL.moves(m, c)
         for j, c in enumerate(cs):
             if j == 0 or c[0].endswith("stays)"):
                 continue
@@ -371,6 +391,8 @@ def heard_table(moms: list, cands: list) -> np.ndarray:
             elif c[6] not in ("layer", "insert") and len(c[1]) > n and c[1][n].get("t1", 1e4) < 1e3:
                 t = float(c[1][n]["t1"])
             out[i, j, 0] = max(0.0, t - CN.DEC)
+            if FT.ON:                                        # when it is over (low_s: conductor_net, from the render)
+                out[i, j, 1 + FILL] = FT.ends(m, c, out[i, j, 0])
     return out
 
 
@@ -385,7 +407,7 @@ def _extra_flags(m: dict) -> list:
     g, d = m["game"], int(CN.DEC / TICK)
     c8 = 0.0
     if len(g) > d:
-        w = g[max(0, d - int(4.0 / TICK)):d + 1, 10] * 30.0
+        w = FT.near(m)[max(0, d - int(4.0 / TICK)):d + 1]
         c8 = float(w[-1] - w.min() >= CROWD_JUMP or w.max() - w[-1] >= CROWD_JUMP)   # 2026-12-19 user: 12+, not 8
     mo = m.get("mo") or []
     sa = float(m.get("since_accent", 1e9))
@@ -426,9 +448,28 @@ def set_future(miss, timelines=None) -> None:
         near = np.array([float(r.get("foe20") or 0.0) for r in rows], np.float32)
         boss = np.array([r.get("game") == "boss" or r.get("dir") == "boss" for r in rows], bool)
         _FUT.setdefault(name, {"st": [], "major": np.zeros(0)})["st"].append((t, near, boss))
+        _FUT[name].setdefault("eng", []).append(CL.engaged_at(name, t) if CL.ON and not CL._LISTING else _eng_rows(t, rows))
     for name, d in _FUT.items():
         tl = timelines.get(name, []) if timelines is not None else (TI.timeline(name) if TI.ON else [])
         d["major"] = np.array(sorted(float(x) for x, _, tier in tl if tier == "major"), np.float64)
+
+
+def _eng_rows(t, rows):
+    """CONDUCTOR_REAL_FIGHT: is the player in a fight at each replayed row (nn/fight.py); None = off"""
+    return FT.engaged(t, [r.get("kills") or 0.0 for r in rows], [r.get("inten") or 0.0 for r in rows]) if FT.ON else None
+
+
+def _felt(rec: str, t, near, boss):
+    """The enemy counts of a recording at game times t as the teachers read them: near enemies nobody fights are no crowd."""
+    if not FT.ON:
+        return near
+    t, eng = np.asarray(t, np.float64), np.zeros(np.shape(t), bool)
+    d = _FUT.get(rec) or {}
+    for (ts, _, _), e in zip(d.get("st", ()), d.get("eng", ())):
+        ok = (t >= ts[0]) & (t <= ts[-1])
+        if ok.any():
+            eng[ok] = e[np.clip(np.searchsorted(ts, t[ok], side="right") - 1, 0, len(ts) - 1)]
+    return FT.cap(near, eng, boss)
 
 
 def _rec_at(rec: str, t):
@@ -461,6 +502,7 @@ def _load_future(rec: str) -> None:
                 if len(t):
                     _FUT[rec]["st"].append((t, np.array([float(r.get("foe20") or 0.0) for r in rows], np.float32),
                                             np.array([r.get("game") == "boss" or r.get("dir") == "boss" for r in rows], bool)))
+                    _FUT[rec].setdefault("eng", []).append(CL.engaged_at(rec, t) if CL.ON and not CL._LISTING else _eng_rows(t, rows))
             break
     try:
         tl = TI.timeline(rec) if TI.ON else []
@@ -476,6 +518,7 @@ def arrival(rec: str, a: float, b: float):
         _load_future(rec)
     t = np.arange(float(a), float(b) + SPAN_STEP, SPAN_STEP)
     near, boss, _ = _rec_at(rec, t)
+    near = _felt(rec, t, near, boss)
     n = int(round(HOT_HOLD_S / SPAN_STEP))
     hit = boss.copy()
     held = np.convolve((near >= HOT_NEAR).astype(np.float32), np.ones(n, np.float32))[n - 1:] >= n - 1e-3
@@ -508,20 +551,34 @@ def _ahead(m: dict, c):
     from .decisions import TICK
     c = np.asarray(c, np.float64)
     rec, tg = m["src"].split("@")[0], float(m.get("tg", 0.0) or 0.0)
+    if m.get("known"):                                    # 2026-12-27 (nn/known.py): its own past, then the likely future it was given
+        rec, tg = m["then"]
+        if rec not in _FUT:
+            _load_future(rec)
+        gt = tg + c - CN.DEC
+        near, boss, _ = _rec_at(rec, gt)
+        near = _felt(rec, gt, np.minimum(near, 45.0), boss)
+        was = c <= CN.DEC
+        if was.any():
+            k = np.clip(np.rint(c[was] / TICK).astype(int), 0, len(m["game"]) - 1)
+            near[was] = FT.near(m)[k]
+            boss[was] = (m["game"][k, 3] > 0.5) | (m["game"][k, 8] > 0.5)
+        return near, boss, gt
     r, sh, sc = _warp_of(m)
     gt = tg + (c - CN.DEC) / r - sh * TICK
     near, boss, known = _rec_at(rec, gt)
-    near = np.minimum(near * sc, 45.0)
-    g, T = m["game"], int(m.get("T", len(m["game"])))
+    near = _felt(rec, gt, np.minimum(near * sc, 45.0), boss)
+    g18, T = m["game"], int(m.get("T", len(m["game"])))
+    g = FT.near(m) / 30.0 if FT.ON else g18[:, 10]
     own = (c <= (T - 1) * TICK) if (m.get("aug") or not known.all()) else np.zeros(c.shape, bool)
     if own.any():                                         # the moment's own strip (what the net is shown of this game)
         k = np.clip(c[own] / TICK, 0, max(0, T - 1))
         lo = np.floor(k).astype(int)
         hi = np.minimum(lo + 1, max(0, T - 1))
         w = k - lo
-        near[own] = (g[lo, 10] * (1 - w) + g[hi, 10] * w) * 30.0
+        near[own] = (g[lo] * (1 - w) + g[hi] * w) * 30.0
         kn = np.rint(k).astype(int)
-        boss[own] = (g[kn, 3] > 0.5) | (g[kn, 8] > 0.5)
+        boss[own] = (g18[kn, 3] > 0.5) | (g18[kn, 8] > 0.5)
     return near, boss, gt
 
 
@@ -532,7 +589,7 @@ def _grid(m: dict, span: float) -> dict:
     n = int(np.ceil(span / SPAN_STEP)) + 1
     near, boss, gt = _ahead(m, CN.DEC + np.arange(n) * SPAN_STEP)
     hot, maj = near >= HOT_NEAR, np.zeros(n, bool)
-    mj = (_FUT.get(m["src"].split("@")[0]) or {}).get("major")
+    mj = (_FUT.get(m["then"][0] if m.get("known") else m["src"].split("@")[0]) or {}).get("major")
     if mj is not None and len(mj):
         i = np.searchsorted(mj, gt)                       # the next major moment at or after each sample
         maj = (i < len(mj)) & (mj[np.clip(i, 0, len(mj) - 1)] < gt + (float(gt[1] - gt[0]) if n > 1 else SPAN_STEP))
@@ -600,7 +657,7 @@ NEED = {"calm": 0.0, "hot": 1.0, "boss": 2.0}          # what the crowd needs: a
 AHEAD_NONE = 999.0
 RAN_S = 16.0                     # the song itself crossed into the part playing this recently: "ran into" it
 FORESEE_S = 8.0                  # an intense part this soon before enemies arrive is a build into the drop: it fits
-LULL_NEAR, LULL_S = 3.0, 10.0    # a real lull: this many near or fewer for this long, no boss (G7)
+LULL_NEAR, LULL_S = 3.0, FT.LULL_S if FT.ON else 10.0    # a real lull: this many near or fewer for this long, no boss (G7)
 CROWD_S = 4.0                    # a crowd: HOT_NEAR+ near on average over this long (or a boss)
 _HUB: dict = {}                  # recording -> [(t0, t1)] stretches on the ship (set_hub; calm or not: hub_calm)
 
@@ -640,7 +697,7 @@ def hub_calm(m: dict, zone=None) -> bool:
     from .decisions import TICK
     DEC = 10.0                                            # (conductor_net.DEC; not imported: the game calls this too)
     g, d = m["game"], int(DEC / TICK)
-    w = g[max(0, d - int(LULL_S / TICK)):d + 1]
+    w = g[max(0, d - int(10.0 / TICK)):d + 1]              # (the hub: always 10 s, as net_director's copy)
     if not len(w):
         return True
     return bool(float(w[:, 10].max()) * 30.0 <= LULL_NEAR and not ((w[:, 3] > 0.5) | (w[:, 8] > 0.5)).any())
@@ -659,6 +716,9 @@ def _ahead_k(m: dict, c):
     from .decisions import TICK
     c = np.asarray(c, np.float64)
     near, boss, gt = _ahead(m, c)
+    if m.get("known"):
+        from .conductor_net import DEC
+        return near, boss, _rec_at(m["then"][0], gt)[2] | (c <= DEC)
     _, _, known = _rec_at(m["src"].split("@")[0], gt)
     T = int(m.get("T", len(m["game"])))
     return near, boss, known | (c <= (T - 1) * TICK)
@@ -706,7 +766,7 @@ def ahead_flags(m: dict) -> list:
     g, d = m["game"], int(CN.DEC / TICK)
     c12 = 0.0
     if len(g) > d:
-        w = g[max(0, d - int(4.0 / TICK)):d + 1, 10] * 30.0
+        w = FT.near(m)[max(0, d - int(4.0 / TICK)):d + 1]
         c12 = float(w[-1] - w.min() >= CROWD_JUMP or w.max() - w[-1] >= CROWD_JUMP)
     out = [AHEAD_NONE, -1.0, 0.0, -1.0, float(hub_of(m)), float(calm_song(m["key"])), c12]
     st = GR.struct().get(m["key"])
@@ -737,8 +797,8 @@ def ahead_flags(m: dict) -> list:
             if CN.boss_now(m):
                 nd = "boss"
             else:
-                w4 = g[max(0, d - int(CROWD_S / TICK)):d + 1, 10] * 30.0
-                w10 = g[max(0, d - int(LULL_S / TICK)):d + 1, 10] * 30.0
+                w4 = FT.near(m)[max(0, d - int(CROWD_S / TICK)):d + 1]
+                w10 = FT.near(m)[max(0, d - int(LULL_S / TICK)):d + 1]
                 nd = "hot" if len(w4) and float(w4.mean()) >= HOT_NEAR else "calm" if len(w10) and float(w10.max()) <= LULL_NEAR else None
             if _misfit(cp[2], nd):
                 out[2], out[3] = 1.0, NEED[nd]
@@ -809,14 +869,18 @@ def flags(m: dict) -> list:
     from .decisions import TICK
     g, d = m["game"], int(CN.DEC / TICK)
     boss = CN.boss_now(m)
-    w = g[max(0, d - int(4.0 / TICK)):d]
-    horde = not boss and len(w) > 0 and float(w[:, 10].mean()) * 30.0 >= 8.0
-    fight = not boss and not horde and CN.fight_on(m)
+    w = (FT.near(m) / 30.0 if FT.ON else g[:, 10])[max(0, d - int(4.0 / TICK)):d]
+    horde = not boss and len(w) > 0 and float(w.mean()) * 30.0 >= 8.0
+    ft_ = CL.flags(m) if FT.ON else []
+    if ft_ and m.get("usual_release") is not None:            # (nn/known.py: nobody knows when; one of the usual times)
+        ft_[FT.FLAGS.index("release_s")] = float(m["usual_release"])
+    fight = not boss and not horde and (CN.fight_on(m) or bool(ft_) and ft_[4] > 0.5)   # (the player in a fight with a few: too)
     sh = CN.level_shift(m)
     kb = float(np.max(g[max(0, d - 5):d + 1, 12])) * 10.0 if len(g) > d else 0.0
     ln = (CN._meta().get(m["key"]) or {}).get("len", 1e9)
-    out = [boss, horde, fight, CN.past_level(m, 10.0) <= CN.LULL, sh >= CN.SURGE or kb >= 8.0, sh <= -CN.SURGE, CN.may_change(m),
+    out = [boss, horde, fight, CN.past_level(m, LULL_S) <= CN.LULL, sh >= CN.SURGE or kb >= 8.0, sh <= -CN.SURGE, CN.may_change(m),
            CN.song_due(m), m["pdec"] > ln - END_S, m.get("song_s", 0.0), CN.move_belongs(m), CN.part_ends(m)] + (list(open_moment(m)) if HELD2 else [held(m)] if ONE else [])
+    out = out + ft_
     out = out + _extra_flags(m) if GOALS else out
     out = out + _rest_flags(m) if REST_SPAN else out
     if LOOP:
@@ -965,13 +1029,15 @@ class _V:
         if HELD2:
             s.since_acc = np.where(s.held, 0.0, np.maximum(s.since_acc, PILE_S))   # (the points' own "8 s since a hit" = held)
             s.answer_ok = ~s.held
-            if T.shape[-1] != N + 1 + FILL:
+            if T.shape[-1] != N + N_EXTRA:
                 raise ValueError("CONDUCTOR_FB_HELD2: the moves' table needs heard_table() behind it")
             s.heard_in = T[..., N]                            # when each move is first heard
             s.fill = T[..., N + 1] > 0.5 if FILL else np.zeros_like(s.music)
             due = np.where(s.build_move | (s.now == 2) & s.drop_move, f["due_build"], f["due_in"])
             s.open = f["due_build"] > NO_DUE
             s.on_time = s.open & (s.heard_in <= due + NEXT_BAR_TOL) | s.m_major & (s.now == 2) & s.drop_move   # (a build's drop)
+        if FT.ON:
+            CL.view(s, f, T, N + 1 + FILL)
 
     def _loops(s, L_, T, has):
         """2026-12-21 pass 25: which moves stay at the same intensity, which of them are needed (docs/goals.md "Staying at the
@@ -1394,6 +1460,8 @@ LOOP_NEW = tuple(p_[0] for p_ in _NEW_LOOP)
 def loop_exam(F, T, empty, pick, limit: float = 0.0):
     """({"missions" / "hub": {point: exam row}}, [what fails the limit]) of a pick on the pass 25 points. A point with a
     winning move on offer is held to "wrong when it could", one that only forbids to "wrong"."""
+    FK = F if isinstance(F, list) else [F]
+    F = FK[0]
     v = _V(F, T)
     hub, out, bad = v.hub[:, 0], {}, []
     names = AHEAD_POINTS + LOOP_NEW + ("no flurry of moves", "the position only moves for intensity",
@@ -1402,7 +1470,7 @@ def loop_exam(F, T, empty, pick, limit: float = 0.0):
     for where, q in (("missions", ~hub), ("hub", hub)):
         if not q.any():
             continue
-        ex = exam(F[q], T[q], empty[q], np.asarray(pick)[q])
+        ex = exam([x[q] for x in FK], T[q], empty[q], np.asarray(pick)[q])
         out[where] = {n: ex[n] for n in names if n in ex and ex[n]["moments"]}
         w = _V(F[q], T[q])
         p_ = (r[:int(q.sum())], np.asarray(pick)[q])
@@ -1469,6 +1537,8 @@ def active_points(v=None) -> list:
         if ONE:
             _LISTS[key] = [(nm, why, _one(nm, fn), w, l) for nm, why, fn, w, l in _LISTS[key]] + (_NEW_HELD2 if HELD2 else [])
         _LISTS[key] = _LISTS[key] + (_NEW_FILL if FILL and loop else []) + (_NEW_INTRO if INTRO else []) + (_NEW_BEGUN if BEGUN and loop else [])
+        if FT.ON:
+            _LISTS[key] = [(nm, why, CL.wrap(nm, fn), w, l) for nm, why, fn, w, l in _LISTS[key]] + CL.POINTS
     return _LISTS[key]
 
 
@@ -1560,6 +1630,15 @@ def score(F, T, empty, scale: float = 1.5):
     return S, n
 
 
+def score_over(FK, T, empty, scale: float = 1.5):
+    """score(), the mean over the likely futures. FK: one flag table per draw (nn/known.py), or a single one."""
+    S = n = None
+    for F in FK:
+        s_, n_ = score(F, T, empty, scale)
+        S, n = (s_, n_) if S is None else (S + s_, {k: v + n_[k] for k, v in n.items()})
+    return S / np.float32(len(FK)), {k: round(v / len(FK), 3) for k, v in n.items()}
+
+
 def begun_pen(v, empty):
     """(n, moves) "breaking off a song that has hardly begun", before its 2 x scale. 2026-12-20 (CONDUCTOR_HUB_TRAIN): not in
     the hub on a song that isn't calm - that song is to be left at once."""
@@ -1567,8 +1646,52 @@ def begun_pen(v, empty):
     return pen * ~v.hub_leave if HUB else pen
 
 
+KEPT = "wrong where it could be kept"                       # (teacher_target.KEPT)
+LIKELY = "right where it is likely"                         # (exam_over: only where one move gets it right in half the futures or more)
+
+
+def exam_over(FK, T, empty, pick, chunk: int = 2048) -> dict:
+    """exam() over the likely futures (nn/known.py), against what can be reached without knowing which one comes: "right when it
+    could" is the share of what the best single move of each decision would get, "wrong when it could" and KEPT are what is lost
+    beyond the move that loses least. The plain numbers stay beside them."""
+    pick, K, tot = np.asarray(pick).astype(int), len(FK), {}
+    for a in range(0, len(pick), chunk):
+        q = slice(a, a + chunk)
+        E, pk, r, acc = empty[q], pick[q], np.arange(len(pick[q])), {}
+        for F in FK:
+            v = _V(F[q], T[q])
+            for nm, _, fn, _, _ in active_points(v):
+                when, win, lose = fn(v)
+                full = lambda x: np.broadcast_to(np.asarray(x), E.shape)
+                w, win, lose = np.asarray(when)[:, 0].astype(bool), (full(win) >= 0.5) & ~E, (full(lose) >= 0.5) & ~E
+                can, kept = w & win.any(1), w & (~lose & ~E).any(1)
+                x = acc.setdefault(nm, [np.zeros(8), np.zeros(E.shape, np.uint8), np.zeros(E.shape, np.uint8), np.zeros(E.shape, np.uint8)])
+                x[0] += (w.sum(), can.sum(), kept.sum(), (lose[r, pk] & w).sum(), (win[r, pk] & can).sum(), (lose[r, pk] & can).sum(),
+                         (lose[r, pk] & kept).sum(), 0)
+                x[1] += win & can[:, None]
+                x[2] += lose & can[:, None]
+                x[3] += lose & kept[:, None]
+        for nm, (n, wi, lc, lk) in acc.items():
+            low = lambda y: np.where(E, 255, y).min(1)
+            top = np.where(E, 0, wi).max(1)
+            lik = top * 2 >= K
+            t = tot.setdefault(nm, np.zeros(14))
+            t += np.concatenate([n, [top.sum(), low(lc).sum(), low(lk).sum(), wi[r, pk][lik].sum(), top[lik].sum(), lik.sum()]])
+    out, d = {}, lambda x, y: round(float(x / y), 3) if y else None
+    for nm, (mo, cn, kn, wr, rt, wc, kw, _, best, fc, fk, rl, bl, nl) in tot.items():
+        out[nm] = {"moments": int(round(mo / K)), "wrong": d(wr, mo), "right when it could": d(rt, best), "wrong when it could": d(wc - fc, cn),
+                   LIKELY: d(rl, bl), "likely": int(nl), KEPT: d(kw - fk, kn), "no winning move on offer (share)": d(mo - cn, mo), "wrong n": int(round(wr / K)), "could": int(round(cn / K)),
+                   "right n": int(round(rt / K)), "could be kept": int(round(kn / K)), "cannot be kept (every move breaks it)": int(round((mo - kn) / K)),
+                   "plain: right when it could, the best possible, wrong when it could, " + KEPT: [d(rt, cn), d(best, cn), d(wc, cn), d(kw, kn)]}
+    return out
+
+
 def exam(F, T, empty, pick) -> dict:
-    """{point: how often it comes up, how often the pick loses, how often it wins when a winning move was on offer}."""
+    """{point: how often it comes up, how often the pick loses, how often it wins when a winning move was on offer}. F: a list = exam_over()."""
+    if isinstance(F, list):
+        if len(F) > 1:
+            return exam_over(F, T, empty, pick)
+        F = F[0]
     v, out, r = _V(F, T), {}, np.arange(len(pick))
     for nm, _, fn, _, _ in active_points(v):
         when, win, lose = fn(v)

@@ -20,6 +20,8 @@ import os
 
 import numpy as np
 
+from . import pathmap
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEMS = os.path.join(HERE, "cache", "stems")
 OUT = os.path.join(HERE, "cache", "accents")
@@ -170,7 +172,7 @@ def build(path: str) -> dict:
     for n, c in enumerate([c for c in marks if c["type"] == "riser"]):
         src = os.path.join(STEMS, f"{key}_riser_{int(float(c['t']) * 1000)}.wav")
         if not os.path.exists(src):
-            src = c.get("file") or ""
+            src = pathmap.local(c.get("file") or "")
         if not os.path.exists(src):
             continue
         y = _read(src, 0, 60 * SR)

@@ -17,6 +17,8 @@ import os
 
 import numpy as np
 
+from . import pathmap
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION = 4
 ON = os.environ.get("CONDUCTOR_BEATGRID", "1") == "1"
@@ -478,7 +480,7 @@ def make(key: str, song: str, beats, downbeats, strength=None, force: bool = Fal
         except (OSError, ValueError, AttributeError):
             pass
     if not os.path.exists(st):                                   # no drum stem: the song itself
-        st = song
+        st = pathmap.local(song)
     if not st or not os.path.exists(st):
         return None
     g = compute(st, beats, downbeats, strength)

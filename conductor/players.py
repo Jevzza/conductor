@@ -15,6 +15,7 @@ from collections import OrderedDict
 import os
 import numpy as np
 
+from . import pathmap
 from .cue import Cue
 
 
@@ -394,7 +395,7 @@ class LocalPlayer(Player):
             self._cache.move_to_end(path)
             return self._cache[path]
         import librosa
-        y, _ = librosa.load(path, sr=self.SR, mono=False)
+        y, _ = librosa.load(pathmap.local(path), sr=self.SR, mono=False)
         y = np.atleast_2d(y)
         if y.shape[0] == 1:
             y = np.vstack([y, y])
@@ -530,7 +531,7 @@ class LocalPlayer(Player):
     def stinger(self, path: str, duck: float = 0.9, gain: float = 1.0, bar: bool = False) -> bool:
         try:
             import soundfile as sf
-            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            data, sr = sf.read(pathmap.local(path), dtype="float32", always_2d=True)
         except Exception as e:
             print("stinger load failed:", e)
             return False
@@ -583,7 +584,7 @@ class LocalPlayer(Player):
         c = self.__dict__.setdefault("_parts", OrderedDict())
         if path not in c:
             import soundfile as sf
-            d = sf.read(path, dtype="float32", always_2d=True)[0]
+            d = sf.read(pathmap.local(path), dtype="float32", always_2d=True)[0]
             c[path] = np.repeat(d[:, :1], 2, axis=1) if d.shape[1] < 2 else d[:, :2]
             while len(c) > 64:
                 c.popitem(last=False)
@@ -1121,17 +1122,22 @@ class LocalPlayer(Player):
             tail = routes._join(out, seams, cur.data, at, data, t_new, r["dur"], r["style"], cur.track, cue.track, None)
             body = out[-1]
             s0 = int(round(t_new * SR)) - routes.LAST_SHIFT     # a tempo glide makes the blend longer/shorter
-            lead = max(0, -s0)                                  # glide longer than the song's start: make room
-            s0 = max(0, s0)
-            n = min(len(body), len(data) + lead - s0)
+            new = data.copy()
+            if s0 < 0:                                          # glide longer than the song's start: make room
+                new = np.concatenate([np.zeros((-s0, new.shape[1]), new.dtype), new])
+                s0 = 0
+            n = min(len(body), len(new) - s0)
+            new[s0:s0 + n] = body[:n]
             sp = routes._speed(cur.track, at, cue.track, t_new)
             wash = None
             if r["style"] == "djverb":
                 wash = routes._reverb_wash(cur.data, at + r["dur"] * sp, body)
             elif r["style"] == "djblend":
                 wash = tail
-            from .pcm import Spliced
-            new = Spliced(data, s0, body, wash, lead)           # only the blend is held; the rest is the song's own copy
+            if wash is not None:
+                e = s0 + n
+                m = min(len(wash), len(new) - e)
+                new[e:e + m] += wash[:m]
             # 2026-12-12 watch page: what this blend really layers (the trainer's lanes: stems, hooks, signature sounds)
             self._built_plan = None
             if r["style"] in routes.LAYER_STYLES and routes.LAST_PLAN:
@@ -1257,7 +1263,7 @@ class LocalPlayer(Player):
             if br:                                     # call-out that ENDS on the switch beat
                 try:
                     import soundfile as sf
-                    bd, _ = sf.read(br[0], dtype="float32", always_2d=True)
+                    bd, _ = sf.read(pathmap.local(br[0]), dtype="float32", always_2d=True)
                     wait = at - cur.pos - int(br[1] * self.SR)
                     if wait >= 0:
                         self._oneshots = getattr(self, "_oneshots", []) + [[bd * 0.9, -wait]]

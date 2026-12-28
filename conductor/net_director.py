@@ -104,7 +104,6 @@ def _presence(gs):
     return P(gs.states, gs.params)
 
 
-CALM_RUN_S = 60.0                                         # ...and stays calm at least this long, if any song's does (2026-12-23)
 CALM_LEFT_S = 25.0                                        # a calm start leaves at least this much of the song to play
 CALM_DB, CALM_SILENT_DB = -5.0, -30.0                    # ... this far under the song's loud level, and not (nearly) silence
 
@@ -121,25 +120,6 @@ def opens_calm(t, s) -> bool:
     r = r - np.percentile(r, 80)
     body = float(np.mean(r[i + 2:max(i + 4, int(min(s.end, s.start + 12)))]))
     return float(np.max(r[i:i + 3])) <= CALM_DB + 1.0 and CALM_SILENT_DB <= body <= CALM_DB
-
-
-def calm_run(t, s) -> float:
-    """Seconds of music from this part's start until the song turns loud (4 s in a row well over CALM_DB) or ends.
-    2026-12-23 user: "a really sudden change inside of the hub" - the song's calm part was over after 30 s."""
-    end = float(getattr(t, "duration", None) or t.segments[-1].end)
-    r = np.asarray(getattr(t, "rms_db", None) if getattr(t, "rms_db", None) is not None else [], float)
-    if len(r) < int(s.start) + 4:                        # its loudness isn't known: the parts' own labels decide
-        from .song_roles import serves
-        e = s.end
-        for q in t.segments:
-            if q.start >= e - 0.5 and serves(q, "calm"):
-                e = q.end
-        return e - s.start
-    r = (r - np.percentile(r, 80))[int(s.start):]
-    if len(r) < 4:
-        return end - s.start
-    loud = np.flatnonzero(np.convolve(r > CALM_DB + 3.0, np.ones(4), "valid") >= 4)
-    return float(loud[0]) if len(loud) else end - s.start
 
 
 def _known_key(tr):
@@ -199,9 +179,12 @@ class NetDirector:
         self._was_mission = False                              # in a stretch the net plays (a mission or the hub)
         self._kind = None                                      # "mission" / "hub" / None
         self._t0 = None
+        self._held0 = None                                     # since when something holds the player (nn/fight.py)
+        self._meet, self._met = None, []                       # when the player and enemies were together (nn/clash.py)
         self._end = None                                       # mission_end.Live (MISSION_END only)
         # 2026-12-19: what it has playing and already did (nn/state_in.py). Bookkeeping only; kept when the net sees its
         # state (CONDUCTOR_STATE_IN) or a render asks for it (_keep_state / _moves_log)
+        self._used = []                                        # [(when, which blend)] of its last joins
         self._runs, self._accs, self._run = [], [], None       # its moves that run for a while; its hits; the level move on now
         self._keep_state = False                               # a render / rollout wants state_fields() with STATE_IN off
         self._moves_log = None                                 # a render: every move it made [{t, kind, name, until}]
@@ -242,8 +225,8 @@ class NetDirector:
         (state_in.fields). A pure read."""
         from .nn import state_in as SI, conductor_net as CN
         hist = [(r["t"], r["lv"]) for r in self.rows if "lv" in r]
-        return SI.fields(now, [t for t, _ in hist], [v for _, v in hist], self._runs, self._accs, self._busy_until,
-                         self._last_move, self._last_accent, self._mis0, CN.DEC)
+        return dict(SI.fields(now, [t for t, _ in hist], [v for _, v in hist], self._runs, self._accs, self._busy_until,
+                              self._last_move, self._last_accent, self._mis0, CN.DEC), used=[(s, float(now) - t) for t, s in self._used])
 
     def _note(self, c, now, kind, t0, t1, sched=None) -> None:
         """One move it just made: kept for its state (the kinds that run for a while; a hit) and for a render's report."""
@@ -254,6 +237,10 @@ class NetDirector:
                 self._runs.append((kind, float(t0), float(t1), sched))
             if kind in ("layer", "insert"):
                 self._accs.append(float(now))
+            if kind == "blend":                               # which blend (nn/more_blends.py: an input of nets trained with it)
+                from .nn import more_blends as MB
+                if MB.style_of(c) is not None:
+                    self._used = [u for u in self._used if u[0] > now - MB.KEEP_S] + [(float(now), MB.style_of(c))]
             if kind in ("remix", "rest"):
                 self._run = self._runs[-1]
         if self._moves_log is not None:
@@ -267,6 +254,17 @@ class NetDirector:
         tr = self.player.now_playing() if self.player is not None else None
         from .song_roles import state_of
         it = gs.intent(now)
+        from .nn import fight as FT
+        if str(gs.states.get("player_state")) not in FT.HELD:   # grabbed / thrown / down, and since when (an input: nn/fight.py)
+            self._held0 = None
+        elif self._held0 is None:
+            self._held0 = float(now)
+        from .nn import clash as CL
+        if CL.ON:                                          # who is together, by the code that read the recordings for training
+            if self._meet is None or self._met and now < self._met[-1]:
+                self._meet, self._met = CL.Meet(), []
+            if self._meet.add(float(now), float(g("foe_10", 0) or 0), float(g("kills_5s", 0) or 0)):
+                self._met = [t for t in self._met if t > now - self.KEEP_S] + [float(now)]
         self.rows.append({"t": now, "game": state_of(it), "dir": self.state, "track": tr, "pos": position,
                           "key": self._key(tr), "p": _presence(gs), "pe": _presence(gs),
                           "foe20": float(g("foe_20", 0) or 0), "eta5": float(g("eta_5", 99) or 99),
@@ -365,16 +363,13 @@ class NetDirector:
         dv = self.downvotes
         pool = [t for t in self.lib.tracks if (cur is None or t.path != cur.path) and not (dv is not None and dv.has(t))]
         if self._stretch() == "hub":                       # 2026-12-20 user: only calm songs in the hub
-            pool = [t for t in pool if self._calm_song(t)] or sorted(pool, key=self._calm_s, reverse=True)[:1]
+            pool = [t for t in pool if self._calm_song(t)] or pool
         if not pool:                                       # no other song: a calm part of the one playing, if it has one
             if cur is None or position is None:
                 return None
             pool = [cur]
         opens = lambda t: [s for s in getattr(t, "segments", []) if serves(s, "calm") and s.end - s.start >= CALM_MIN_S and opens_calm(t, s)]
-        runs = {t.path: [(calm_run(t, s), s) for s in opens(t)] for t in pool}
-        need = min(CALM_RUN_S, 0.8 * max([r for v in runs.values() for r, _ in v] or [0.0]))   # or close to the longest there is
-        long_ = lambda t: [s for r, s in runs.get(t.path, []) if r >= need]
-        pool = [t for t in pool if long_(t)] or [t for t in pool if opens(t)] or pool   # songs with a part that opens calm (and stays so)
+        pool = [t for t in pool if opens(t)] or pool       # songs with a part that opens calm, when there are any
         try:
             from .nn import conductor_net as CN
             meta, keys = CN._meta(), {t.path: _known_key(t) for t in pool}
@@ -385,7 +380,7 @@ class NetDirector:
         except Exception:
             pass                                           # the net's song data can't be read: any song
         t = self._pick_rng.choice(pool)
-        calm = long_(t) or opens(t) or [s for s in getattr(t, "segments", []) if serves(s, "calm")]
+        calm = opens(t) or [s for s in getattr(t, "segments", []) if serves(s, "calm")]
         if t is cur and not calm:
             return None                                    # the only song has no calm part: nothing to start
         calm = [s for s in calm if s.end - s.start >= CALM_MIN_S] or calm
@@ -430,24 +425,11 @@ class NetDirector:
     # 2026-12-20 user: "always calm in the hub, play only calm songs" (the net was never trained on the hub)
     HUB_CALM_SHARE = 0.5                                     # a calm song: at least this share of it is calm parts (2026-12-23 user: half is enough, those parts loop)
 
-    @staticmethod
-    def _calm_s(t) -> float:
-        """The share of a song that is calm parts."""
+    def _calm_song(self, t) -> bool:
         from .song_roles import serves
         segs = getattr(t, "segments", None) or []
         tot = sum(s.end - s.start for s in segs)
-        return sum(s.end - s.start for s in segs if serves(s, "calm")) / tot if tot > 0 else 0.0
-
-    def _calm_song(self, t) -> bool:
-        """A song for the hub. 2026-12-23 user: few calm songs = the same ones again; none = the one with the calmest parts."""
-        if self._calm_s(t) >= self.HUB_CALM_SHARE:
-            return True
-        dv = getattr(self, "downvotes", None)
-        lib = [x for x in getattr(getattr(self, "lib", None), "tracks", None) or [] if not (dv is not None and dv.has(x))]
-        if not lib or any(self._calm_s(x) >= self.HUB_CALM_SHARE for x in lib):
-            return False
-        best = max(lib, key=self._calm_s)
-        return self._calm_s(best) > 0 and best.path == t.path
+        return tot > 0 and sum(s.end - s.start for s in segs if serves(s, "calm")) >= self.HUB_CALM_SHARE * tot
 
     def _hub_calm(self, m) -> bool:
         """The hub with nobody near (nn/feedback.hub_calm: the same test the training uses)."""
@@ -660,7 +642,7 @@ class NetDirector:
         self._sched = []
         self._blend = None
         self._ride = None
-        self._runs, self._accs, self._run = [], [], None
+        self._runs, self._accs, self._run, self._used = [], [], None, []
         try:
             if hasattr(self.player, "schedule_levels"):     # a half-played stem move must not mute after the hand-back
                 with self.player._lock:
@@ -927,7 +909,9 @@ class NetDirector:
         return {"game": _game(strip, TMAX), "T": min(TMAX, len(strip["t"])), "key": cur["key"],
                 "pre": [dict(s) for s in segs[:-1]], "cur": {"key": cur["key"], "t0": cur["t0"], "at": cur["at"]},
                 "pdec": cur["at"] + (CN.DEC - cur["t0"]), "song_s": now - self._song[1], "src": "live", "rid": 0,
-                "boss": rows[i]["combat"] == "boss"}
+                "boss": rows[i]["combat"] == "boss",
+                **({"held_s": None if self._held0 is None else float(now) - self._held0} if CN.FT.ON else {}),
+                **({"met": [t - float(now) for t in self._met]} if CN.CL.ON else {})}
 
     def _decide(self, now, position, stems_only=False):
         import torch
@@ -954,9 +938,6 @@ class NetDirector:
             if not [k for k in keys if k != m["key"]] and self._leave is not None:   # nothing else left to change to
                 print("♪ Conductor net: no other song left after downvotes - it plays on", flush=True)
                 self._leave = None
-        if m["hub"] and getattr(self, "_leave", None) is None:   # in the hub only its songs are drawn, also when none is
-            calm = [k for k in keys if self._calm_song(self._track(k))]     # calm enough and the calmest one stands in
-            keys = [k for k in keys if k == m["key"] or k in calm] if calm else keys
         if m["key"] not in self._recent[-1:]:                  # 2026-12-12 user: it went back to a song 2 songs later -
             self._starts = [x for x in getattr(self, "_starts", []) if now - x[0] < 3600] + [(now, m["key"])]
             self._recent = [k for k in self._recent if k != m["key"]] + [m["key"]]   # never one of the last 10
@@ -1030,8 +1011,10 @@ class NetDirector:
         dev = past.device
         A = len(cands)
         with torch.no_grad():
-            P = G.render_batch([c[1] for c in cands], 30.5, chunk=8)   # 8 at a time: the same numbers, a quarter of the card's memory (32 until 2026-12-23)
+            P = G.render_batch([c[1] for c in cands], 30.5, chunk=32)
             H = G.features_batch(P, TMAX)
+            ear_ = getattr(net, "ear_", None)              # 2026-12-25: a net that hears its joins (nn/net_ear.py)
+            zh = None if ear_ is None else CN.NH.hear(ear_, P, cands)
             del P
             H[..., :5] = H[..., :5] * cal[:, 0] + cal[:, 1]
             live = torch.arange(TMAX, device=dev) < m["T"]
@@ -1059,7 +1042,7 @@ class NetDirector:
                 fa = self._air.strip(now, TMAX, TICK, CN.DEC) if self._air is not None else np.zeros((TMAX, nair), np.float32)
                 x = torch.cat([x, torch.from_numpy(np.ascontiguousarray(fa[:, :nair])).to(dev)[None].expand(A, -1, -1)], -1)
             mk = live[None].expand(A, -1)
-            e = torch.tensor(CN.e_rows(m, cands, net.ne_)).to(dev)
+            e = CN.with_ear(torch.tensor(CN.e_rows(m, cands, net.ne_)).to(dev), zh, net.ne_)
             if net.has_stems:
                 sc, ml, sg = net(((x - mu) / sd) * mk[..., None] * past, mk, e, stems=True)
             else:

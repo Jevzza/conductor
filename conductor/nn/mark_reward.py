@@ -177,6 +177,8 @@ def kinds_of(c, row, dec: float) -> list:
 # guess_check.json (marks changed since) means no guesses at all.
 GUESS_CHECK = os.environ.get("CONDUCTOR_FB_GUESS_CHECK", "0") == "1"
 ROUGH_ON = os.environ.get("CONDUCTOR_MARKS_ROUGH", "0") == "1" or GUESS_CHECK
+if os.environ.get("CONDUCTOR_KNOWN", "0") == "1":            # 2026-12-27 (nn/known.py): the guesses were made knowing what came after
+    ROUGH_ON = False
 W_ROUGH = float(os.environ.get("CONDUCTOR_W_ROUGH", "0.3"))       # times the user's own mark weights
 ROUGH_USE = tuple(os.environ.get("CONDUCTOR_ROUGH_KINDS", "build,nothing").split(","))
 

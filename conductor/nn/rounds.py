@@ -14,8 +14,8 @@ One round k:
               without "improved" stop the pass (stop on plateau); 5 rounds at most.
 One change per round: round 1 runs the plan's switches (pass 20's + phases B and C); a later round differs from the one
 before only by the one change queued with `change` (or not at all).
-Promotion (`report`): the best round's net against the installed net: the scoreboard's rule (better on fit with
-intervals apart, silence within its goal line, clearly worse on nothing), G1-G9 no worse on the live-path renders, and the paired gate as
+Promotion (`report`): the best round's net against the installed net: the scoreboard's rule (clearly better on fit or
+on moments answered once, by the paired test, silence within its goal line, clearly worse on nothing), G1-G9 no worse on the live-path renders, and the paired gate as
 a guard (it blocks only when it says the old net is better). G10 is the user's ear. Nothing is installed.
 
     python -m conductor.nn.rounds plan <pass> --parent NET [--seed-base 2200]      (switches = the CONDUCTOR_* of the call)
@@ -39,6 +39,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+from .. import pathmap
 
 HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ROOT = os.path.join(HERE, "cache", "nn", "rounds")
@@ -80,11 +82,12 @@ def write_json(path: str, obj) -> None:
 
 
 def load_state(pass_: str) -> dict:
-    return json.load(open(os.path.join(pdir(pass_), "state.json"), encoding="utf-8"))
+    """The pass, its nets' paths as they are called on this computer (stored as the computer that planned it spells them)."""
+    return pathmap.each_path(json.load(open(os.path.join(pdir(pass_), "state.json"), encoding="utf-8")), pathmap.local)
 
 
 def save_state(st: dict) -> None:
-    write_json(os.path.join(pdir(st["pass"]), "state.json"), st)
+    write_json(os.path.join(pdir(st["pass"]), "state.json"), pathmap.each_path(st, pathmap.orig))
 
 
 def log(st: dict, k, phase: str, event: str, **kv) -> None:
@@ -97,10 +100,11 @@ def log(st: dict, k, phase: str, event: str, **kv) -> None:
 
 def game_running() -> bool:
     try:
-        if os.name == "nt":
-            out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=30).stdout
-        else:
-            out = subprocess.run(["pgrep", "-fil", "darktide"], capture_output=True, text=True, timeout=30).stdout
+        if os.name != "nt":
+            # 2026-12-22: only the game itself, a Wine process whose command line STARTS with a Windows path (app._game_running);
+            # "darktide" anywhere also met our own folders, recordings and Steam's wrappers
+            return subprocess.run(["pgrep", "-f", "-i", r"^[A-Za-z]:[\].*[\]Darktide[.]exe"], capture_output=True, timeout=30).returncode == 0
+        out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=30).stdout
     except Exception:
         return False
     return "darktide" in out.lower()
@@ -109,7 +113,7 @@ def game_running() -> bool:
 def clean_env(extra: dict | None = None) -> dict:
     """The shell's environment without any CONDUCTOR_* switch, plus `extra`: a child never inherits a stray switch."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(P)}
-    env.update({k: str(v) for k, v in (extra or {}).items()})
+    env.update({k: pathmap.env(str(v)) for k, v in (extra or {}).items()})
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
@@ -133,13 +137,18 @@ class GameStarted(Exception):
     pass
 
 
+def low() -> dict:
+    """Linux: a job's processes give way to everything else (Popen options; what they start inherits it). Windows: nothing here."""
+    return {} if os.name == "nt" else {"preexec_fn": lambda: os.nice(max(0, 10 - os.nice(0)))}
+
+
 def call(cmd: list, env: dict, logfile: str, watch_s: float = 20.0) -> int:
     """Run one phase's process; every watch_s the game is looked for: if it runs, the process tree is killed (GameStarted)."""
     os.makedirs(os.path.dirname(logfile), exist_ok=True)
     with open(logfile, "a", encoding="utf-8") as fh:
         fh.write(f"\n=== {datetime.datetime.now().isoformat(timespec='seconds')} {' '.join(cmd)}\n")
         fh.flush()
-        pr = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        pr = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT, **low())
         while True:
             try:
                 return pr.wait(timeout=watch_s)
@@ -150,8 +159,11 @@ def call(cmd: list, env: dict, logfile: str, watch_s: float = 20.0) -> int:
                     raise GameStarted(" ".join(cmd[:4]))
 
 
+CARD_MB = 1200                                                # the most a player side by side with others may hold on the card (rollout._cap_card)
+
+
 def replay_workers(jobs: int = 99) -> int:
-    """How many missions are played side by side (2026-12-21; was 2). Each is one processor thread, ~1.2 GB of graphics
+    """How many missions are played side by side (2026-12-21; was 2). Each is one processor thread, ~1.6 GB of graphics
     memory and up to 4 GB of memory (measured: 3.4 GB in one mission); half the threads and 2.5 GB of the card
     stay free. Never fewer than the two it was, where the card has room for them."""
     from .gpu import free_mb
@@ -161,17 +173,19 @@ def replay_workers(jobs: int = 99) -> int:
     except Exception:
         ram = 2
     mb = free_mb() or 0
-    return max(2 if mb >= 9000 and jobs > 1 else 1, min(6, jobs, (os.cpu_count() or 4) // 2, (mb - 2500) // 1200, ram))
+    return max(2 if mb >= 9000 and jobs > 1 else 1, min(6, jobs, (os.cpu_count() or 4) // 2, (mb - 2500) // (CARD_MB + 400), ram))
 
 
 def call_many(cmds: list, env: dict, logs: list, watch_s: float = 10.0) -> list:
     """call(), several at once: their exit codes. The game starting ends them all; one failing leaves the others to finish."""
     env = dict(env, **({k: env.get(k, "2") for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")} if len(cmds) > 2 else {}))
+    if len(cmds) > 1:
+        env.setdefault("REPLAYS_CARD_MB", str(CARD_MB + 600))  # 2026-12-22: six uncapped ones ran a 12 GB card out of memory; 12-23: 1200 stopped one worker, 1800 did not
     procs = []
     try:
         for cmd, lf in zip(cmds, logs):
             fh = open(lf, "a", encoding="utf-8")
-            procs.append((subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT), fh))
+            procs.append((subprocess.Popen(cmd, cwd=HERE, env=env, stdout=fh, stderr=subprocess.STDOUT, **low()), fh))
         while any(p.poll() is None for p, _ in procs):
             time.sleep(watch_s)
             if game_running():
@@ -189,7 +203,7 @@ def call_many(cmds: list, env: dict, logs: list, watch_s: float = 10.0) -> list:
 # silence that meets its goal line (docs/goals.md G7b: 2 % / 0.5 %) in both nets is no difference between them: 0.0 % against
 # 0.2 % made pass 24's round "worse" (2026-12-21 review), and nothing can ever be better than 0
 MET = {"silence": 0.02, "silence_bad": 0.02, "silence_crowd": 0.005}
-PARENT_ON = ("fit", "fidget")                                 # a round clearly worse on these (paired test) is no parent
+PARENT_ON = ("fit", "fidget")                                 # a round worse on these ("paired": the 95 % interval of the difference) is no parent
 
 
 def _met(r: dict) -> bool:
@@ -199,11 +213,13 @@ def _met(r: dict) -> bool:
 
 def verdict(rows: list) -> dict:
     """One round's scoreboard against the best so far (scoreboard.pair_rows, a = best so far, b = this round): a measure
-    is better / worse only when the two 95 % intervals do not overlap (silence: and not both within its goal line).
-    "not a parent": the paired test says it is worse on fit or needless moves, so the next round starts from the best net."""
+    is better / worse when the paired test says so (scoreboard.perm_test: whole renders or missions swapped, p < 0.01, the
+    same both ways; until 2026-12-22 the two 95 % intervals had to lie apart; silence: and
+    not both within its goal line). "not a parent": the 95 % interval of the difference says it is worse on fit or needless moves, so the next round starts from the best net."""
     rows = [r for r in rows if not _met(r) and r["measure"] != "hits"]   # (hits a minute is shown only: none at all is not better)
-    better = [r["measure"] for r in rows if r.get("separate_dir") == "b better"]
-    worse = [r["measure"] for r in rows if r.get("separate_dir") == "a better"]
+    way = lambda r: r["clear"] if "clear" in r else r.get("separate_dir")                 # (a compare file from before has no paired test)
+    better = [r["measure"] for r in rows if way(r) == "b better"]
+    worse = [r["measure"] for r in rows if way(r) == "a better"]
     v = "improved" if better and not worse else "worse" if worse and not better else "mixed" if better else "flat"
     return {"verdict": v, "better on": better, "worse on": worse,
             "not a parent": [r["measure"] for r in rows if r["measure"] in PARENT_ON and r.get("paired") == "a better"]}
@@ -282,8 +298,8 @@ def goals_no_worse(live_ticks: dict, cand_ticks: dict) -> list:
 
 
 def promotion(score_pr: dict, gate: dict, goals_worse: list) -> dict:
-    """The plan's promotion rule on top of the scoreboard's own (scoreboard.promotion: better on fit with intervals
-    apart, silence within its goal line, clearly worse on nothing); the gate only guards; G1-G9 no worse than the live net."""
+    """The plan's promotion rule on top of the scoreboard's own (scoreboard.promotion: clearly better on fit or on once by
+    the paired test, silence within its goal line, clearly worse on nothing); the gate only guards; G1-G9 no worse than the live net."""
     why = []
     if not score_pr.get("passes"):
         why.append(f"scoreboard: better on {score_pr.get('better on') or 'nothing'}, clearly worse on "
@@ -468,7 +484,7 @@ def phase_sidecar(st: dict, k: int, rnd: dict) -> None:
 
 def board_of(model: str) -> str:
     from . import scoreboard as SB
-    return SB.board_path(model)
+    return SB.board_for(model)                                # (today's code and held-out set: another code or set is another board)
 
 
 def _board_current(p: str) -> bool:
@@ -476,16 +492,21 @@ def _board_current(p: str) -> bool:
     from . import scoreboard as SB
     try:
         b = json.load(open(p, encoding="utf-8"))
-        return b.get("g4 rule", 1) == SB.G4_RULE and b.get("epoch", 1) == SB.RENDER_EPOCH    # (another epoch: played again)
+        return (b.get("g4 rule", 1) == SB.G4_RULE and b.get("epoch", 1) == SB.RENDER_EPOCH    # (another epoch: played again)
+                and b.get("set") == SB.DEFAULT_SET and b.get("g2 rule", 1) == SB.G2_RULE and not b.get("quick"))
     except (OSError, ValueError):
         return False
 
 
 def scoreboard(st: dict, model: str, logfile: str) -> None:
+    """The model's board by today's code on the default held-out set (scoreboard.DEFAULT_SET). What is there stays: a parent
+    is played once for as long as the code that shapes a render is the same, however many rounds compare with it."""
     if _board_current(board_of(model)):
         return
-    n = replay_workers(9)
-    if n > 1:                                                  # the nine test missions side by side; `run` below then only counts
+    from . import scoreboard as SB
+    ms_, sd_ = SB.parse_set(SB.DEFAULT_SET)
+    n = replay_workers(len(ms_) * len(sd_))
+    if n > 1:                                                  # the test missions side by side; `run` below then only counts
         cmds = [[sys.executable, "-u", "-m", "conductor.nn.scoreboard", "render", model, "--only", "held", "--part", f"{i}/{n}"]
                 for i in range(n)]
         codes = call_many(cmds, clean_env(), [f"{os.path.splitext(logfile)[0]}_p{i}.log" for i in range(n)])
@@ -503,9 +524,9 @@ def scoreboard(st: dict, model: str, logfile: str) -> None:
 def compare_rows(a: str, b: str, logfile: str) -> dict:
     from . import scoreboard as SB
     ta, tb = SB.tag_of(a), SB.tag_of(b)
-    p = os.path.join(SB.root(), f"compare_{ta}_vs_{tb}{SB.SFX}.json")
-    if not os.path.exists(p) or os.path.getmtime(p) < max(os.path.getmtime(board_of(x)) for x in (a, b)):   # (a board counted again)
-        rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "compare", a, b], clean_env(), logfile)
+    p = SB.compare_path(ta, tb, SB.DEFAULT_SET, SB.code_hash())
+    if not os.path.exists(p) or json.load(open(p, encoding="utf-8")).get("rule") != SB.COMPARE_RULE or os.path.getmtime(p) < max(os.path.getmtime(board_of(x)) for x in (a, b)):   # (a board counted again)
+        rc = call([sys.executable, "-u", "-m", "conductor.nn.scoreboard", "compare", a, b, "--set", SB.DEFAULT_SET], clean_env(), logfile)
         if rc == EXIT_GAME:
             raise GameStarted("compare")
         if rc or not os.path.exists(p):
@@ -521,10 +542,17 @@ def phase_scoreboard(st: dict, k: int, rnd: dict) -> None:
 
 
 def phase_decide(st: dict, k: int, rnd: dict) -> None:
-    ref = st["parent0"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"]
-    cmp = compare_rows(ref["path"], rnd["net"]["path"], os.path.join(rdir(st["pass"], k), "scoreboard.log"))
+    ref, lf = st["parent0"] if not st.get("best") else st["rounds"][st["best"] - 1]["net"], os.path.join(rdir(st["pass"], k), "scoreboard.log")
+    old = [os.path.basename(x["path"]) for x in (ref, rnd["net"]) if not _board_current(board_of(x["path"]))]
+    if old:                                                   # the code that shapes a render changed since: a verdict only on the same code
+        log(st, k, "decide", "NOTE", why=f"no board by today's code: {', '.join(old)}; played again")
+        for x in (ref, rnd["net"]):
+            scoreboard(st, x["path"], lf)
+    cmp = compare_rows(ref["path"], rnd["net"]["path"], lf)
+    if not (cmp.get("on") or {}).get("same code"):
+        raise RuntimeError("scoreboard compare: the two nets were played by different code")
     v = verdict(cmp["pairs"])
-    rnd["verdict"] = dict(v, against=os.path.basename(ref["path"]))
+    rnd["verdict"] = dict(v, against=os.path.basename(ref["path"]), on={n: cmp["on"][n] for n in ("missions", "seeds", "codes")})
     after_round(st, k, v["verdict"], rnd["net"], bool(v["not a parent"]))
     log(st, k, "decide", "ROUND", verdict=v["verdict"], better=",".join(v["better on"]) or "-",
         worse=",".join(v["worse on"]) or "-", best=f"r{st['best']}" if st.get("best") else "parent", flat_run=st["flat_run"],
@@ -721,7 +749,7 @@ def preflight(pass_: str) -> int:
         gc_ = PF_.guess_problem()
         chk("the marker's guesses are measured on today's marks (guess_check.json)", gc_ is None, gc_ or "")
     probe = ("from conductor.nn import mark_reward as MR, conductor_net as CN, state_in as SI; import sys; "
-             "sys.exit(0 if (MR.ON and MR.ROUGH_ON and MR.COMEBACK and CN.ROUNDS and SI.ON and not SI.BAD) else 1)")
+             "sys.exit(0 if (MR.ON and (MR.ROUGH_ON or __import__('os').environ.get('CONDUCTOR_KNOWN') == '1') and MR.COMEBACK and CN.ROUNDS and SI.ON and not SI.BAD) else 1)")
     rc = subprocess.run([sys.executable, "-c", probe], cwd=HERE, env=clean_env(dict(flags, CONDUCTOR_ROUNDS="1")),
                         capture_output=True, text=True)
     chk("module switches read as on (marks, guesses, come-back, rounds, state inputs)", rc.returncode == 0, rc.stderr.strip()[-200:])
@@ -736,7 +764,7 @@ def preflight(pass_: str) -> int:
         and sha1(p0) == st["parent0"]["sha1"], os.path.basename(p0))
     seed = st["seed_base"] + k
     chk("song seed new for this pass and not 20", seed != 20 and all(r["song_seed"] != seed for r in st["rounds"][:-1]), str(seed))
-    from .scoreboard import HELD
+    from .scoreboard import HELD12 as HELD
     man = json.load(open(os.path.join(pdir(pass_), "missions.json"), encoding="utf-8"))
     leak = [h for h in HELD if any(r["recording"].startswith(h[0]) and r["role"] == "train" for r in man["missions"])]
     chk("the scoreboard's held-out missions never train", not leak, str(leak) if leak else "")
@@ -768,7 +796,7 @@ def status(pass_: str) -> int:
 
 
 def report(pass_: str) -> int:
-    from . import goal_check as GC
+    from . import goal_check as GC, scoreboard as SB
     st = load_state(pass_)
     d = pdir(pass_)
     lines = []
@@ -782,8 +810,8 @@ def report(pass_: str) -> int:
     lf = os.path.join(d, "report.log")
     scoreboard(st, live, lf)
     scoreboard(st, cand, lf)
-    tk_c = GC.ticks(json.load(open(board_of(cand), encoding="utf-8")))
-    tk_l = GC.ticks(json.load(open(board_of(live), encoding="utf-8")))
+    tk_c = SB.ticks(json.load(open(board_of(cand), encoding="utf-8")))
+    tk_l = SB.ticks(json.load(open(board_of(live), encoding="utf-8")))
     lines.append("Goals tick list (live-path renders of the held-out missions; G10 = the user's ear, never assumed)")
     lines.append(GC.show(tk_c))
     lines.append("")

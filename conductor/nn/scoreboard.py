@@ -1,27 +1,32 @@
 """The scoreboard: tests that can see progress (2026-12-19 training fix, phase A; docs/ARCHITECTURE.md).
 
 One net is played through the real live path (net_director.snippet: the live director and the real player, no sound card)
-on missions it never trained on, three times with three seeds of the director's dice, and scored with continuous
+on missions it never trained on, with set seeds of the director's dice, and scored with continuous
 measures that each carry a 95 % interval. No tick count, no gate number: the tick list (nn/goal_check.ticks) is read off
-these measures, and two nets are compared measure by measure with "do the intervals separate?".
+these measures, and two nets are compared measure by measure with a paired test on the missions and seeds both played.
 
   python -m conductor.nn.scoreboard missions                      the held-out missions, the spares, the marked ones
-  python -m conductor.nn.scoreboard render <model.pt> [--seeds 0,1,2] [--only held|marked] [--minutes N] [--redo] [--quick]
-  python -m conductor.nn.scoreboard score <model.pt | tag> [--cpu]
-  python -m conductor.nn.scoreboard compare <a.pt | tag> <b.pt | tag> [...] [--cpu]      a = the old net, b = the new one
+  python -m conductor.nn.scoreboard render <model.pt> [--set 12x1] [--seeds 0,1,2] [--only held|marked] [--minutes N] [--redo] [--quick]
+  python -m conductor.nn.scoreboard score <model.pt | tag> [--set 12x1] [--cpu]
+  python -m conductor.nn.scoreboard compare <a.pt | tag> <b.pt | tag> [...] [--set 12x1] [--cpu]      a = the old net, b = the new one
   python -m conductor.nn.scoreboard run <model.pt> [...]          render + score
 
+  --set     missions x seeds of the held-out set: 12x1 (the default), 12x2, 3x3 (the only one until 2026-12-22); the
+            default for every command, and for rounds, can be set with SCOREBOARD_SET (no CONDUCTOR_ in front: not a net's switch)
   --quick   the first held-out mission, seed 0, 2 minutes: a smoke test. Its board says "quick": true and is never compared.
   --cpu     the intervals on the CPU (the default is the GPU; with the game running a GPU job is refused, exit 75)
 
 Where things go: CONDUCTOR_SCOREBOARD_DIR, else cache/nn/scoreboard:
-  <net tag>/<recording>_m<k>_s<seed>.json    one render (the timeline, the cues, the layers)
-  <net tag>/board.json, blocks.npz           the measures with their intervals; the per-minute blocks compare() resamples
-  compare_<a>_vs_<b>.json
+  <net tag>/c_<code>/<recording>_m<k>_s<seed>.json    one render (the timeline, the cues, the layers); <code> = code_hash(),
+                                             the code that shapes a render. Another code = another folder: played again,
+                                             the older renders and boards stay. Straight in <net tag>/: from before 2026-12-22,
+                                             code not known, taken as different from every other
+  <net tag>/c_<code>/board_g4r3g2_<set>.json, blocks_*.npz   the measures with their intervals; the blocks compare() reads
+  compare_<a>_vs_<b>_*.json
 The net tag is <model file name>_<first 8 of its md5>: models/conductor_net.pt changes content under one name.
 
 What is rendered
-  held-out missions   HELD, three missions from cache/nn/holdout.json "hold" that no pass trained on and the user never
+  held-out missions   HELD12 (or its first three, HELD), from cache/nn/holdout.json "hold", that no pass trained on and the user never
                       marked. They feed every measure but the marks. Rendered from the mission's start to victory.
   marked missions     every mission with a marks file, to 10 s past its last mark. They feed only the two marks measures.
 A render is one process per net: the net's switches (models/<net>.env.json) are set before anything of the net is loaded,
@@ -32,13 +37,18 @@ The measures (per 60 s block of every render; see measures())
   silence_bad     all music out outside a real lull;   silence_crowd: with a crowd or boss;   silence: all of it
   fidget          audible moves a minute with nothing to justify them;   fidget_strict: with no moment before them
   whole           something turned down between moments
-  once            major / medium moments answered by the next bar, exactly once;   answered: at all
+  once            major / medium moments answered by the next bar (the one after it when that is < 0.5 s away), exactly
+                  once: a second switch the crowd asks for is not a second answer;   answered: at all
   marks           held-out marks answered (the 2026-12-19 rule) minus the same moves shifted in time;   marks_seen
   plain           switches that are a plain quick fade / cut;   onbeat: switches within 30 ms of phase
   boss            drums, bass and melody all up while a boss is alive
+Information only (stays(); no interval, no tick, no verdict): the longest time and the share of time inside one 32 s stretch of a song, and how many of the
+net's own build-ups / bridges are left again within 9 s.
 Intervals: a block bootstrap, the 60 s blocks resampled inside each mission and the seeds resampled, 4000 times, as one
-batched torch job. compare() resamples two nets on the same blocks and gives, per measure, "separate" (the two 95 %
-intervals do not overlap: the promotion wording) and "paired" (the interval of the difference excludes 0).
+batched torch job; from MISSIONS_MIN held-out missions on, whole missions are resampled instead. compare() takes the missions
+and seeds both nets have and gives, per measure, "clear" (2026-12-22, the verdict's and the promotion's word: perm_test,
+p < CLEAR_P, the same both ways), "paired" (the 95 % interval of the difference excludes 0) and "separate" (the two 95 %
+intervals do not overlap: the promotion wording until 2026-12-22).
 
 Nothing here runs in the game and nothing here trains. The module imports nothing of the net at import time, so the
 net's switches can be set first.
@@ -47,6 +57,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -61,12 +72,33 @@ VERSION = 1
 # (the director's files change with every package of the fix, flags off, without changing what it plays).
 # 2 (2026-12-21): a song's hits are loaded when it starts (before: 15-30 s of the replay later), so hits are counted fairly
 RENDER_EPOCH = 3        # 3 (2026-12-21): renders log what is heard during a blend; fit reads it there
-SFX = "_g4r3"                          # boards, blocks and compares by that rule have their own files: an older one is never
+G2_RULE = 2                            # 2 (2026-12-22 user): a moment too close to its bar line may be answered on the next one; a second
+#                                        switch the crowd asks for is no second answer; leaving a stuck song is due. Boards
+#                                        counted before are counted again from their renders (recount()), under a new name
+SFX = "_g4r3g2"                        # boards, blocks and compares by that rule have their own files: an older one is never
 #                                        overwritten, nor compared with a new one
 G4_RULE = 4                            # 2026-12-21: jumps that stay at the same intensity no longer count in "plain". Boards
 #                                        written before say nothing here: rounds.scoreboard counts them again (same renders)
 HELD = (("darktide_2026-12-18_224345", 0), ("darktide_2026-12-16_202902", 0), ("darktide_2026-12-12_210930", 3))
+# 2026-12-22 (audit): three missions x three seeds see a change of +12-13 points in "once"; the net's effect also differs from
+# mission to mission, which seeds cannot average out. The nine spares, checked that day: 12+ minutes, enemy telemetry, no
+# marks, "held" in every rounds/*/missions.json and unseen in every pass report from pass 14 on (12-11_tonight, whose copy
+# is 12-12_184526, was unseen in pass 13 too, where today's nets start; the nets of pass 10 and 11 may have trained on it).
+# Pinned by name: a new recording never gets in by itself.
+HELD12 = HELD + (("darktide_2026-12-11_tonight", 0), ("darktide_2026-12-12_210930", 1), ("darktide_2026-12-13_192018", 0),
+                 ("darktide_2026-12-13_192018", 1), ("darktide_2026-12-14_214214", 1), ("darktide_2026-12-14_214214", 4),
+                 ("darktide_2026-12-14_214214", 5), ("darktide_2026-12-14_214214", 6), ("darktide_2026-12-18_224345", 3))
 SEEDS = (0, 1, 2)
+# missions x seeds. 12x1 = 276 minutes a net against 238 for 3x3 (+16 %). Standard error of a difference between two nets,
+# from five boards (3x3 / 12x1 / 12x2): once 0.028 / 0.024 / 0.017, answered 0.049 / 0.032 / 0.027, fit 0.014 / 0.012 /
+# 0.008, fidget 0.32 / 0.17 / 0.16. Seen 8 times in 10 by perm_test (simulated from these): once + 11 / 10 / 8 points, fit
+# + 5.5 / 4.5 / 3.5. 12x2 sees more still, for 2.3 times the playing (about 5 minutes more a net).
+DEFAULT_SET = os.environ.get("SCOREBOARD_SET") or "12x1"
+MISSIONS_MIN = 10                     # from this many held-out missions on, whole missions are the unit (2 ** 10 flips: p down to 0.002)
+CLEAR_P = 0.01                        # a measure is clearly better / worse below this (two-sided; ~15 measures are looked at)
+PERM_MAX = 20000                      # more ways to swap than this: that many are drawn
+COMPARE_RULE = 2                      # 2 (2026-12-22): perm_test. A compare file by another rule is made again (rounds.compare_rows)
+LEFT_S = 9.0                          # stays(): a build-up / bridge left again this soon
 QUICK_MIN = 2.0
 BLOCK_S = 60.0
 BOOT = 4000
@@ -75,7 +107,15 @@ MIN_VRAM_MB = 1500
 MIN_FOE = 50                          # foe_20 readings a mission needs to count as "has enemy telemetry"
 MARK_PAD_S = 10.0                     # a marked mission is rendered to this long after its last mark
 KEEP_ENV = ("CONDUCTOR_SCOREBOARD_DIR", "CONDUCTOR_CHECKS_1219")
-CODE_FILES = ("net_director.py", "players.py", "reflex.py", "states.py", "nn/conductor_net.py", "nn/gpu_routes.py", "nn/tiers.py")
+# the code that shapes a render (code_hash): the director, the player, the ways to blend, what they read of a song and of the
+# game, and the net with its inputs. Taken from what net_director imports, without what only trains, rates, shows or prepares
+# songs. In doubt a file is in: one too many costs a render of the parent (~5 minutes), one missing a false verdict.
+CODE_FILES = tuple("conductor/" + f + ".py" for f in (
+    "net_director players dry cue routes reflex states state_label director moments events profile strip policy sections song_roles "
+    "library train_libs playlists rolemap wrongparts analysis ml_apply tempo grid beatgrid joins joinmodel jumps loops hits hooks "
+    "accents stingers vocals nn/conductor_net nn/gpu_routes nn/gpu_render nn/tiers nn/state_in nn/decisions nn/event_feats "
+    "nn/feedback nn/fight nn/clash nn/net_ear nn/join_ear nn/foresee nn/heard nn/mission_end nn/airlock nn/loops nn/ahead nn/beatlock nn/stem_room nn/seam nn/wave "
+    "nn/selftrain nn/shadow nn/rollout nn/song_prep").split()) + ("profiles/darktide.json",)
 TL_COLS = ("t", "foe_20", "kills_5s", "top (melody) target", "drums+bass (layer) target", "boss", "drums target", "part", "part ahead")
 # what the measures read
 CROWD_N, CROWD_S = 8.0, 4.0           # a crowd: 8+ near on average over the last 4 s (feedback.flags "horde"), or a boss
@@ -90,14 +130,16 @@ DUE = 0.8                             # a song change from this share of the son
 BETTER = {"fit": "higher", "fit_literal": "higher", "silence": "lower", "silence_bad": "lower", "silence_crowd": "lower",
           "fidget": "lower", "fidget_strict": "lower", "whole": "lower", "once": "higher", "answered": "higher",
           "marks": "higher", "marks_seen": "higher", "plain": "lower", "boss": "higher", "onbeat": "higher",
-          "hits": "lower", "stacked": "lower"}
+          "hits": "lower", "stacked": "lower",
+          "fit_fight": "higher"}              # 2026-12-25: "fit" by what happens to the player (nn/fight.py); looked at, promotes nothing yet
 KEYS = tuple(BETTER)
 MARK_KEYS = ("marks", "marks_seen")
-# promotion (plan section 2 "Promotion", contract R14; changed 2026-12-21): the new net is better on PROMOTE_ON with
-# intervals that do not overlap, its silence outside a lull is within the goal line (or clearly better than the old net's),
-# and it is clearly worse on none of GUARDED. Until 2026-12-21 silence had to be clearly better too: impossible once the
+# promotion (plan section 2 "Promotion", contract R14; changed 2026-12-21 and 2026-12-22): the new net is clearly better
+# (perm_test, p < CLEAR_P) on one of PROMOTE_ON, its silence outside a lull is within the goal line (or better than the old
+# net's with intervals apart), and it is clearly worse, by the same test, on none of GUARDED. Until 2026-12-22 only fit
+# counted, with intervals that do not overlap. Until 2026-12-21 silence had to be clearly better too: impossible once the
 # net in the game is at 0.1 %. The gate guard (nn/gate_compare.guard) and the user's ear come after.
-PROMOTE_ON = ("fit",)
+PROMOTE_ON = ("fit", "once")
 SILENCE_LINE = {"silence_bad": 0.02, "silence_crowd": 0.005}      # docs/goals.md G7b (rounds.MET holds the same lines)
 GUARDED = ("fit", "silence_bad", "silence_crowd", "fidget", "whole", "once", "marks", "plain", "boss", "onbeat")
 
@@ -139,14 +181,42 @@ def _suffix(cap, quick: bool) -> str:
     return "_quick" if quick else "" if cap is None else f"_cap{float(cap):g}"
 
 
-def render_path(tag: str, stem: str, k: int, seed: int, cap=None, quick: bool = False) -> str:
-    return os.path.join(root(), tag, f"{stem}_m{int(k)}_s{int(seed)}{_suffix(cap, quick)}.json")
+def parse_set(label: str) -> tuple:
+    """"12x1" -> (the held-out missions, the seeds)."""
+    m, _, n = str(label).partition("x")
+    if m not in ("3", "12") or n not in ("1", "2", "3", "4", "5"):
+        raise RuntimeError(f"scoreboard: --set is 3 or 12 missions x 1 to 5 seeds (12x1, 12x2, 3x3), not {label!r}")
+    return (HELD if m == "3" else HELD12), tuple(range(int(n)))
 
 
-def board_file(tag: str, cap=None, quick: bool = False) -> str:
+def _set_sfx(label) -> str:
+    return "" if label in (None, "3x3") else f"_{label}"                 # (3x3 keeps the names it had when it was the only one)
+
+
+def home(tag: str, code=None) -> str:
+    """The folder of a net's renders by one code; None = the ones from before the code was kept (straight in <tag>/)."""
+    return os.path.join(root(), tag, f"c_{code}") if code else os.path.join(root(), tag)
+
+
+def homes(tag: str) -> list:
+    """[code or None] of every folder of a net that holds renders: today's code first, then the newest."""
+    d, out = os.path.join(root(), tag), []
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f.startswith("c_") and os.path.isdir(os.path.join(d, f)):
+            out.append(f[2:])
+    now = code_hash() if out else None
+    out.sort(key=lambda c: (c == now, os.path.getmtime(home(tag, c))), reverse=True)
+    return out + [None]
+
+
+def render_path(tag: str, stem: str, k: int, seed: int, cap=None, quick: bool = False, code=None) -> str:
+    return os.path.join(home(tag, code), f"{stem}_m{int(k)}_s{int(seed)}{_suffix(cap, quick)}.json")
+
+
+def board_file(tag: str, cap=None, quick: bool = False, code=None, label=None) -> str:
     """Where score() writes a net's board. A capped (--minutes) board has its own file. A quick board is written as
     board.json only while no full board is there (a round's smoke test reads board_path()); else as board_quick.json."""
-    d = os.path.join(root(), tag)
+    d = home(tag, code)
     if quick:
         p = os.path.join(d, f"board{SFX}.json")
         try:
@@ -154,12 +224,24 @@ def board_file(tag: str, cap=None, quick: bool = False) -> str:
         except (OSError, ValueError):
             full = False
         return os.path.join(d, "board_quick.json") if full else p
-    return os.path.join(d, f"board{SFX}.json" if cap is None else f"board_cap{float(cap):g}.json")
+    return os.path.join(d, f"board{SFX}{_set_sfx(label)}.json" if cap is None else f"board_cap{float(cap):g}.json")
+
+
+def board_for(model: str, label=None) -> str:
+    """Where the board of a net (a model file or a tag) by TODAY's code and one held-out set is, made or not (rounds)."""
+    return board_file(_tag(model), code=code_hash(), label=label or DEFAULT_SET)
 
 
 def board_path(model: str) -> str:
-    """The board.json of a net (a model file or a tag)."""
-    return os.path.join(root(), _tag(model), f"board{SFX}.json")
+    """The board of a net (a model file or a tag) there is: today's code and set first, then the newest code, then the old
+    place (also when there is none at all)."""
+    tag = _tag(model)
+    for c in homes(tag):
+        for lb in (DEFAULT_SET, "12x1", "12x2", "3x3"):
+            p = board_file(tag, code=c, label=lb)
+            if os.path.exists(p):
+                return p
+    return board_file(tag)
 
 
 def clean_env() -> list:
@@ -177,19 +259,26 @@ def game_running() -> bool:
         if os.name == "nt":
             out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=30).stdout
         else:
-            out = subprocess.run(["pgrep", "-fil", "darktide"], capture_output=True, text=True, timeout=30).stdout
+            from .rounds import game_running as linux_game     # (2026-12-22: one rule, the game itself only)
+            return linux_game()
     except Exception as e:
         print(f"scoreboard: could not look for the game ({e}); taking it as not running", file=sys.stderr, flush=True)
         return False
     return "darktide" in out.lower()
 
 
-def code_hash() -> str:
+def code_hash(base: str = HERE, files=CODE_FILES) -> str:
+    """The code that shapes a render, as 12 letters. Empty lines, lines that are only a comment and the kind of line ending
+    do not count: they change no render, and the same tree on the other PC says the same. Never kept: the files may change."""
     import hashlib
     h = hashlib.sha1()
-    for f in CODE_FILES:
-        with open(os.path.join(HERE, "conductor", *f.split("/")), "rb") as fh:
-            h.update(fh.read())
+    for f in files:
+        try:
+            with open(os.path.join(base, *f.split("/")), "rb") as fh:
+                ls = [x.rstrip() for x in fh.read().split(b"\n")]
+        except FileNotFoundError:
+            ls = [b"(no such file)"]
+        h.update(f.encode() + b"\0" + b"\n".join(x for x in ls if x and not x.lstrip().startswith(b"#")) + b"\0")
     return h.hexdigest()[:12]
 
 
@@ -300,11 +389,11 @@ def eligible() -> list:
     return out
 
 
-def held_out() -> list:
-    """[(recording file name with .jsonl, mission, start, end)] of HELD, on the recording's clock (end = victory).
+def held_out(missions=HELD) -> list:
+    """[(recording file name with .jsonl, mission, start, end)] of HELD (or HELD12), on the recording's clock (end = victory).
     Stops when a pinned mission is no longer usable (re-checked at every run)."""
     out = []
-    for stem, k in HELD:
+    for stem, k in missions:
         why = why_not(stem + ".jsonl", k)
         if why is not None:
             raise RuntimeError(f"scoreboard: the pinned held-out mission {stem} m{k} is not usable: {why}")
@@ -517,10 +606,25 @@ def _one(ND, rec_file: str, k: int, a: float, b: float, seed: int, minutes, tmp:
     return r, rec, seeded, mins
 
 
-def render(model: str, seeds=SEEDS, only=None, minutes=None, redo: bool = False, quick: bool = False, part=None) -> dict:
-    """The live-path renders of one net -> <root>/<tag>/. One net per process (its switches are read at import).
+def split_parts(minutes: list, n: int) -> list:
+    """Shares renders out over n processes: for each render, which one plays it. Longest first, each to the one with the least
+    to do so far (2026-12-22: the twelve missions run from 13 to 30 minutes)."""
+    load, out = [0.0] * n, [0] * len(minutes)
+    for i in sorted(range(len(minutes)), key=lambda i: (-minutes[i], i)):
+        j = min(range(n), key=lambda q: (load[q], q))
+        out[i], load[j] = j, load[j] + minutes[i]
+    return out
+
+
+def render(model: str, seeds=None, only=None, minutes=None, redo: bool = False, quick: bool = False, part=None, label=None) -> dict:
+    """The live-path renders of one net -> <root>/<tag>/c_<code>/. One net per process (its switches are read at import).
     Raises GameStarted when Darktide runs (before a render, or within 20 s of it starting during one).
-    part = (i, n): only every n-th render from the i-th on, so n processes share the work (rounds.scoreboard)."""
+    label = the held-out set (DEFAULT_SET), seeds = other seeds than the set's.
+    part = (i, n): only this process's share of the renders (split_parts), so n processes share the work (rounds.scoreboard)."""
+    missions, seeds_ = parse_set(label or DEFAULT_SET)
+    seeds = seeds_ if seeds is None else seeds
+    from .rollout import _cap_card
+    _cap_card()                                               # (several side by side: rounds.call_many)
     import shutil
     import tempfile
     clean_env()
@@ -538,7 +642,7 @@ def render(model: str, seeds=SEEDS, only=None, minutes=None, redo: bool = False,
     if quick:
         seeds, minutes, todo = (0,), QUICK_MIN, [("held",) + held_out()[0]]
     else:
-        todo = [("held",) + x for x in held_out()] if only in (None, "held") else []
+        todo = [("held",) + x for x in held_out(missions)] if only in (None, "held") else []
         todo += [("marked",) + x for x in marked()] if only in (None, "marked") else []
     import torch
     ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -547,16 +651,18 @@ def render(model: str, seeds=SEEDS, only=None, minutes=None, redo: bool = False,
     from .. import net_director as ND
     code, cap = code_hash(), (None if quick else minutes)
     tmp = tempfile.mkdtemp(prefix="scoreboard_")
-    out = {"tag": tag, "model": os.path.basename(path), "dir": os.path.join(root(), tag), "rendered": [], "kept": [], "secs": 0.0}
+    out = {"tag": tag, "model": os.path.basename(path), "dir": home(tag, code), "code": code, "rendered": [], "kept": [], "secs": 0.0}
     try:
         with gpu.job("scoreboard " + tag, need_mb=2000):
             nth = -1
-            for kind, rec_file, k, a, b in sorted(todo, key=lambda x: x[3] - x[4]) if part else todo:   # (shared out: longest first)
+            todo = sorted(todo, key=lambda x: x[3] - x[4]) if part else todo                          # (shared out: longest first)
+            whose = split_parts([(b - a) / 60.0 for _, _, _, a, b in todo for _ in seeds], part[1]) if part else None
+            for kind, rec_file, k, a, b in todo:
                 for seed in seeds:
                     nth += 1
-                    if part and nth % part[1] != part[0]:
+                    if part and whose[nth] != part[0]:
                         continue
-                    dst = render_path(tag, rec_file[:-6], k, seed, cap, quick)
+                    dst = render_path(tag, rec_file[:-6], k, seed, cap, quick, code)
                     if os.path.exists(dst) and not redo:
                         try:
                             if json.load(open(dst, encoding="utf-8")).get("epoch") == RENDER_EPOCH:
@@ -572,7 +678,7 @@ def render(model: str, seeds=SEEDS, only=None, minutes=None, redo: bool = False,
                     if not body["timeline"]:
                         raise RuntimeError(f"scoreboard: {rec_file} m{k} seed {seed} gave no timeline")
                     rep = {"v": VERSION, "epoch": RENDER_EPOCH, "net": tag, "model": os.path.basename(path), "model_md5": md5,
-                           "env": {x: y for x, y in env.items() if x != "CONDUCTOR_MODEL"}, "code": code, "set": kind,
+                           "env": {x: y for x, y in env.items() if x != "CONDUCTOR_MODEL"}, "code": code, "render code": code, "set": kind,
                            "recording": rec_file[:-6], "mission": int(k), "seed": int(seed), "seeded": seeded,
                            "hashseed": os.environ.get("PYTHONHASHSEED"), "span": [float(a), float(a + mins * 60.0)], "t0": 0.0,
                            "minutes": float(mins), "cap": cap, "quick": bool(quick), "mark_split": split,
@@ -581,6 +687,8 @@ def render(model: str, seeds=SEEDS, only=None, minutes=None, redo: bool = False,
                            **body, "secs": round(time.time() - t_w, 1)}
                     if rep["errors"] >= 3:                # the net failed and was restarted 3+ times: not the net's render
                         rep["invalid"] = True
+                    if code_hash() != code:               # (half by one code, half by another: worth nothing)
+                        raise RuntimeError("scoreboard: the code that shapes a render changed while it was played: run it again")
                     _dump(rep, dst)
                     out["rendered"].append(os.path.basename(dst))
                     out["secs"] += rep["secs"]
@@ -617,6 +725,45 @@ def _masks(c: dict) -> dict:
     low = np.minimum(mel, lay) if c["drums"] is None else np.minimum(np.minimum(mel, lay), c["drums"])
     return {"n": n, "dt": dt, "boss": boss, "part": part, "ahead": ahead, "silent": silent, "need_big": need_big, "lull": lull,
             "fit_of": fit_of, "low": low}
+
+
+def asked_for(a, q, t, part, need_big, lull, sw_t, not_fit) -> bool:
+    """Did the crowd ask for this switch (cue q, heard at a)? The music did not fit it - for most of the 2 s before, or the part
+    12 s on would not (not_fit), or not at the switch itself: the crowd may have changed a second ago - and the part the
+    switch lands on does (at the end of a blend that leads in; just before the next switch when that comes first)."""
+    if part is None:
+        return False
+    fit = lambda p, i: bool(p >= 4 if need_big[i] else 0 <= p < 3 if lull[i] else p >= 0)
+    at = lambda x: int(min(len(t) - 1, max(0, np.searchsorted(t, x))))
+    i = at(a)
+    was = int(part[max(0, i - 1)])
+    if not (not_fit(a) or (was >= 0 and not fit(was, i))):
+        return False
+    later = sw_t[sw_t > a + 1e-6]
+    land = float(a) + (float(q.get("dur") or 0.0) if q.get("lead") else 0.0) + 0.3
+    j = at(land) if not len(later) or land < later.min() else max(i, at(later.min()) - 1)
+    return fit(int(part[j]), j)
+
+
+_FIGHTS: dict = {}
+
+
+def _engaged(rep: dict, t):
+    """Is the player in a fight at each time t of a render (nn/fight.engaged on the recording's own kills and attack intensity);
+    None when the render does not say which recording it is."""
+    if not rep.get("recording") or not rep.get("span"):
+        return None
+    key = (rep["recording"], *rep["span"])
+    if key not in _FIGHTS:
+        from . import ear_gate as EG, fight as FT
+        p = os.path.join(HERE, "recordings", rep["recording"] + ".jsonl")
+        if not os.path.exists(p):
+            return None
+        ts, s, _ = EG.signals(p, float(rep["span"][0]) - 5.0, float(rep["span"][1]) + 5.0, 0.2)
+        from . import clash as CL
+        _FIGHTS[key] = ts - float(rep["span"][0]), CL.engaged_at(rep["recording"] + ".jsonl", ts) if CL.ON else FT.engaged(ts, s["kills_5s"], s["player_attack_intensity"])
+    ts, e = _FIGHTS[key]
+    return e[np.clip(np.searchsorted(ts, np.asarray(t) - float(rep.get("t0") or 0.0), side="right") - 1, 0, len(ts) - 1)]
 
 
 def _measure(rep: dict, moments, marks=None, tracks=None):
@@ -665,6 +812,14 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
     else:
         out["fit"] = out["fit_literal"] = (np.zeros(nb), np.zeros(nb))
         misfit = silent & ~quiet_ok
+    out["fit_fight"] = (np.zeros(nb), np.zeros(nb))
+    eng = _engaged(rep, t) if part is not None else None
+    if eng is not None:                                   # a boss, or a fight with enemies near: horde / peak; near and no fight yet:
+        from .fight import NEAR                            # build / skirmish; else anything calmer than a horde (as ear_gate.wanted)
+        near = foe >= NEAR
+        ok = np.where(boss | eng & near, part >= 4, np.where(near, (part == 2) | (part == 3), part < 4))
+        den = ((part >= 0) | silent) & judged
+        out["fit_fight"] = (tb(ok & ~silent & den), tb(den & ~(silent & quiet_ok)))
     sj = judged & ~nomusic
     out["silence"] = (tb(silent & sj), tb(sj))
     out["silence_bad"] = (tb(silent & ~lull & sj), tb(sj))
@@ -692,11 +847,11 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
             builds.append((a, a + float((q.get("dur") if q.get("lead") and q.get("dur") else q.get("fade")) or 0.0)))
     b0 = np.array([b[0] for b in builds], np.float64)
     lt = np.array([x[0] for x in listed], np.float64)
-    lo, hi = lt.copy(), np.array([bars.next(x[0]) + GC.BAR_TOL for x in listed], np.float64)
+    lo, hi = lt.copy(), np.array([bars.due(x[0]) + GC.BAR_TOL for x in listed], np.float64)
     drop = np.zeros(len(listed), bool)                    # a first horde after calm with a build: build, then drop
     for i, x in enumerate(listed):
         if x[1] in ("crowd", "horde") and x[2] == "major" and len(b0) and ((b0 >= x[0] - GC.BUILD_S) & (b0 <= x[0] + GC.BUILD_S)).any():
-            lo[i], hi[i], drop[i] = x[0] - GC.BUILD_S, max(hi[i], x[0] + GC.BUILD_S + GC.BAR_TOL), True
+            lo[i], hi[i], drop[i] = x[0] - GC.BUILD_S, max(bars.next(x[0]), x[0] + GC.BUILD_S) + GC.BAR_TOL, True
     has_moment = lambda a: bool(len(lt) and ((lo - 0.5 <= a) & (a <= lt + MOMENT_BACK_S)).any())
 
     def owner(a):
@@ -732,8 +887,9 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
     def mostly(cum, a):                                   # true for most of the MISFIT_S before a
         i1, i0 = int(np.searchsorted(t, a)), int(np.searchsorted(t, a - MISFIT_S))
         return i1 > i0 and (cum[i1] - cum[i0]) / (i1 - i0) > 0.5
-    due = lambda q: bool(q is not None and not q.get("same_song") and q.get("song_len") and q.get("song_s") is not None
-                         and q["song_s"] >= DUE * q["song_len"])
+    stuck = GC.stuck_test(rep)
+    due = lambda q: bool(q is not None and not q.get("same_song") and (q.get("song_len") and q.get("song_s") is not None
+                         and q["song_s"] >= DUE * q["song_len"] or stuck(q)))
     strict = [not has_moment(a) for a, _, _ in moves]
     idle = [s and not (mostly(cm, a) or (ca is not None and mostly(ca, a)) or due(q) or (kind == "rest" and bool(quiet_ok[at(a)])))
             for s, (a, kind, q) in zip(strict, moves)]
@@ -751,6 +907,10 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
     out["whole"] = (tb(down & ~excused(down) & ~near & ~(silent & quiet_ok) & judged), tb(judged))
     # once: counted moments answered by the next bar and not answered again. Answers = switches, layers / inserts and
     # turn-downs that are not the music going out. A moment within 8 s after an answer to a bigger or equal one is let go.
+    # A second switch the crowd asked for (the music did not fit it, and does after) is not "again" (2026-12-22 user).
+    not_fit = lambda a: mostly(cm, a) or (ca is not None and mostly(ca, a))
+    wanted = {float(a) for a, q in zip(sw_t, switch) if asked_for(a, q, t, part, need_big, lull, sw_t, not_fit)}
+    wanted -= set(lay_t.tolist()) | set(remix_t.tolist())     # (a hit or a turn-down at the same time is still one more)
     ans = np.sort(np.concatenate([sw_t, lay_t, remix_t]))
     mo_t, got, once, done, let_go = [], [], [], [], 0
     for i, x in enumerate(listed):
@@ -764,7 +924,7 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
         if len(hit):
             end = hi[i] if drop[i] else float(hit[0])     # a build and its drop are one answer
             again = [a for a in ans[(ans > end + 1e-6) & (ans <= end + GC.PILE_S)]
-                     if not (lambda o: o is not None and o != i and size[o] > size[i])(owner(a))]
+                     if float(a) not in wanted and not (lambda o: o is not None and o != i and size[o] > size[i])(owner(a))]
             one = not again
             done.append((i, float(hit[0])))
         mo_t.append(x[0])
@@ -811,7 +971,8 @@ def _measure(rep: dict, moments, marks=None, tracks=None):
     in_build = lambda ta, tz: any(x0 - 0.5 <= ta <= x1 + GC.REMIX_BARS * bars.bar(ta) for x0, x1 in builds)
     full = k["low"] >= FULL
     out["boss"] = (tb((full | excused(~full, in_build)) & bb), tb(bb)) if bb.any() else (np.zeros(nb), np.zeros(nb))
-    info = {"blocks": nb, "minutes": round(float(mins.sum()), 2), "moves": len(moves), "switches": len(switch), "layers": len(layers),
+    info = {"needless at": [round(float(x), 2) for x in mt[np.array(idle, bool)]] if len(mt) else [],       # (nn/clash_score.py)
+            "judged until": float(t[judged][-1]) if judged.any() else 0.0, "blocks": nb, "minutes": round(float(mins.sum()), 2), "moves": len(moves), "switches": len(switch), "layers": len(layers),
             "remixes": int(len(remix_t)), "rests": int(len(rest_t)), "listed moments": len(listed), "counted moments": len(mo_t),
             "let go in a pile-up": let_go, "marks judged": n_marks, "bars known": bars.known, "bar segs": len(bars.segs),
             "time within 10 s after a listed moment": round(float(near[judged].mean()), 3) if judged.any() else None,
@@ -839,17 +1000,18 @@ def measures(rep: dict, moments, marks=None, tracks=None) -> dict:
       silence_crowd  silent with a crowd or boss          / ticks
       fidget         moves with nothing to justify them   / minutes.  Justified: a major / medium moment in the 10 s
                      before (4 s after, for a first horde's build); the part did not fit for most of the 2 s before; the
-                     part 12 s on would not fit; a song change from 80 % of the song's length; the music going out in a
-                     real lull. Moves = switches, layers / inserts, and the start of every turn-down.
+                     part 12 s on would not fit; a song change from 80 % of the song's length, or away from a stuck song
+                     (goal_check.stuck_test); the music going out in a real lull. Moves = switches, layers / inserts, and the start of every turn-down.
       fidget_strict  moves with no moment before them     / minutes
       whole          turned-down ticks with no moment in the 10 s before, not counting remixes of 2 bars or less that
                      answer a moment, nor all music out in a real lull    / ticks
-      once           counted moments answered by the next bar and not again within 8 s (a second answer that belongs to
-                     a different, bigger moment is not "again")           / counted moments
+      once           counted moments answered by the next bar (Bars.due) and not again within 8 s (a second answer that
+                     belongs to a different, bigger moment, or a switch the crowd asked for, is not "again")   / counted moments
       answered       counted moments answered by the next bar              / counted moments
       marks          credit minus chance of the marks training never saw   / those marks;   marks_seen: the others
       plain          switches with no join (or "cut") and a fade of 0.5 s or less   / switches
       onbeat         switches within 30 ms of phase                         / switches with a phase
+      fit_fight      as fit, by the fight the player is in instead of the number near (the listening rounds of 2026-12-25)
       boss           boss-alive ticks with drums, bass and melody at 90 %+ (or a short remix as G8 allows)   / boss ticks
     """
     return _measure(rep, moments, marks, tracks)[0]
@@ -864,16 +1026,92 @@ def counts(rep: dict, tracks=None) -> dict:
             "missed joins": int(rep.get("missed joins", 0) or 0), "errors": int(rep.get("errors", 0) or 0)}
 
 
+def stays(rep: dict) -> dict:
+    """What no measure sees (2026-12-22 audit, sound): is the music stuck? From the cues of one render, information only.
+    {"stays": [{"title", "t0", "s", "inside"}]: every stay on a song, how long, and the longest unbroken time in it within one
+    stretch of the song (nn/loops.py: STRETCH_S; a song that just plays on gives about STRETCH_S); "time s" with a song
+    playing, "stuck s" of it past STUCK_S in one stretch: the user wants another song at that intensity then;
+    "own builds": the net's moves to a build-up / bridge of the song itself, "left early": how many of them are followed by
+    another of the net's moves heard within LEFT_S of being heard}."""
+    from . import goal_check as GC, loops as LP
+    ts, keys, _, sec = GC.went_round(rep)
+    step, runs = float(ts[1] - ts[0]) if len(ts) > 1 else 0.5, []
+    cs = [c for c in rep.get("cues") or [] if c.get("action", "play") == "play"]
+    title = {c.get("key") or GC._title(c): GC._title(c) for c in cs}
+    for a, k, s in zip(ts, keys, sec):
+        if k is None:
+            continue
+        if not runs or runs[-1]["key"] != k:
+            runs.append({"key": k, "title": title.get(k), "t0": float(a), "s": 0.0, "inside": 0.0})
+        runs[-1]["s"] += step
+        runs[-1]["inside"] = max(runs[-1]["inside"], float(s))
+    net = sorted([(float(c["t"]) + GC._wait(c), str(c.get("reason", ""))) for c in cs if c.get("net")])
+    own = [i for i, (_, why) in enumerate(net) if "own_build" in why]
+    known = np.array([k is not None for k in keys], bool)
+    return {"stays": [{n: x[n] for n in ("title", "t0", "s", "inside")} for x in runs], "time s": float(known.sum()) * step,
+            "stuck s": float((known & (sec >= LP.STUCK_S)).sum()) * step, "blends": _mix(cs),
+            "own builds": len(own), "left early": sum(i + 1 < len(net) and net[i + 1][0] - net[i][0] <= LEFT_S for i in own)}
+
+
+def _mix(cues) -> dict:
+    from .more_blends import mix
+    return mix(cues)
+
+
+def stays_of(per: dict) -> dict:
+    """The board's summary of stays() over the held-out renders ({"<recording>_m<k>_s<seed>": stays(rep)})."""
+    from .loops import STRETCH_S, STUCK_S
+    all_ = [(x["inside"], n, x) for n, q in per.items() for x in q["stays"]]
+    v = np.array([x[0] for x in all_], np.float64)
+    top = max(all_, key=lambda x: x[0]) if all_ else None
+    time_s = sum(q["time s"] for q in per.values())
+    kinds = {}
+    for q in per.values():
+        for k, n in (q.get("blends") or {}).items():
+            kinds[k] = kinds.get(k, 0) + n
+    return {"blends": kinds, "stretch s": STRETCH_S, "stuck after s": STUCK_S, "stays": len(all_), "median s": float(np.median(v)) if len(v) else None,
+            "longest s": top[0] if top else None, "longest in": f"{top[2]['title']} ({top[1]}, from {top[2]['t0']:.0f} s)" if top else None,
+            "stuck stays": int((v >= STUCK_S).sum()), "stuck share": sum(q["stuck s"] for q in per.values()) / time_s if time_s else None,
+            "own builds": sum(q["own builds"] for q in per.values()), "left early": sum(q["left early"] for q in per.values()), "early s": LEFT_S}
+
+
+def ticks(board: dict) -> dict:
+    """goal_check.ticks() of a board plus the information lines only a board has (stays)."""
+    from . import goal_check as GC
+    out, x = GC.ticks(board), board.get("stays")
+    if x and x["stays"]:
+        out["info"]["stuck in one stretch of a song"] = {"measured":
+            f"{100 * x['stuck share']:.1f} % of the time past {x['stuck after s']:g} s inside one {x['stretch s']:g} s stretch of a song "
+            f"({x['stuck stays']} of {x['stays']} stays; another song at that intensity is wanted there); longest {x['longest s']:.0f} s, "
+            f"{x['longest in']}; middle value {x['median s']:.0f} s"}
+    if x and x.get("blends"):                                # 2026-12-25: is one blend the answer to everything? (information: sound first)
+        n_, top = sum(x["blends"].values()), sorted(x["blends"].items(), key=lambda q: -q[1])
+        out["info"]["the blend used most"] = {"measured": f"{top[0][0]}: {100 * top[0][1] / n_:.0f} % of {n_} switches; then "
+                                              + ", ".join(f"{k} {100 * v / n_:.0f} %" for k, v in top[1:6])}
+    if x and x["own builds"]:
+        out["info"]["build-ups left again"] = {"measured": f"{100 * x['left early'] / x['own builds']:.0f} % of the net's own build-ups / bridges "
+                                               f"left within {x['early s']:g} s ({x['left early']} of {x['own builds']})"}
+    return out
+
+
 # ── intervals ──────────────────────────────────────────────────────────────────────────────────────────────
 def _vseed(tag) -> int:
     import zlib
     return zlib.crc32(str(tag).encode()) & 0x7FFFFFFF
 
 
-def _resample(Xs, strata, B: int = BOOT, seed: int = 0, vseeds=None, device: str = "cpu") -> list:
+def _whole(S: dict):
+    """The missions (strata) resampled whole: the held-out ones from MISSIONS_MIN on, else None (their minutes and seeds)."""
+    held = [i for i, kd in enumerate(S["kinds"]) if kd == "held"]
+    return held if len(held) >= MISSIONS_MIN else None
+
+
+def _resample(Xs, strata, B: int = BOOT, seed: int = 0, vseeds=None, device: str = "cpu", whole=None) -> list:
     """The block bootstrap, batched. Xs: arrays [measures, blocks, seeds, 2 (num, den)] of nets scored on the SAME blocks;
     strata: the mission of every block (blocks grouped by mission). Every replicate draws the blocks again inside each
     mission (one draw, shared by all nets: they are paired on time) and each net's seeds again (its own draw).
+    whole (2026-12-22, _whole()): these missions are drawn as a whole instead, one draw for all nets, and the seeds stay as
+    they are: how the nets differ from mission to mission is then in the interval, and the dice with it.
     -> [(value [K], replicates [K, B])] per net, torch float64 on `device`; nan where a measure has nothing to count."""
     import torch
     st = torch.as_tensor(np.asarray(strata, np.int64), device=device)
@@ -888,6 +1126,11 @@ def _resample(Xs, strata, B: int = BOOT, seed: int = 0, vseeds=None, device: str
     u = torch.rand(B, NB, generator=g, **f8)
     pick = start[st][None, :] + torch.minimum(torch.floor(u * size[st][None, :]).long(), (size[st] - 1)[None, :])
     W = torch.zeros(B, NB, **f8).scatter_add_(1, pick, torch.ones(B, NB, **f8))          # how often each block was drawn
+    if whole:
+        wt = torch.as_tensor(whole, device=device)
+        draw = wt[torch.randint(len(whole), (B, len(whole)), generator=g, device=device)]
+        C = torch.zeros(B, int(size.numel()), **f8).scatter_add_(1, draw, torch.ones(B, len(whole), **f8))
+        W = torch.where(torch.isin(st, wt)[None, :], C[:, st], W)
     nan = float("nan")
     ratio = lambda num, den: torch.where(den > 0, num / torch.where(den > 0, den, torch.ones_like(den)), torch.full_like(den, nan))
     out = []
@@ -898,6 +1141,8 @@ def _resample(Xs, strata, B: int = BOOT, seed: int = 0, vseeds=None, device: str
         gv.manual_seed(int(seed if vseeds is None else vseeds[j]))
         si = torch.randint(S, (B, S), generator=gv, device=device)
         V = torch.zeros(B, S, **f8).scatter_add_(1, si, torch.ones(B, S, **f8))          # how often each seed was drawn
+        if whole:
+            V = torch.ones(B, S, **f8)
         stat = torch.einsum("kbsc,bs->kbc", torch.einsum("knsc,bn->kbsc", X, W), V)      # [K, B, 2]
         tot = X.sum((1, 2))
         out.append((ratio(tot[:, 0], tot[:, 1]), ratio(stat[..., 0], stat[..., 1])))
@@ -914,22 +1159,64 @@ def _np(x) -> np.ndarray:
     return x.detach().cpu().numpy()
 
 
-def boot(X, strata, B: int = BOOT, seed: int = 0, device: str = "cpu", vseed=None):
+def boot(X, strata, B: int = BOOT, seed: int = 0, device: str = "cpu", vseed=None, whole=None):
     """(value, lo, hi) per measure, numpy [K]: the plain ratio and its 95 % interval (2.5 / 97.5 percentiles of the
     bootstrap). nan = nothing to count."""
-    (val, reps), = _resample([X], strata, B, seed, None if vseed is None else [vseed], device)
+    (val, reps), = _resample([X], strata, B, seed, None if vseed is None else [vseed], device, whole)
     lo, hi = _ci(reps)
     return _np(val), _np(lo), _np(hi)
 
 
-def boot2(Xa, Xb, strata, B: int = BOOT, seed: int = 0, device: str = "cpu", vseeds=None) -> dict:
+def boot2(Xa, Xb, strata, B: int = BOOT, seed: int = 0, device: str = "cpu", vseeds=None, whole=None) -> dict:
     """Two nets on the same blocks: {"a": (value, lo, hi), "b": ..., "diff": (b - a, lo, hi)}. The blocks are drawn
     once for both (paired), the seeds for each on its own."""
-    (va, ra), (vb, rb) = _resample([Xa, Xb], strata, B, seed, vseeds, device)
+    (va, ra), (vb, rb) = _resample([Xa, Xb], strata, B, seed, vseeds, device, whole)
     la, ha = _ci(ra)
     lb, hb = _ci(rb)
     ld, hd = _ci(rb - ra)
     return {"a": (_np(va), _np(la), _np(ha)), "b": (_np(vb), _np(lb), _np(hb)), "diff": (_np(vb - va), _np(ld), _np(hd))}
+
+
+def perm_test(Xa, Xb, strata, limit: int = PERM_MAX, seed: int = 0) -> dict:
+    """Would a difference this large turn up if the two nets were the same? Xa, Xb: [measures, blocks, seeds, 2] on the same
+    blocks. If they were, it would not matter which net a render came from: whole renders are swapped between the nets
+    inside each mission (minutes of one render hang together, so never single blocks), or, from MISSIONS_MIN missions on,
+    all renders of a mission at once (then the answer also holds for missions not in the set). Every way to swap when there
+    are at most `limit`, else that many drawn.
+    -> {"diff": b - a [K], "p": two-sided [K] (nan = nothing to count), "unit", "ways", "floor": the smallest p there can be}."""
+    import itertools
+    import math
+    Xa, Xb, strata = np.asarray(Xa, np.float64), np.asarray(Xb, np.float64), np.asarray(strata)
+    ids, S = np.unique(strata), Xa.shape[2]
+    if Xb.shape != Xa.shape:
+        raise ValueError("scoreboard: the paired test wants the same blocks and as many seeds from both nets")
+    whole = len(ids) >= MISSIONS_MIN
+    opts = []                                             # per mission: [ways, K, 2], what net a's side adds up to
+    for m in ids:
+        q = strata == m
+        rs = np.concatenate([Xa[:, q].sum(1), Xb[:, q].sum(1)], 1).transpose(1, 0, 2)          # [2 S renders, K, 2]
+        ways = [tuple(range(S)), tuple(range(S, 2 * S))] if whole else list(itertools.combinations(range(2 * S), S))
+        opts.append(np.stack([rs[list(w)].sum(0) for w in ways]))
+    tot = Xa.sum((1, 2)) + Xb.sum((1, 2))                 # [K, 2]
+    n = math.prod(len(o) for o in opts)
+    if n <= limit:
+        side = np.zeros((1,) + tot.shape)
+        for o in opts:
+            side = (side[:, None] + o[None]).reshape((-1,) + tot.shape)
+    else:
+        rng = np.random.default_rng(seed)
+        side = sum(o[rng.integers(0, len(o), limit)] for o in opts)
+
+    def diff(a):
+        b = tot - a
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return b[..., 0] / b[..., 1] - a[..., 0] / a[..., 1]
+    obs, d = diff(Xa.sum((1, 2))), diff(side)
+    with np.errstate(invalid="ignore"):
+        hit = ~(np.abs(d) < np.abs(obs) - 1e-9)           # (a swap that leaves one side nothing to count speaks for "the same")
+    p = hit.mean(0) if n <= limit else (1 + hit.sum(0)) / (1 + limit)
+    return {"diff": obs, "p": np.where(np.isfinite(obs), p, np.nan), "unit": "missions" if whole else "renders", "ways": n,
+            "floor": 2.0 / n if n <= limit else 1.0 / (1 + limit)}
 
 
 _f = lambda x: None if x is None or not np.isfinite(x) else float(x)
@@ -966,7 +1253,7 @@ def board_of_render(rep: dict, tracks=None, B: int = BOOT, device=None) -> dict:
             moments = [(x - off, nm, tr) for x, nm, tr in canon_moments(rec_file, int(k))]
             ms = _marks_of(rec_file, int(k))
             rows = MC.rows_of(ms, start, c["t"], c["foe"]) if ms else None
-            if (rec_file[:-6], int(k)) not in HELD:
+            if (rec_file[:-6], int(k)) not in HELD12:
                 notes.append("this mission is not one of the held-out missions: a net may have trained on it")
         except Exception as e:
             notes.append(f"the recording could not be read ({type(e).__name__}: {e})")
@@ -988,10 +1275,9 @@ def board_of_render(rep: dict, tracks=None, B: int = BOOT, device=None) -> dict:
             "bars": f"{info['bars known']} of {info['bar segs']} cues on a known beat grid", "notes": notes, "info": info}
 
 
-def _render_files(tag: str, cap=None, quick: bool = False) -> dict:
-    """{(recording, mission, seed): path} of a net's renders of one kind (full / capped / quick)."""
-    import re
-    d, out = os.path.join(root(), tag), {}
+def _render_files(tag: str, cap=None, quick: bool = False, code=None) -> dict:
+    """{(recording, mission, seed): path} of a net's renders of one kind (full / capped / quick) by one code (home())."""
+    d, out = home(tag, code), {}
     pat = re.compile(r"^(.+)_m(\d+)_s(\d+)" + re.escape(_suffix(cap, quick)) + r"\.json$")
     for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         m = pat.match(f)
@@ -1000,12 +1286,18 @@ def _render_files(tag: str, cap=None, quick: bool = False) -> dict:
     return out
 
 
-def _stack(tag: str, cap=None, quick: bool = False, tracks=None) -> dict:
-    """A net's renders as blocks: X [measures, blocks, seeds, 2], the mission of every block, and what was counted."""
+def _stack(tag: str, cap=None, quick: bool = False, tracks=None, code=None, label=None) -> dict:
+    """A net's renders as blocks: X [measures, blocks, seeds, 2], the mission of every block, and what was counted.
+    label = only this held-out set (and the marked missions there are), all of it; None = every render in the folder."""
     from . import goal_check as GC, mark_check as MC
-    files = _render_files(tag, cap, quick)
+    files = _render_files(tag, cap, quick, code)
+    want = []
+    if label is not None:
+        ms_, sd_ = parse_set(label)
+        want = [(s, k_, sd) for s, k_ in ms_ for sd in sd_]
+        files = {q: p for q, p in files.items() if q in want or (q[:2] not in HELD12 and q[2] in sd_)}
     if not files:
-        raise RuntimeError(f"scoreboard: no renders in {os.path.join(root(), tag)} (run `scoreboard render` first)")
+        raise RuntimeError(f"scoreboard: no renders in {home(tag, code)} (run `scoreboard render` first)")
     reps, bad = {}, []
     for key, p in sorted(files.items()):
         r = json.load(open(p, encoding="utf-8"))
@@ -1016,19 +1308,19 @@ def _stack(tag: str, cap=None, quick: bool = False, tracks=None) -> dict:
             bad.append(os.path.basename(p))
         reps[key] = r
     seeds = sorted({sd for _, _, sd in reps})
-    order = {m: i for i, m in enumerate(HELD)}
-    missions = sorted({(s, k_) for s, k_, _ in reps}, key=lambda m: (0, order[m]) if m in order else (1,) + m)
+    order = {m: i for i, m in enumerate(HELD12)}
+    missions = sorted({(s, k_) for s, k_, _ in reps} | {q[:2] for q in want}, key=lambda m: (0, order[m]) if m in order else (1,) + m)
     lack = [f"{s}_m{k_} seed {sd}" for s, k_ in missions for sd in seeds if (s, k_, sd) not in reps]
     if lack or bad:
         raise RuntimeError("scoreboard: incomplete - " + "; ".join(([f"missing: {', '.join(lack)}"] if lack else [])
                            + ([f"the net handed the music back (3 errors) in: {', '.join(bad)}"] if bad else [])))
     tracks = GC._tracks() if tracks is None else tracks
     xs, strata, names, kinds, clean, mins = [], [], [], [], [], 0.0
-    cnt, infos, codes = {}, {}, set()
+    cnt, infos, codes, stay = {}, {}, set(), {}
     for mi, (stem, k_) in enumerate(missions):
         rec_file = stem + ".jsonl"
         first = reps[(stem, k_, seeds[0])]
-        kind = first.get("set") or ("held" if (stem, k_) in HELD else "marked")
+        kind = first.get("set") or ("held" if (stem, k_) in HELD12 else "marked")
         start = _info(rec_file)["spans"][k_][0]
         mom = canon_moments(rec_file, k_)                 # the render starts at the mission's start (t0 = 0)
         ms = _marks_of(rec_file, k_) if kind == "marked" else []
@@ -1043,6 +1335,7 @@ def _stack(tag: str, cap=None, quick: bool = False, tracks=None) -> dict:
             if kind == "held":
                 for a, b in counts(r, tracks).items():
                     cnt[a] = cnt.get(a, 0) + b
+                stay[f"{stem}_m{k_}_s{sd}"] = stays(r)
         if len({p.shape[1] for p in per}) != 1:
             raise RuntimeError(f"scoreboard: the seeds of {stem} m{k_} do not cover the same minutes: re-render")
         x = np.stack(per, 2)                              # [K, blocks, seeds, 2]
@@ -1057,7 +1350,7 @@ def _stack(tag: str, cap=None, quick: bool = False, tracks=None) -> dict:
             mins += float(first.get("minutes") or 0.0)
     r0 = next(iter(reps.values()))
     return {"X": np.concatenate(xs, 1), "strata": np.asarray(strata, np.int64), "names": names, "kinds": kinds, "clean": clean,
-            "seeds": seeds, "counts": cnt, "info": infos, "minutes": mins, "codes": sorted(str(x) for x in codes),
+            "seeds": seeds, "counts": cnt, "info": infos, "stays": stays_of(stay), "minutes": mins, "codes": sorted(str(x) for x in codes),
             "model": r0.get("model"), "model_md5": r0.get("model_md5"), "mark_split": int(r0.get("mark_split") or 0),
             "missing": {"part": not all(i["part logged"] for i in infos.values()), "drums": not all(i["drums logged"] for i in infos.values())},
             "bars": f"{sum(i['bars known'] for i in infos.values())} of {sum(i['bar segs'] for i in infos.values())} cues on a known beat grid"}
@@ -1074,18 +1367,56 @@ def _pooled(S: dict, clean=None) -> np.ndarray:
     return X
 
 
-def score(tag: str, cap=None, quick: bool = False, device: str = "cpu", tracks=None, B: int = BOOT) -> dict:
+def _scored(tag: str, cap=None, quick: bool = False) -> tuple:
+    """(code, set) of the renders `score <tag>` means when it is not told: the first folder (homes()) with renders of this
+    kind; the default set, else 3x3, when all of it is there, else every render in it (None)."""
+    for c in homes(tag):
+        files = _render_files(tag, cap, quick, c)
+        if files:
+            for lb in () if quick or cap is not None else (DEFAULT_SET, "3x3"):
+                ms_, sd_ = parse_set(lb)
+                if all((s, k_, sd) in files for s, k_ in ms_ for sd in sd_):
+                    return c, lb
+            return c, None
+    return None, None
+
+
+def recount(tag: str, device: str = "cpu", tracks=None, B: int = BOOT) -> list:
+    """The boards of this net that were counted by an older rule (their files have another name: SFX) counted again from their
+    renders, which hold all the rules need; nothing is played. -> [(code, set)] made; one that cannot be is said and left."""
+    made = []
+    for c in homes(tag):
+        d = home(tag, c)
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            m = re.fullmatch(r"blocks_g\w+?(?:_(\d+x\d+))?\.npz", f)
+            lb = m and (m.group(1) or "3x3")
+            if m and not f.startswith(f"blocks{SFX}") and not os.path.exists(os.path.join(d, f"blocks{SFX}{_set_sfx(lb)}.npz")):
+                try:
+                    score(tag, device=device, tracks=tracks, B=B, at=(c, lb))
+                    made.append((c, lb))
+                except (RuntimeError, OSError, KeyError, ValueError) as e:
+                    print(f"scoreboard: the {lb} board of {tag} cannot be counted by today's rules ({e})", file=sys.stderr, flush=True)
+    return made
+
+
+def score(tag: str, cap=None, quick: bool = False, device: str = "cpu", tracks=None, B: int = BOOT, label=None, at=None) -> dict:
     """A net's board from its renders: every measure with its 95 % interval, per mission and per seed. Writes
     <root>/<tag>/board.json and blocks.npz (what compare() resamples). Stops when a mission lacks a seed ("incomplete"),
     when the net handed the music back in a render, or when a render is of another RENDER_EPOCH."""
-    S = _stack(tag, cap, quick, tracks)
+    code, lb = at or _scored(tag, cap, quick)             # (at = this folder's code and set, no other)
+    if label is not None:                                 # (a set was asked for: all of it, by today's code where it was played)
+        ms_, sd_ = parse_set(label)
+        code, lb = next(((c, label) for c in homes(tag) if all((s, k_, sd) in _render_files(tag, cap, quick, c)
+                                                                for s, k_ in ms_ for sd in sd_)), (code, label))
+    S = _stack(tag, cap, quick, tracks, code, lb)
     X, strata = _pooled(S), S["strata"]
-    val, lo, hi = boot(X, strata, B, 0, device, _vseed(tag))
+    val, lo, hi = boot(X, strata, B, 0, device, _vseed(tag), _whole(S))
     held = [n for n, kd in zip(S["names"], S["kinds"]) if kd == "held"]
     mk = [n for n, kd in zip(S["names"], S["kinds"]) if kd == "marked"]
     notes = []
-    if not quick and cap is None and held and held != [f"{s}_m{k_}" for s, k_ in HELD]:
-        notes.append("not all three held-out missions are in this board")
+    full = held in ([f"{s}_m{k_}" for s, k_ in q] for q in (HELD, HELD12))
+    if not quick and cap is None and held and not full:
+        notes.append("not all three held-out missions are in this board (or not all twelve)")
     if not held:
         notes.append("no held-out mission in this board: only the marks are measured")
     if len(S["codes"]) > 1:
@@ -1110,7 +1441,8 @@ def score(tag: str, cap=None, quick: bool = False, device: str = "cpu", tracks=N
                                          if (key in MARK_KEYS) == (S["kinds"][mi] == "marked")},
                           "by_seed": {str(sd): _f(_ratio(X[i][:, si])) for si, sd in enumerate(S["seeds"])}}
     board = {"v": VERSION, "model": S["model"], "model_md5": S["model_md5"], "tag": tag, "code": S["codes"][0] if len(S["codes"]) == 1 else "mixed",
-             "epoch": RENDER_EPOCH, "g4 rule": G4_RULE, "quick": bool(quick), "cap": cap, "complete": bool(not quick and cap is None and held == [f"{s}_m{k_}" for s, k_ in HELD]),
+             "epoch": RENDER_EPOCH, "g4 rule": G4_RULE, "g2 rule": G2_RULE, "quick": bool(quick), "cap": cap, "complete": bool(not quick and cap is None and full),
+             "render code": code, "set": lb, "intervals over": "whole missions" if _whole(S) else "minutes and seeds", "stays": S["stays"],
              "missions": held, "marked": mk, "marks pooled over": [n for n, ok in zip(S["names"], S["clean"]) if ok],
              "mark_split": S["mark_split"], "seeds": S["seeds"], "minutes": round(S["minutes"], 1), "block_s": BLOCK_S, "boot": B,
              "measures": measures_, "counts": S["counts"], "missing": S["missing"], "bars": S["bars"], "notes": notes,
@@ -1118,23 +1450,53 @@ def score(tag: str, cap=None, quick: bool = False, device: str = "cpu", tracks=N
              "constants": {"crowd": [CROWD_N, CROWD_S], "lull": [LULL_N, LULL_S], "silent": SILENT, "down": DOWN, "full": FULL,
                            "moment back s": MOMENT_BACK_S, "run into s": RUN_INTO_S, "due": DUE},
              "renders": S["info"]}
-    path = board_file(tag, cap, quick)
+    path = board_file(tag, cap, quick, code, lb)
     _dump(board, path)
-    np.savez(os.path.join(os.path.dirname(path), "blocks" + (_suffix(cap, quick) or SFX) + ".npz"), X=S["X"], strata=strata,
+    np.savez(os.path.join(os.path.dirname(path), "blocks" + (_suffix(cap, quick) or SFX + _set_sfx(lb)) + ".npz"), X=S["X"], strata=strata,
              names=np.array(S["names"]), kinds=np.array(S["kinds"]), clean=np.array(S["clean"], bool), seeds=np.array(S["seeds"], np.int64),
              keys=np.array(KEYS), epoch=RENDER_EPOCH, quick=bool(quick))
     board["path"] = path
     return board
 
 
-def _blocks(tag: str) -> dict:
-    p = os.path.join(root(), tag, f"blocks{SFX}.npz")
-    if not os.path.exists(p):
+def _boards(tag: str, label=None) -> list:
+    """[(code or None, set, blocks file)] of a net's full boards, today's code first, then the newest (homes)."""
+    out = []
+    for c in homes(tag):
+        d = home(tag, c)
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            m = re.fullmatch(re.escape(f"blocks{SFX}") + r"(?:_(\d+x\d+))?\.npz", f)
+            if m and label in (None, m.group(1) or "3x3"):
+                out.append((c, m.group(1) or "3x3", os.path.join(d, f)))
+    return out
+
+
+def _pick(tags, label=None) -> list:
+    """[(code, set, blocks file)], one board a net, to compare them on: the same known code and set for all (today's code
+    first, then the set with the most renders); else the same known code, each net's largest set; else each net's first."""
+    have = [_boards(tg, label) for tg in tags]
+    size = lambda x: len(parse_set(x[1])[0]) * len(parse_set(x[1])[1])
+    if all(have):
+        first = {x[0]: -i for i, x in reversed(list(enumerate(have[0])))}                      # (their order is newest first)
+        same = [x for x in have[0] if x[0] and all(any(y[:2] == x[:2] for y in h) for h in have[1:])]
+        if same:
+            x = max(same, key=lambda x: (first[x[0]], size(x)))
+            return [next(y for y in h if y[:2] == x[:2]) for h in have]
+        codes = [x[0] for x in have[0] if x[0] and all(any(y[0] == x[0] for y in h) for h in have[1:])]
+        if codes:
+            return [max((y for y in h if y[0] == codes[0]), key=size) for h in have]
+    return [max((y for y in h if y[0] == h[0][0]), key=size) if h else (None, label or "3x3", None) for h in have]
+
+
+def _blocks(tag: str, at=None) -> dict:
+    """What compare() reads of a net; at = one of _boards()."""
+    code, label, p = at or _pick([tag])[0]
+    if p is None:
         raise RuntimeError(f"scoreboard: no full board for {tag} (run `scoreboard score` on it first; quick and capped boards are not compared)")
     z = np.load(p, allow_pickle=False)
     S = {"X": z["X"], "strata": z["strata"], "names": [str(x) for x in z["names"]], "kinds": [str(x) for x in z["kinds"]],
          "clean": [bool(x) for x in z["clean"]], "seeds": [int(x) for x in z["seeds"]], "keys": tuple(str(x) for x in z["keys"]),
-         "epoch": int(z["epoch"]), "quick": bool(z["quick"])}
+         "epoch": int(z["epoch"]), "quick": bool(z["quick"]), "code": code, "set": label}
     if S["quick"]:
         raise RuntimeError(f"scoreboard: {tag} is a quick board: never compared")
     if S["epoch"] != RENDER_EPOCH or S["keys"] != KEYS:
@@ -1146,16 +1508,40 @@ def _verdict(row: dict, a_better: bool, b_better: bool) -> str:
     return "b better" if b_better else "a better" if a_better else "no clear difference"
 
 
+def _cut(S: dict, names: list, seeds: list) -> dict:
+    """The blocks of these missions and seeds only."""
+    at = [S["names"].index(n) for n in names]
+    pick = [np.flatnonzero(S["strata"] == i) for i in at]
+    return dict(S, X=S["X"][:, np.concatenate(pick)][:, :, [S["seeds"].index(x) for x in seeds]], names=list(names), seeds=list(seeds),
+                strata=np.repeat(np.arange(len(at)), [len(p) for p in pick]), kinds=[S["kinds"][i] for i in at], clean=[S["clean"][i] for i in at])
+
+
+def shared(*Ss) -> list:
+    """The same boards, each cut down to the missions and seeds all of them have (a 3x3 and a 12x1 board share three
+    missions x one seed). Stops when that is nothing, or when a mission was not played for the same minutes."""
+    names = [n for i, n in enumerate(Ss[0]["names"]) if all(n in S["names"] and S["kinds"][S["names"].index(n)] == Ss[0]["kinds"][i] for S in Ss)]
+    seeds = [x for x in Ss[0]["seeds"] if all(x in S["seeds"] for S in Ss)]
+    if not names or not seeds:
+        raise RuntimeError("scoreboard: these boards have no missions and seeds in common")
+    out = [_cut(S, names, seeds) for S in Ss]
+    if any(not np.array_equal(S["strata"], out[0]["strata"]) for S in out):
+        raise RuntimeError("scoreboard: these boards do not cover the same minutes of the same missions")
+    return out
+
+
 def pair_rows(a: str, b: str, Sa: dict, Sb: dict, device: str = "cpu", B: int = BOOT) -> list:
-    """compare()'s rows for one pair (a = the old net, b = the new one), one per measure."""
-    if Sa["names"] != Sb["names"] or Sa["kinds"] != Sb["kinds"]:
-        raise RuntimeError(f"scoreboard: {a} and {b} were not rendered on the same missions")
-    if len(Sa["seeds"]) != len(Sb["seeds"]):
-        raise RuntimeError(f"scoreboard: {a} and {b} do not have the same number of seeds")
-    if Sa["X"].shape[1] != Sb["X"].shape[1] or not np.array_equal(Sa["strata"], Sb["strata"]):
-        raise RuntimeError(f"scoreboard: {a} and {b} do not cover the same minutes of the same missions")
+    """compare()'s rows for one pair (a = the old net, b = the new one), one per measure, on what both have (shared())."""
+    Sa, Sb = shared(Sa, Sb)
     both = [x and y for x, y in zip(Sa["clean"], Sb["clean"])]      # marks: only missions clean for both nets
-    r = boot2(_pooled(Sa, both), _pooled(Sb, both), Sa["strata"], B, 0, device, [_vseed(a), _vseed(b)])
+    Xa, Xb = _pooled(Sa, both), _pooled(Sb, both)
+    r = boot2(Xa, Xb, Sa["strata"], B, 0, device, [_vseed(a), _vseed(b)], _whole(Sa))
+    kind = np.array(Sa["kinds"])[Sa["strata"]]
+    test = {}                                             # (held-out missions feed every measure but the marks, marked ones only those)
+    for kd in ("held", "marked"):
+        ks = [i for i, key in enumerate(KEYS) if (key in MARK_KEYS) == (kd == "marked")]
+        if (kind == kd).any():
+            q = perm_test(Xa[ks][:, kind == kd], Xb[ks][:, kind == kd], Sa["strata"][kind == kd])
+            test.update({KEYS[i]: (float(p), q["unit"], q["floor"]) for i, p in zip(ks, q["p"])})
     rows = []
     for i, key in enumerate(KEYS):
         av, al, ah = (_f(x[i]) for x in r["a"])
@@ -1167,53 +1553,88 @@ def pair_rows(a: str, b: str, Sa: dict, Sb: dict, device: str = "cpu", B: int = 
         sep_dir = None if not sep else ("b better" if (bl > ah) == up else "a better")
         paired = "no data" if None in (dv, dl, dh) else \
             ("b better" if (dl > 0) == up else "a better") if (dl > 0 or dh < 0) else "no clear difference"
+        p, unit, floor = test.get(key, (float("nan"), None, None))
+        clear = None if dv is None or not p < CLEAR_P else "b better" if (dv > 0) == up else "a better"
         rows.append({"a": a, "b": b, "measure": key, "better": BETTER[key], "a_val": av, "a_ci": [al, ah], "b_val": bv, "b_ci": [bl, bh],
-                     "diff": dv, "diff_ci": [dl, dh], "separate": sep, "separate_dir": sep_dir, "paired": paired})
+                     "diff": dv, "diff_ci": [dl, dh], "separate": sep, "separate_dir": sep_dir, "paired": paired,
+                     "p": _f(p), "clear": clear, "swapped": unit, "smallest p": floor})
     return rows
 
 
 def promotion(rows: list) -> dict:
-    """The scoreboard's part of the promotion rule for one pair (a = the live net, b = the candidate): better on fit with
-    intervals that do not overlap; silence outside a lull within its goal line (the whole interval) or clearly better;
-    clearly worse (intervals separate the other way) on none of GUARDED, where silence within its line is never worse.
+    """The scoreboard's part of the promotion rule for one pair (a = the live net, b = the candidate): clearly better
+    (perm_test, "clear") on fit or on once; silence outside a lull within its goal line (the whole interval) or better with
+    intervals apart; clearly worse, by the same test, on none of GUARDED, where silence within its line is never worse.
     The gate guard (nn/gate_compare.guard) and the user's ear are not in here."""
     by = {r["measure"]: r for r in rows}
-    better = [m for m in PROMOTE_ON if by[m]["separate_dir"] == "b better"]
+    better = [m for m in PROMOTE_ON if by[m]["clear"] == "b better"]
     met = [m for m, line in SILENCE_LINE.items() if by[m]["b_ci"][1] is not None and by[m]["b_ci"][1] <= line]
-    worse = [m for m in GUARDED if by[m]["separate_dir"] == "a better" and m not in met]
+    worse = [m for m in GUARDED if by[m]["clear"] == "a better" and m not in met]
     quiet = "silence_bad" in met or by["silence_bad"]["separate_dir"] == "b better"
     return {"a": rows[0]["a"], "b": rows[0]["b"], "better on": better, "clearly worse on": worse, "silence ok": quiet,
             "paired test says worse on": [m for m in GUARDED if by[m]["paired"] == "a better"],
-            "passes": bool(len(better) == len(PROMOTE_ON) and quiet and not worse)}
+            "passes": bool(better and quiet and not worse)}
 
 
-def compare(tags, device: str = "cpu", B: int = BOOT) -> dict:
-    """Two or more nets, measure by measure. Every pair (earlier = a, later = b) on the same blocks: do the two 95 %
-    intervals separate, and does the interval of the difference exclude 0? Writes compare_<a>_vs_<b>.json per pair."""
+def compare_path(a: str, b: str, label=None, code=None) -> str:
+    return os.path.join(root(), f"compare_{a}_vs_{b}{SFX}{_set_sfx(label)}{'_c' + code if code else ''}.json")
+
+
+def _about(Sa: dict, Sb: dict) -> dict:
+    """What a pair was compared on, and what to be careful about."""
+    A, _ = shared(Sa, Sb)
+    held = [n for n, kd in zip(A["names"], A["kinds"]) if kd == "held"]
+    same, warn = bool(Sa["code"]) and Sa["code"] == Sb["code"], []
+    if not same:
+        nm = lambda S: S["code"] or "not known (from before 2026-12-22)"
+        warn.append(f"DIFFERENT CODE: the old net was played by code {nm(Sa)}, the new one by {nm(Sb)}. A difference can come from "
+                    f"the code instead of the net; `scoreboard run` on the older one plays it again")
+    out = {"missions": held, "marked": [n for n, kd in zip(A["names"], A["kinds"]) if kd != "held"], "seeds": A["seeds"],
+           "renders a net": len(held) * len(A["seeds"]), "sets": [Sa["set"], Sb["set"]], "codes": [Sa["code"], Sb["code"]], "same code": same}
+    left = [len(S["names"]) * len(S["seeds"]) - len(A["names"]) * len(A["seeds"]) for S in (Sa, Sb)]
+    if any(left):
+        warn.append(f"only what both nets have is compared: {left[0]} renders of the old and {left[1]} of the new net are left out")
+    return dict(out, warnings=warn)
+
+
+def compare(tags, device: str = "cpu", B: int = BOOT, label=None) -> dict:
+    """Two or more nets, measure by measure. Every pair (earlier = a, later = b) on the missions and seeds both have, by the
+    same code where there is such a pair of boards (_pick; label = only boards of this set): the paired test, and as
+    before whether the two 95 % intervals separate and whether the interval of the difference excludes 0. Writes one
+    compare_<a>_vs_<b>*.json per pair."""
     tags = [_tag(x) for x in tags]
     if len(tags) < 2 or len(set(tags)) != len(tags):
         raise RuntimeError("scoreboard: compare wants two or more different nets")
-    S = {tg: _blocks(tg) for tg in tags}
-    out = {"v": VERSION, "epoch": RENDER_EPOCH, "nets": tags, "table": {}, "pairs": [], "promotion": []}
     for tg in tags:
-        val, lo, hi = boot(_pooled(S[tg]), S[tg]["strata"], B, 0, device, _vseed(tg))
+        recount(tg, device, B=B)
+    S = {tg: _blocks(tg, at) for tg, at in zip(tags, _pick(tags, label))}
+    out = {"v": VERSION, "epoch": RENDER_EPOCH, "nets": tags, "table": {}, "pairs": [], "promotion": [], "on": []}
+    for tg, T in zip(tags, shared(*S.values())):
+        val, lo, hi = boot(_pooled(T), T["strata"], B, 0, device, _vseed(tg), _whole(T))
         out["table"][tg] = {key: {"value": _f(val[i]), "lo": _f(lo[i]), "hi": _f(hi[i])} for i, key in enumerate(KEYS)}
     for i in range(len(tags)):
         for j in range(i + 1, len(tags)):
             a, b = tags[i], tags[j]
             rows = pair_rows(a, b, S[a], S[b], device, B)
-            pr = promotion(rows)
+            pr, on = promotion(rows), _about(S[a], S[b])
+            out["on"].append(dict(on, a=a, b=b))
             out["pairs"] += rows
             out["promotion"].append(pr)
-            _dump({"v": VERSION, "epoch": RENDER_EPOCH, "a": a, "b": b, "pairs": rows, "promotion": pr,
-                   "marks pooled over": [n for n, x, y in zip(S[a]["names"], S[a]["clean"], S[b]["clean"]) if x and y]},
-                  os.path.join(root(), f"compare_{a}_vs_{b}{SFX}.json"))
+            _dump({"v": VERSION, "epoch": RENDER_EPOCH, "rule": COMPARE_RULE, "a": a, "b": b, "on": on, "pairs": rows, "promotion": pr,
+                   "marks pooled over": [n for n, x, y in zip(*(lambda A, C: (A["names"], A["clean"], C["clean"]))(*shared(S[a], S[b]))) if x and y]},
+                  compare_path(a, b, S[a]["set"] if S[a]["set"] == S[b]["set"] else "mixed", S[a]["code"] if on["same code"] else None))
     return out
 
 
+def _p(p) -> str:
+    return "no data" if p is None else f"{p:.2g}"
+
+
 def show_compare(out: dict) -> str:
-    """One table, measures down, nets across; then one line per pair and measure that separates."""
+    """One table, measures down, nets across; then what each pair was compared on, and one line per
+    pair and measure that differs."""
     from .goal_check import TEXT, _pc
+    TEXT = {**{k_: ("share", k_) for k_ in BETTER}, **TEXT}      # (a measure without a sentence of its own: 2026-12-26 it broke the table)
     def cell(key, m):
         if m["value"] is None:
             return "no data"
@@ -1225,11 +1646,19 @@ def show_compare(out: dict) -> str:
     for key in KEYS:
         lines.append(f"{key} ({'+' if BETTER[key] == 'higher' else '-'})".ljust(16) + "".join(cell(key, out["table"][n][key]).ljust(w) for n in nets))
     lines.append("(+ higher is better, - lower is better; shares in %, fidget in moves a minute, marks in points above chance)")
+    for q in out["on"]:
+        lines.append(f"{q['a']} vs {q['b']}: compared on {len(q['missions'])} missions x {len(q['seeds'])} seed{'s' * (len(q['seeds']) != 1)} "
+                     f"both have ({q['renders a net']} renders a net)")
+        lines += [f"  !! {x}" for x in q["warnings"]]
+    for lo_ in sorted({(r["a"], r["b"], r["smallest p"]) for r in out["pairs"] if r["measure"] == "fit" and (r["smallest p"] or 0) >= CLEAR_P}):
+        lines.append(f"  !! too few renders for the paired test: p cannot get below {lo_[2]:.2g} ({lo_[0]} vs {lo_[1]}), so nothing can be clearly better or worse")
     for r in out["pairs"]:
-        if r["separate"] or r["paired"] in ("a better", "b better"):
-            who = r["b"] if (r["separate_dir"] or r["paired"]) == "b better" else r["a"]
-            lines.append(f"{r['measure']}: {who} better than {r['a'] if who == r['b'] else r['b']}"
-                         + (" - the intervals separate" if r["separate"] else " - only on the paired difference (the intervals overlap)"))
+        if r["clear"] or r["separate"] or r["paired"] in ("a better", "b better"):
+            who = r["b"] if (r["clear"] or r["separate_dir"] or r["paired"]) == "b better" else r["a"]
+            lines.append(f"{r['measure']}: {who} better than {r['a'] if who == r['b'] else r['b']} - "
+                         + (f"clearly (paired test p = {r['p']:.2g}, needs < {CLEAR_P:g})" if r["clear"] else
+                            f"not clearly (paired test p = {_p(r['p'])}, needs < {CLEAR_P:g})")
+                         + ("; the intervals separate" if r["separate"] else ""))
     for p in out["promotion"]:
         lines.append(f"promotion {p['a']} -> {p['b']}: " + ("the measures allow it" if p["passes"] else "no")
                      + f" (better on {p['better on'] or 'nothing'}; clearly worse on {p['clearly worse on'] or 'nothing'}; "
@@ -1257,7 +1686,7 @@ def _job(name: str, device: str):
 
 def main(a: list) -> int:
     clean_env()
-    opt = {"--seeds": None, "--only": None, "--minutes": None, "--part": None}
+    opt = {"--seeds": None, "--only": None, "--minutes": None, "--part": None, "--set": None}
     flags, rest, i = set(), [], 0
     while i < len(a):
         if a[i] in opt:
@@ -1276,38 +1705,43 @@ def main(a: list) -> int:
     cap = None if quick or opt["--minutes"] is None else float(opt["--minutes"])
     if opt["--only"] not in (None, "held", "marked"):
         raise RuntimeError("scoreboard: --only held | marked")
+    label = opt["--set"]
+    parse_set(label or DEFAULT_SET)                       # (a set that does not exist stops here)
     try:
         if cmd == "missions":
-            held = held_out()
+            held = held_out(HELD12)
             el = eligible()
-            print(json.dumps({"held out": [[f, k, round((b - x) / 60, 1)] for f, k, x, b in held],
-                              "spares": [[f, k, round((b - x) / 60, 1)] for f, k, x, b in el if (f[:-6], k) not in HELD],
+            print(json.dumps({"default set": DEFAULT_SET, "code": code_hash(),
+                              "held out (12x..)": [[f, k, round((b - x) / 60, 1)] for f, k, x, b in held],
+                              "of them in 3x..": [[f"{s}.jsonl", k] for s, k in HELD],
+                              "spares": [[f, k, round((b - x) / 60, 1)] for f, k, x, b in el if (f[:-6], k) not in HELD12],
                               "marked": [[f, k, round((b - x) / 60, 1), "clean for older nets" if marks_clean(f, 0) else
                                           "older nets trained on all of it"] for f, k, x, b in marked()]}, indent=1))
             return 0
         if cmd in ("render", "run"):
-            seeds = SEEDS if opt["--seeds"] is None else tuple(int(x) for x in opt["--seeds"].split(","))
+            seeds = None if opt["--seeds"] is None else tuple(int(x) for x in opt["--seeds"].split(","))
             part = tuple(int(x) for x in opt["--part"].split("/")) if opt["--part"] else None      # "0/3"
             if part and (cmd != "render" or not 0 <= part[0] < part[1]):
                 raise RuntimeError("scoreboard: --part i/n goes with render, i from 0")
-            rep = render(rest[1], seeds, opt["--only"], cap, "--redo" in flags, quick, part)
+            rep = render(rest[1], seeds, opt["--only"], cap, "--redo" in flags, quick, part, label)
             print(json.dumps(rep, indent=1), flush=True)
             if cmd == "render":
                 return 0
             tag = rep["tag"]
+            label = None if seeds or opt["--only"] == "marked" or quick or cap is not None else label or DEFAULT_SET
         else:
             tag = _tag(rest[1])
         if cmd in ("score", "run"):
             from . import goal_check as GC
             dev = _device("--cpu" in flags)
             with _job("scoreboard score " + tag, dev):
-                board = score(tag, cap, quick, dev)
-            print(GC.show(GC.ticks(board)))
+                board = score(tag, cap, quick, dev, label=label)
+            print(GC.show(ticks(board)))
             print(board["path"])
             return 0
         dev = _device("--cpu" in flags)
         with _job("scoreboard compare", dev):
-            out = compare(rest[1:], dev)
+            out = compare(rest[1:], dev, label=label)
         print(show_compare(out))
         return 0
     except GameStarted as e:
